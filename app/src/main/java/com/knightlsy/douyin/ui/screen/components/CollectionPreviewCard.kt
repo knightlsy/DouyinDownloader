@@ -237,12 +237,12 @@ fun CollectionPreviewCard(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.5.sp,
                 letterSpacing = 1.4.sp,
-                // 不能硬编码深青：这个色是照深色主题的绿底选的，
-                // 浅色主题的绿（#287A60）上压深青只有 2.9:1，文字几乎读不出。
-                // 用 c.paper 让两种主题都成立 ——
-                // 深色主题 paper 是深色，压在浅绿底上；浅色主题 paper 是白，
-                // 压在深绿底上。与分段控件选中态的处理保持一致。
-                color = c.paper,
+                // 不能硬编码深青（#052A2A）：那个色是照深色主题的绿底（#6FD3A8）选的，
+                // 浅色主题的绿是 #287A60，深青压上去只有约 2.9:1，低于 AA 的 4.5:1。
+                // 用 paper 让两种主题都成立：深色主题 paper 是深色、压在浅绿上；
+                // 浅色主题 paper 是白、压在深绿上。与分段控件选中态的处理一致。
+                // （这个函数里没有 c，直接取 CompositionLocal）
+                color = LocalBgColors.current.paper,
             )
         }
     }
