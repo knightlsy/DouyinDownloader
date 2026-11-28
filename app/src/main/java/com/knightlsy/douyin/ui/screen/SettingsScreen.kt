@@ -32,6 +32,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
@@ -51,6 +55,7 @@ import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.LocalThemeReveal
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -820,11 +825,34 @@ private fun ThemeSegmented(
     // 内联版是「选中色块直接跳过去」，一个过渡都没有 —— 那是标签页，不是液态玻璃。
     val modes = remember { listOf(ThemeMode.SYSTEM, ThemeMode.DARK, ThemeMode.LIGHT) }
     val labels = remember { listOf("跟随系统", "深色", "浅色") }
+
+    // 圆形揭示的圆心 = 被点的那个按钮的中心。
+    // 拿整条分段控件的窗口坐标，再按三等分算出被点段的中心：
+    // 用户点「深色」，圆就从「深色」两个字那里开始扩散，而不是屏幕中心 ——
+    // 变化的空间来源和手指落点是同一个东西，眼睛才不会觉得颜色是凭空变的。
+    val reveal = LocalThemeReveal.current
+    var segBounds by remember { mutableStateOf(Rect.Zero) }
+
     BgSegmented(
         options = labels,
         selectedIndex = modes.indexOf(selected).coerceAtLeast(0),
-        onSelect = { onSelect(modes[it]) },
-        modifier = Modifier.fillMaxWidth(),
+        onSelect = { index ->
+            val mode = modes[index]
+            if (reveal != null && segBounds.width > 0f) {
+                val segWidth = segBounds.width / modes.size
+                val origin = Offset(
+                    x = segBounds.left + segWidth * (index + 0.5f),
+                    y = segBounds.center.y,
+                )
+                reveal.reveal(origin) { onSelect(mode) }
+            } else {
+                // 拿不到协调器（预览 / 无 Activity）就走原来的瞬时切换
+                onSelect(mode)
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { segBounds = it.boundsInWindow() },
     )
 }
 

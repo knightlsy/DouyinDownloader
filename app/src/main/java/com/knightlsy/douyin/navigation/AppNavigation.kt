@@ -206,6 +206,9 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                 "settings" -> SettingsScreen(
                     themeMode = themeMode,
                     onCycleTheme = { mainViewModel.toggleDarkMode() },
+                    // 分段控件直选：必须走 setThemeMode 而不是循环切换，
+                    // 否则从「跟随系统」点「深色」会连切两次，揭示动画被打断
+                    onSelectTheme = { mode -> mainViewModel.setThemeMode(mode) },
                     onNavigateToLogs = { currentScreen = "logs" },
                     onNavigateToAbout = { currentScreen = "about" },
                     wallpaperMood = wallpaperMood,

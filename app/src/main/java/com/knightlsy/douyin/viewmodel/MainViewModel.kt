@@ -153,6 +153,20 @@ class MainViewModel @JvmOverloads constructor(
         themePreferences.setMode(next)
     }
 
+    /**
+     * 直接切到目标模式（设置页分段控件用）。
+     *
+     * 和 [cycleThemeMode] 的区别：那个是「下一档」，点一次只走一步；分段控件是
+     * 「就要这一档」，如果沿用循环实现，从「跟随系统」点到「深色」会连调两次
+     * 切主题 —— 圆形揭示动画会在半途被第二次变更打断，看到的是闪一下。
+     * 同模式重复点直接返回，不写盘也不触发重组。
+     */
+    fun setThemeMode(mode: ThemeMode) {
+        if (_themeMode.value == mode) return
+        _themeMode.value = mode
+        themePreferences.setMode(mode)
+    }
+
     /** 兼容旧调用点：当前是否呈现深色（跟随系统时返回系统值由 UI 层决定，这里保守返回 false）。 */
     val isDarkMode: StateFlow<Boolean> = _themeMode
         .map { it == ThemeMode.DARK }

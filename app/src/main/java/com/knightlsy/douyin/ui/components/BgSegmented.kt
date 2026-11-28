@@ -28,7 +28,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -131,7 +136,27 @@ fun BgSegmented(
         modifier
             .height(BgMotion.TOUCH_HEIGHT_MIN)
             .clip(RoundedCornerShape(BgRadius.r3))
-            .border(BorderStroke(BgSpace.hair, c.hair), RoundedCornerShape(BgRadius.r3)),
+            // 描边必须在 clip **之后**用 drawBehind 画在裁剪区内部。
+            //
+            // 原来写的是 .clip(shape).border(stroke, shape)：Compose 的 modifier 链
+            // 后写的在内层，border 会被前面的 clip 裁掉外半圈 —— 1px 只剩半像素，
+            // 圆角处再叠一层抗锯齿的灰边。静止时（动画停下来）这条发脏的硬边就站
+            // 在视觉最前面，看着像「控件被一个突兀的框兜住」。
+            // 现在整条描边完整落在裁剪区内，宽度和颜色都是真实的 1px。
+            .drawBehind {
+                val stroke = BgSpace.hair.toPx()
+                val inset = stroke / 2f
+                drawRoundRect(
+                    color = c.hair,
+                    topLeft = Offset(inset, inset),
+                    size = Size(size.width - stroke, size.height - stroke),
+                    cornerRadius = CornerRadius(
+                        BgRadius.r3.value.dp.toPx() - inset,
+                        BgRadius.r3.value.dp.toPx() - inset,
+                    ),
+                    style = Stroke(stroke),
+                )
+            },
     ) {
         val segW = maxWidth / n
         val segWpx = with(LocalDensity.current) { segW.toPx() }

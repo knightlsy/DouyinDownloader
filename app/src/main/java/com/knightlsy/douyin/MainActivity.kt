@@ -9,6 +9,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.ClipOp
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -22,6 +32,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.navigation.AppNavigation
 import com.knightlsy.douyin.ui.theme.DouyinDownloaderTheme
+import com.knightlsy.douyin.ui.theme.LocalThemeReveal
+import com.knightlsy.douyin.ui.theme.ThemeRevealState
 import com.knightlsy.douyin.ui.update.ForceUpdateFlow
 import com.knightlsy.douyin.viewmodel.MainViewModel
 
@@ -78,25 +90,66 @@ class MainActivity : ComponentActivity() {
             // 两者任一变化都会让 Theme 里的 remember 重算。
             val vmWallpaperTick by mainViewModel.wallpaperTick.collectAsState()
 
-            DouyinDownloaderTheme(
-                darkTheme = isDarkMode,
-                wallpaperMood = hasCustomBackdrop,
-                accentFromWallpaper = accentFromWallpaper,
-                wallpaperRefreshKey = wallpaperTick.intValue + vmWallpaperTick,
-            ) {
-                // color 必须透明：Theme 在 content() 之前已经画好了纸色底 + 壁纸层，
-                // Surface 再铺一层不透明 background 就会把壁纸整个盖掉。
-                // 这是「背景功能无效」的第二层遮挡（第一层是各 Screen 的 background(c.paper)）。
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = Color.Transparent,
-                ) {
-                    AppNavigation(mainViewModel)
-                }
+            // 主题切换的圆形揭示协调器。浅色↔深色时不再整屏「啪」地换色，
+            // 而是从触发它的那个按钮位置扩散一个圆，把旧画面擦掉。
+            val revealScope = rememberCoroutineScope()
+            val themeReveal = remember(this@MainActivity) {
+                ThemeRevealState(this@MainActivity, revealScope)
+            }
 
-                // 强制更新链路只依赖 context，不依赖 Activity，整体在 ui/update。
-                // 必须放在 Theme 内部调用 —— 弹窗要读 LocalBgColors。
-                ForceUpdateFlow(context)
+            CompositionLocalProvider(LocalThemeReveal provides themeReveal) {
+                Box(Modifier.fillMaxSize()) {
+                    DouyinDownloaderTheme(
+                        darkTheme = isDarkMode,
+                        wallpaperMood = hasCustomBackdrop,
+                        accentFromWallpaper = accentFromWallpaper,
+                        wallpaperRefreshKey = wallpaperTick.intValue + vmWallpaperTick,
+                    ) {
+                        // color 必须透明：Theme 在 content() 之前已经画好了纸色底 + 壁纸层，
+                        // Surface 再铺一层不透明 background 就会把壁纸整个盖掉。
+                        // 这是「背景功能无效」的第二层遮挡（第一层是各 Screen 的 background(c.paper)）。
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            color = Color.Transparent,
+                        ) {
+                            AppNavigation(mainViewModel)
+                        }
+
+                        // 强制更新链路只依赖 context，不依赖 Activity，整体在 ui/update。
+                        // 必须放在 Theme 内部调用 —— 弹窗要读 LocalBgColors。
+                        ForceUpdateFlow(context)
+                    }
+
+                    // 旧主题快照覆盖层：圆内挖空，让下面的新主题透出来。
+                    // 半径涨到盖住整屏对角线时，旧画面已经全部被擦掉，回调里把
+                    // snapshot 置空，这一层随之移除。
+                    themeReveal.snapshot?.let { snap ->
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .drawWithContent {
+                                    val hole = Path().apply {
+                                        addOval(
+                                            Rect(
+                                                center = themeReveal.center,
+                                                radius = themeReveal.radius,
+                                            )
+                                        )
+                                    }
+                                    // Difference = 从整块矩形里减去这个圆
+                                    clipPath(hole, ClipOp.Difference) {
+                                        drawImage(
+                                            image = snap,
+                                            dstSize = IntSize(
+                                                size.width.toInt(),
+                                                size.height.toInt(),
+                                            ),
+                                        )
+                                    }
+                                }
+                        )
+                    }
+                }
             }
         }
     }
