@@ -1,11 +1,9 @@
 package com.knightlsy.douyin.ui.components
 
-import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,7 +24,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -91,9 +88,6 @@ fun BgSegmented(
     val bodyX = remember { Animatable(idx.toFloat()) }        // 主体位置（以段宽为单位）
     val stretch = remember { Animatable(1f) }                  // 主体宽度倍数
     val radius = remember { Animatable(BgMotion.SEG_RADIUS_REST.value) } // 圆角 dp
-    val trailX = remember { Animatable(idx.toFloat()) }       // 拖尾位置
-    val trailStretch = remember { Animatable(1f) }            // 拖尾宽度倍数
-    val trailAlpha = remember { Animatable(0f) }              // 拖尾透明度（静止时不可见）
     var started by remember { mutableStateOf(false) }          // 首帧是否已就位
     var movingRight by remember { mutableStateOf(true) }       // 拉伸的锚点方向
 
@@ -114,23 +108,17 @@ fun BgSegmented(
             radius.snapTo(BgMotion.SEG_RADIUS_REST.value)
             radius.animateTo(BgMotion.SEG_RADIUS_REST.value, BgMotion.segRadiusKeyframes())
         }
-        // 拖尾：60ms 延迟启动，比主体慢半拍 —— 两者重叠的瞬间才有液体感
-        launch {
-            delay(BgMotion.SEG_TRAIL_DELAY_MS)
-            launch { trailX.animateTo(idx.toFloat(), BgMotion.segTrailSpring()) }
-            launch {
-                trailStretch.snapTo(1f)
-                trailStretch.animateTo(1f, BgMotion.segTrailStretchKeyframes())
-            }
-            launch {
-                trailAlpha.snapTo(BgMotion.SEG_TRAIL_ALPHA_START)
-                trailAlpha.animateTo(0f, BgMotion.segTrailAlphaKeyframes())
-            }
-        }
+        /* 拖尾层已移除。
+         *
+         * 原来滑块移动时背后会甩出一道更宽（1.34 倍）、更淡（alpha 0.55→0）
+         * 的绿色影子，用来做「液态」感。实际效果是：
+         *   · 影子比滑块宽出一大截，明显跨过相邻那一格（实测拖尾 476px
+         *     vs 滑块 328px），看着像滑块被拖出一条尾巴
+         *   · 影子靠 scaleX 拉伸，圆角在水平方向被压扁
+         *   · 动画停在中点时 alpha 恰好是 0.34，静态看就是一块发脏的色块
+         * 纯装饰，收益不抵观感损失，整层去掉。滑块回到干净的单层胶囊。
+         */
     }
-
-    // API 31+ 有 RenderEffect 才能真模糊；26–30 退化成半透明矩形（见 BgMotion 注释）
-    val hasBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
     BoxWithConstraints(
         modifier
@@ -140,7 +128,7 @@ fun BgSegmented(
             // 但完全透明又会让控件失去边界 —— 三条文字像浮在卡片上。
             // 用 hair 色打 10% 透明度当「凹槽」，两种主题下都成立：
             // 深色主题 hair 偏亮 → 槽比卡片略亮；浅色主题 hair 偏深 → 槽比卡片略深。
-            .background(c.hair.copy(alpha = 0.10f), RoundedCornerShape(BgRadius.r3)),
+            .background(c.hair.copy(alpha = 0.20f), RoundedCornerShape(BgRadius.r3)),
             // 不画外描边。
             //
             // 这一段之前有两版：先是 .clip(shape).border(...)（被 clip 裁成半像素脏边），
@@ -153,31 +141,6 @@ fun BgSegmented(
         val segW = maxWidth / n
         val segWpx = with(LocalDensity.current) { segW.toPx() }
         val pillH = BgMotion.TOUCH_HEIGHT_MIN - BgMotion.SEG_PILL_INSET * 2
-
-        /* ── 拖尾层（画在主体下面） ── */
-        // 拖尾永远朝运动反方向甩：向右移动时以右缘为锚，超宽的部分留在左侧身后
-        Box(
-            Modifier
-                .align(Alignment.CenterStart)
-                .width(segW)
-                .height(pillH)
-                .then(if (hasBlur) Modifier.blur(BgMotion.SEG_TRAIL_BLUR) else Modifier)
-                .graphicsLayer {
-                    translationX = trailX.value * segWpx
-                    scaleX = trailStretch.value
-                    transformOrigin = TransformOrigin(if (movingRight) 1f else 0f, 0.5f)
-                }
-                // 圆角要按拉伸倍数补偿：scaleX 会把圆角在水平方向压扁，
-                // 12dp 的圆被压成椭圆角，看起来就是「左边方、右边圆」的接缝。
-                // 乘以 stretch 之后，缩放压缩回来的视觉圆角才是恒定的。
-                .clip(RoundedCornerShape((radius.value * trailStretch.value).dp))
-                .background(
-                    c.success.copy(
-                        alpha = if (hasBlur) trailAlpha.value
-                        else trailAlpha.value * BgMotion.SEG_TRAIL_DEGRADE_ALPHA
-                    )
-                ),
-        )
 
         /* ── 主体滑块 ── */
         // transformOrigin 钉在运动方向的后缘：向右移动时以左缘为锚，
