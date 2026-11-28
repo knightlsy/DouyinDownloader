@@ -135,7 +135,12 @@ fun BgSegmented(
     BoxWithConstraints(
         modifier
             .height(BgMotion.TOUCH_HEIGHT_MIN)
-            .clip(RoundedCornerShape(BgRadius.r3)),
+            .clip(RoundedCornerShape(BgRadius.r3))
+            // 极淡的凹槽底：不画描边（描边会把三段切成三个格子），
+            // 但完全透明又会让控件失去边界 —— 三条文字像浮在卡片上。
+            // 用 hair 色打 10% 透明度当「凹槽」，两种主题下都成立：
+            // 深色主题 hair 偏亮 → 槽比卡片略亮；浅色主题 hair 偏深 → 槽比卡片略深。
+            .background(c.hair.copy(alpha = 0.10f), RoundedCornerShape(BgRadius.r3)),
             // 不画外描边。
             //
             // 这一段之前有两版：先是 .clip(shape).border(...)（被 clip 裁成半像素脏边），
@@ -162,7 +167,10 @@ fun BgSegmented(
                     scaleX = trailStretch.value
                     transformOrigin = TransformOrigin(if (movingRight) 1f else 0f, 0.5f)
                 }
-                .clip(RoundedCornerShape(radius.value.dp))
+                // 圆角要按拉伸倍数补偿：scaleX 会把圆角在水平方向压扁，
+                // 12dp 的圆被压成椭圆角，看起来就是「左边方、右边圆」的接缝。
+                // 乘以 stretch 之后，缩放压缩回来的视觉圆角才是恒定的。
+                .clip(RoundedCornerShape((radius.value * trailStretch.value).dp))
                 .background(
                     c.success.copy(
                         alpha = if (hasBlur) trailAlpha.value
@@ -184,7 +192,8 @@ fun BgSegmented(
                     scaleX = stretch.value
                     transformOrigin = TransformOrigin(if (movingRight) 0f else 1f, 0.5f)
                 }
-                .clip(RoundedCornerShape(radius.value.dp))
+                // 同上：拉伸 1.22 倍时圆角同步放大，避免被 scaleX 压成方角
+                .clip(RoundedCornerShape((radius.value * stretch.value).dp))
                 .background(c.success),
         )
 
@@ -194,7 +203,10 @@ fun BgSegmented(
                 val isOn = i == idx
                 // 选中变色 + 字重变化，200ms（规范 ③ 同款节奏）
                 val textColor by animateColorAsState(
-                    targetValue = if (isOn) c.paper else c.ink3,
+                    // ink3 在深色主题下压在半透明槽上几乎读不出（截图里「浅色」
+                    // 那两个字接近不可见）。提到 ink2 保住可读性，选中态仍靠
+                    // 滑块底色 + paper 色文字区分。
+                    targetValue = if (isOn) c.paper else c.ink2,
                     animationSpec = tween(BgMotion.TEXT_MS),
                     label = "segTextColor",
                 )
