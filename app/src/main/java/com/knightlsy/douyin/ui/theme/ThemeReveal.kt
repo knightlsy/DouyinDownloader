@@ -3,8 +3,8 @@ package com.knightlsy.douyin.ui.theme
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
@@ -85,13 +85,23 @@ class ThemeRevealState(
         val target = maxRadiusFor(from)
         scope.launch {
             try {
+                /* 曲线上必须让「起点」有一小段独占时间，否则看不出圆是从哪长出来的。
+                 *
+                 * 原来用 tween(520, emphasized-decelerate (0.2,0,0,1))：这条曲线前段极猛，
+                 * 从按钮到最远角约 1700px 的行程里，t=100ms 时半径已经 1000px 以上 ——
+                 * 起点只存在几十毫秒，眼睛抓不住，看上去就像整屏从中心均匀散开。
+                 *
+                 * 现在用 keyframes：前 110ms 只长到 12%，起点在按钮位置清晰可见一小会儿，
+                 * 之后再加速铺满。总时长也放到 620ms。
+                 */
                 animate(
                     initialValue = 0f,
                     targetValue = target,
-                    animationSpec = tween(
-                        durationMillis = 520,
-                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f),
-                    ),
+                    animationSpec = keyframes {
+                        durationMillis = 620
+                        (target * 0.12f) at 110
+                        (target * 0.55f) at 300
+                    },
                 ) { value, _ -> radius = value }
             } finally {
                 snapshot = null
