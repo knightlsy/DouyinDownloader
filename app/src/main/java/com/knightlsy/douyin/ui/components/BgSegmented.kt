@@ -135,28 +135,15 @@ fun BgSegmented(
     BoxWithConstraints(
         modifier
             .height(BgMotion.TOUCH_HEIGHT_MIN)
-            .clip(RoundedCornerShape(BgRadius.r3))
-            // 描边必须在 clip **之后**用 drawBehind 画在裁剪区内部。
+            .clip(RoundedCornerShape(BgRadius.r3)),
+            // 不画外描边。
             //
-            // 原来写的是 .clip(shape).border(stroke, shape)：Compose 的 modifier 链
-            // 后写的在内层，border 会被前面的 clip 裁掉外半圈 —— 1px 只剩半像素，
-            // 圆角处再叠一层抗锯齿的灰边。静止时（动画停下来）这条发脏的硬边就站
-            // 在视觉最前面，看着像「控件被一个突兀的框兜住」。
-            // 现在整条描边完整落在裁剪区内，宽度和颜色都是真实的 1px。
-            .drawBehind {
-                val stroke = BgSpace.hair.toPx()
-                val inset = stroke / 2f
-                drawRoundRect(
-                    color = c.hair,
-                    topLeft = Offset(inset, inset),
-                    size = Size(size.width - stroke, size.height - stroke),
-                    cornerRadius = CornerRadius(
-                        BgRadius.r3.value.dp.toPx() - inset,
-                        BgRadius.r3.value.dp.toPx() - inset,
-                    ),
-                    style = Stroke(stroke),
-                )
-            },
+            // 这一段之前有两版：先是 .clip(shape).border(...)（被 clip 裁成半像素脏边），
+            // 后来改成 drawBehind 内描边（边清楚了，但更显眼）。两版都是错的 ——
+            // 反馈要的不是「把这条边框画干净」，而是**这条边框不该存在**：
+            // 三段按钮本来是一块连续的玻璃，外面再兜一圈线，视觉上就把它切成
+            // 「三个被框住的格子」，滑块移动时尤其像被格子边界拦住。
+            // 控件自身的层次已经够：玻璃底 + 实色滑块 + 两侧文字明暗，不需要外框。
     ) {
         val segW = maxWidth / n
         val segWpx = with(LocalDensity.current) { segW.toPx() }

@@ -177,22 +177,29 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                 // 所以 history ↔ settings 这种同层切换永远走同一侧，从设置点回历史
                 // 时画面还是从右边进来，方向是反的。
                 val forward = screenOrder(targetState) >= screenOrder(initialState)
+
+                /* 纯水平平移，不做缩放。
+                 *
+                 * 原来每一侧都带 scaleIn/scaleOut(0.92)：新页从 92% 放大到 100%，
+                 * 旧页缩到 92% 退出去。问题是缩放让页面边缘离开了容器边界 ——
+                 * 缩小的那一瞬间，内容区四周会露出一圈父容器背景，正好和上方
+                 * 标题栏接出一条横向分界线（浅色内容 + 深色背景交替时最刺眼）。
+                 * 而且旧页只滑出 1/3（-it/3），两页大面积重叠、又都在 fade 的
+                 * 中间态，叠出一层灰白色过渡带，看起来像屏幕被一道线切成两半。
+                 *
+                 * 现在两页都是整屏宽地平移：新页从一侧进来，旧页从另一侧**完整**
+                 * 滑出去。任何时刻边缘都在屏幕外，不会露出背景，也就不存在那条线。
+                 * fade 只保留很短一段（140ms），用来盖住交界处的一两帧。 */
+                val fadeMs = 140
                 if (forward) {
-                    // 前进：新页从右侧整屏滑入并把前一层顶回去（92% → 100%）
-                    (scaleIn(initialScale = 0.92f, animationSpec = tween(duration)) +
-                        slideInHorizontally(tween(duration)) { it } + fadeIn(tween(duration)))
+                    (slideInHorizontally(tween(duration)) { it } + fadeIn(tween(fadeMs)))
                         .togetherWith(
-                            scaleOut(targetScale = 0.92f, animationSpec = tween(duration)) +
-                                slideOutHorizontally(tween(duration)) { -it / 3 } + fadeOut(tween(duration))
+                            slideOutHorizontally(tween(duration)) { -it } + fadeOut(tween(fadeMs))
                         )
                 } else {
-                    // 返回：新页从左侧回位（只走 1/3，配合放大回全屏的观感），
-                    // 前一层整屏向右滑出
-                    (scaleIn(initialScale = 0.92f, animationSpec = tween(duration)) +
-                        slideInHorizontally(tween(duration)) { -it / 3 } + fadeIn(tween(duration)))
+                    (slideInHorizontally(tween(duration)) { -it } + fadeIn(tween(fadeMs)))
                         .togetherWith(
-                            scaleOut(targetScale = 0.92f, animationSpec = tween(duration)) +
-                                slideOutHorizontally(tween(duration)) { it } + fadeOut(tween(duration))
+                            slideOutHorizontally(tween(duration)) { it } + fadeOut(tween(fadeMs))
                         )
                 }
             },
