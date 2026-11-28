@@ -838,6 +838,12 @@ final class ImmersiveUi {
                 || isLandscapeFeed(activity)
                 || decor == null
                 || !canDownload()
+                // 播放中一律不显示。
+                // 原来这里没有播放态守卫 —— scanOnce 里「!keepUiHidden 就 show」的那个
+                // 条件是「沉浸式是否收起 UI」，跟播放与否无关，于是播放过程中也会把
+                // 按钮拉起来，和 onPlaybackState 里 playing 时的 remove 形成拉锯。
+                // 按钮的语义是「暂停了才能下载」，所以在这里兜住。
+                || PlaybackState.isPlaying()
                 || !(decor instanceof FrameLayout container)) {
             removeDownloadButton();
             return;
@@ -896,24 +902,11 @@ final class ImmersiveUi {
         container.addView(button, params);
         button.bringToFront();
         downloadButton = new WeakReference<>(button);
-        MAIN.postDelayed(() -> repositionDownloadButton(button, decor), 120L);
+        // 位置是固定的比例值，不依赖抖音布局，所以不需要延迟重算。
+        // 原来这里 postDelayed(120ms) 重算一次，本意是等布局稳定 ——
+        // 但抖音的布局变更往往更晚，这一次重算照样拿到旧值，反而掩盖了问题。
         Log.i(DouyinModule.TAG,
                 "pause download button shown: top=" + params.topMargin);
-    }
-
-    private static void repositionDownloadButton(TextView button, View decor) {
-        if (downloadButton.get() != button
-                || !canDownload()
-                || !(button.getLayoutParams() instanceof FrameLayout.LayoutParams params)) {
-            return;
-        }
-        params.topMargin = resolveDownloadButtonTop(
-                decor,
-                params.width,
-                dp(decor, 10)
-        );
-        button.setLayoutParams(params);
-        button.bringToFront();
     }
 
     private static void removeDownloadButton() {
@@ -928,30 +921,29 @@ final class ImmersiveUi {
         downloadButton.clear();
     }
 
+    /**
+     * 下载按钮的纵向位置：屏幕高度 30% 处，也就是右侧头像/作者信息的上方。
+     *
+     * 【为什么不再探测抖音自己的右侧栏】
+     * 原来靠 findActiveRightMenuTop / findRightActionTop 去抓
+     * FeedRightScaleView（右侧操作栏）或头像按钮组的实际 top，再把按钮放在它上方。
+     * 问题是**暂停那一刻抖音的布局往往还没稳定**：抓到的常是某一层的中间态
+     * （比如头像自己的 top 或操作栏容器的 top），按钮就被算到了头像上；
+     * 加进容器后只 postDelayed 120ms 重算一次，而抖音的布局变更往往更晚，
+     * 这一次重算仍然拿到旧值 —— 表现就是「错位到头像，必须重新暂停再播放才归位」。
+     *
+     * 暂停时右侧栏的最终位置在各机型上差异不大（都从屏高 35%~42% 起），
+     * 固定 30% 就稳定落在头像上方，而且完全不依赖布局时序。
+     * 上下留 18%~45% 的夹紧，避免极端分辨率下跑到屏幕外。
+     */
     private static int resolveDownloadButtonTop(View decor, int size, int gap) {
-        int[] rootLocation = new int[2];
-        decor.getLocationOnScreen(rootLocation);
-        int nativeTop = findActiveRightMenuTop(
-                decor,
-                rootLocation[0],
-                rootLocation[1],
-                decor.getWidth(),
-                decor.getHeight()
-        );
-        if (nativeTop == Integer.MAX_VALUE) {
-            nativeTop = findRightActionTop(
-                    decor,
-                    rootLocation[0],
-                    rootLocation[1],
-                    decor.getWidth(),
-                    decor.getHeight()
-            );
+        int height = decor.getHeight();
+        if (height <= 0) {
+            return 0;
         }
-        int desired = nativeTop == Integer.MAX_VALUE
-                ? Math.round(decor.getHeight() * 0.38f)
-                : nativeTop - rootLocation[1] - size - gap;
-        int minimum = Math.round(decor.getHeight() * 0.20f);
-        int maximum = Math.max(minimum, Math.round(decor.getHeight() * 0.60f));
+        int desired = Math.round(height * 0.30f);
+        int minimum = Math.round(height * 0.18f);
+        int maximum = Math.max(minimum, Math.round(height * 0.45f));
         return Math.max(minimum, Math.min(maximum, desired));
     }
 
