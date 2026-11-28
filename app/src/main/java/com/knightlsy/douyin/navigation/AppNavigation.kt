@@ -2,6 +2,8 @@ package com.knightlsy.douyin.navigation
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.using
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -178,30 +180,31 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                 // 时画面还是从右边进来，方向是反的。
                 val forward = screenOrder(targetState) >= screenOrder(initialState)
 
-                /* 纯水平平移，不做缩放。
+                /* 纯水平平移。三个「线」的来源一并去掉：
                  *
-                 * 原来每一侧都带 scaleIn/scaleOut(0.92)：新页从 92% 放大到 100%，
-                 * 旧页缩到 92% 退出去。问题是缩放让页面边缘离开了容器边界 ——
-                 * 缩小的那一瞬间，内容区四周会露出一圈父容器背景，正好和上方
-                 * 标题栏接出一条横向分界线（浅色内容 + 深色背景交替时最刺眼）。
-                 * 而且旧页只滑出 1/3（-it/3），两页大面积重叠、又都在 fade 的
-                 * 中间态，叠出一层灰白色过渡带，看起来像屏幕被一道线切成两半。
+                 * 0. scale：原来两侧都带 scaleIn/scaleOut(0.92)，页面边缘会离开
+                 *    容器边界、露出父容器背景，和标题栏接出一条横向分界线。
                  *
-                 * 现在两页都是整屏宽地平移：新页从一侧进来，旧页从另一侧**完整**
-                 * 滑出去。任何时刻边缘都在屏幕外，不会露出背景，也就不存在那条线。
-                 * fade 只保留很短一段（140ms），用来盖住交界处的一两帧。 */
-                val fadeMs = 140
-                if (forward) {
-                    (slideInHorizontally(tween(duration)) { it } + fadeIn(tween(fadeMs)))
-                        .togetherWith(
-                            slideOutHorizontally(tween(duration)) { -it } + fadeOut(tween(fadeMs))
-                        )
+                 * 1. fade：两页都半透明时会露出底下那份纸色，形成一条过渡带。
+                 *    纯水平平移不需要交叉淡入 —— 一页进、一页出，任何时刻至少
+                 *    有一页是不透明的，永远不会透出底色。
+                 *
+                 * 2. SizeTransform 的 clip：AnimatedContent 默认在尺寸插值时裁剪
+                 *    内容，裁剪窗口的边界正好落在两页交界处，那本身就是一条硬边。
+                 *    两页都是 fillMaxSize、尺寸一致，尺寸变换本来就没有意义，
+                 *    直接关掉裁剪。
+                 */
+                val enter = if (forward) {
+                    slideInHorizontally(tween(duration)) { it }
                 } else {
-                    (slideInHorizontally(tween(duration)) { -it } + fadeIn(tween(fadeMs)))
-                        .togetherWith(
-                            slideOutHorizontally(tween(duration)) { it } + fadeOut(tween(fadeMs))
-                        )
+                    slideInHorizontally(tween(duration)) { -it }
                 }
+                val exit = if (forward) {
+                    slideOutHorizontally(tween(duration)) { -it }
+                } else {
+                    slideOutHorizontally(tween(duration)) { it }
+                }
+                (enter togetherWith exit).using(SizeTransform(clip = false))
             },
             label = "screen_transition"
         ) { screen ->

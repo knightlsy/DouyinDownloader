@@ -148,6 +148,47 @@ private fun animateColorScheme(target: ColorScheme): ColorScheme {
     )
 }
 
+/**
+ * 把 [BgColors] 也纳入和 [animateColorScheme] 完全相同的补间。
+ *
+ * 这是「标题和主页面换色不同步」的根因修复。
+ *
+ * 原来只有 Material 的 colorScheme 走了 420ms 逐色补间，而 UI 层实际读的是
+ * LocalBgColors（grep MaterialTheme.colorScheme 是 0 处），它却只是
+ * `baseTokens` 直接赋值 —— 瞬时切换。于是同一帧里两套颜色源以两种方式变化：
+ *   · 用 LocalBgColors 的（标题、Tab 文字、各类卡片底色）→ 瞬间跳到新色
+ *   · Material 组件内部吃 colorScheme 的（Surface / 对话框 / 进度圈）→ 420ms 渐变
+ * 用户看到的就是「主页面先换色、标题后换色」，而两者在过渡期间颜色不一致，
+ * 交界处自然显出一条色带 —— 也就是反馈里那条「分界线」。
+ *
+ * 现在两边同 spec、同起始帧，整屏所有颜色以一个整体在过渡。
+ */
+@Composable
+private fun animateBgColors(target: BgColors): BgColors {
+    val spec = tween<Color>(durationMillis = THEME_TRANSITION_MS)
+
+    @Composable
+    fun anim(c: Color): Color =
+        animateColorAsState(targetValue = c, animationSpec = spec, label = "bgColor").value
+
+    return target.copy(
+        ink = anim(target.ink),
+        ink2 = anim(target.ink2),
+        ink3 = anim(target.ink3),
+        ink4 = anim(target.ink4),
+        paper = anim(target.paper),
+        surface = anim(target.surface),
+        raise = anim(target.raise),
+        hair = anim(target.hair),
+        accent = anim(target.accent),
+        accentInk = anim(target.accentInk),
+        success = anim(target.success),
+        glass = anim(target.glass),
+        glassEdge = anim(target.glassEdge),
+        glassTop = anim(target.glassTop),
+    )
+}
+
 /* ══════════ 设计 token 的运行时快照 ══════════ */
 
 /**
@@ -257,11 +298,13 @@ fun DouyinDownloaderTheme(
     val baseTokens = if (darkTheme) DarkTokens else LightTokens
     // 强调色被约束在橙色家族内（WallpaperTint 里锁了明度/饱和度，只改色相），
     // 所以 accentInk 不需要跟着换 —— 明度没变，压在上面的字对比度仍达标。
-    val tokens = if (accentFromWallpaper && wallpaper.accent != null) {
+    val rawTokens = if (accentFromWallpaper && wallpaper.accent != null) {
         baseTokens.copy(accent = wallpaper.accent)
     } else {
         baseTokens
     }
+    // 和 colorScheme 同一个 420ms spec，保证两套颜色源同步过渡
+    val tokens = animateBgColors(rawTokens)
 
     val view = LocalView.current
     if (!view.isInEditMode) {
