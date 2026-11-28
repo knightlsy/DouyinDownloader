@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.ui.components.BgGhostButton
 import com.knightlsy.douyin.ui.components.bgGlassSurface
-import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
@@ -71,8 +70,7 @@ fun LogScreen() {
             // 不铺纸色：Theme 已经铺过底，这里再铺一层会把壁纸层整个盖住
             // （这就是「背景功能开了没效果」的根因 —— 跟壁纸读不到无关）
     ) {
-
-        BgHair()
+        // 顶部通宽实线已去掉：Tab 栏自带玻璃底和边框，不需要再压一条硬边
 
         Column(
             Modifier

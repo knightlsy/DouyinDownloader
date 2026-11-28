@@ -145,8 +145,10 @@ fun SettingsScreen(
             // 不铺纸色：Theme 已经铺过底，这里再铺一层会把壁纸层整个盖住
             // （这就是「背景功能开了没效果」的根因 —— 跟壁纸读不到无关）
     ) {
-        BgHair()
-
+        // 原来这里有一条 BgHair()：通宽 1dp 实色线，紧贴 Tab 栏下方。
+        // Tab 栏自己已经有玻璃底 + 1dp 边框，再叠一条横贯全屏的实线，
+        // 观感就是内容区被一条硬边「封」在下面 —— 和之前修的切页分界线是同类问题。
+        // 层级靠 Tab 栏本身 + 18dp 留白表达就够了。
         Column(
             Modifier
                 .fillMaxSize()
@@ -710,7 +712,10 @@ private fun RowDivider() {
         Modifier
             .fillMaxWidth()
             .height(1.dp)
-            .background(c.hair.copy(alpha = 0.5f))
+            // 0.5 → 0.26：卡片内 13 条通宽细线，每条都到 50% 边线色时，
+            // 整张卡片看起来像被切成表格。行与行的区隔靠行高和内容层级已经足够，
+            // 线只留一个极轻的暗示。
+            .background(c.hair.copy(alpha = 0.26f))
     )
 }
 

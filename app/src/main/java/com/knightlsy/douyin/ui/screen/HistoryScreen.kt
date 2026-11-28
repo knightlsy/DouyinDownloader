@@ -49,7 +49,6 @@ import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.ui.components.BgCheckBox
-import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.BgMonoLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
@@ -178,7 +177,7 @@ fun HistoryScreen(
             }
         }
 
-        BgHair()
+        // 顶部通宽实线已去掉：Tab 栏自带玻璃底和边框
 
         /* ── 列表 ── */
         if (items.isEmpty()) {
@@ -379,6 +378,6 @@ fun HistoryItemCard(
                 }
             }
         }
-        BgHair()
+        // 底部通宽实线已去掉：列表最后一行到 Tab 栏靠留白区分
     }
 }
