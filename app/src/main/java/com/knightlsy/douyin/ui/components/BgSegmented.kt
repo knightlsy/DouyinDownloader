@@ -142,16 +142,33 @@ fun BgSegmented(
         val segWpx = with(LocalDensity.current) { segW.toPx() }
         val pillH = BgMotion.TOUCH_HEIGHT_MIN - BgMotion.SEG_PILL_INSET * 2
 
+        /* 横向内缩。
+         *
+         * 原来只有高度方向缩了 SEG_PILL_INSET，宽度是整格 segW、位置也贴格边。
+         * 容器圆角 BgRadius.r3 = 20dp，滑块圆角只有 12dp —— 滑块落在第一格
+         * （跟随系统）或第三格（浅色）时，边缘直接贴到容器边缘，被容器的
+         * 20dp 圆角裁掉一个角，切出一条直边，观感就是「绿块被框线挡住」。
+         * 落在中间那格不贴边，所以不会有这个问题。
+         *
+         * 纵向 5dp 不够：容器圆角在 x=5dp 处的边界是 y = 20 - √(20²-15²) ≈ 6.8dp，
+         * 比滑块顶部 5dp 还低，仍然会被裁。这里横向用 8dp（该处边界 y≈4dp < 5dp），
+         * 四周都留出余量，滑块完全不接触容器圆角。
+         */
+        val pillInsetH = 8.dp
+        val pillW = segW - pillInsetH * 2
+        val pillInsetPx = with(LocalDensity.current) { pillInsetH.toPx() }
+
         /* ── 主体滑块 ── */
         // transformOrigin 钉在运动方向的后缘：向右移动时以左缘为锚，
         // 拉伸全部加在前缘上 —— 才是「前缘冲出」，而不是向两边均匀变胖
         Box(
             Modifier
                 .align(Alignment.CenterStart)
-                .width(segW)
+                .width(pillW)
                 .height(pillH)
                 .graphicsLayer {
-                    translationX = bodyX.value * segWpx
+                    // 每格居中：格起点 + 内缩
+                    translationX = bodyX.value * segWpx + pillInsetPx
                     scaleX = stretch.value
                     transformOrigin = TransformOrigin(if (movingRight) 0f else 1f, 0.5f)
                 }
