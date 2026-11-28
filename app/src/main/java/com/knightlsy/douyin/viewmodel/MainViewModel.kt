@@ -252,10 +252,13 @@ class MainViewModel @JvmOverloads constructor(
                     // 主提示说人话，诊断信息折叠在后面（仍然可复制）
                     val head = "视频可能已被作者删除，或已设为私密"
                     val msg = if (diag != null) "$head\n\n$diag" else head
-                    if (diag != null) {
-                        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("parse_diag", "无法获取内容信息\n$diag"))
-                    }
+                    // 不再把诊断文本塞进剪贴板。
+                    //
+                    // 原来这里 setPrimaryClip 会**静默覆盖用户刚复制的分享链接** ——
+                    // 而「抖音复制 → 切回 App 自动识别」正是本应用引导用户养成的核心流程。
+                    // 一次解析失败之后，自动填充和「粘贴」按钮会同时失灵（剪贴板里
+                    // 已经是诊断文本），用户完全不知道为什么。
+                    // 诊断信息仍保留在 msg 里，由界面上的「复制诊断」按钮按需触发。
                     _uiState.value = _uiState.value.copy(isLoading = false, error = msg)
                     return@launch
                 }

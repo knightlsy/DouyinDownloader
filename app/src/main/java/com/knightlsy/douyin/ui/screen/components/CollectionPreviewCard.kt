@@ -26,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -238,7 +237,12 @@ fun CollectionPreviewCard(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.5.sp,
                 letterSpacing = 1.4.sp,
-                color = Color(0xFF052A2A),
+                // 不能硬编码深青：这个色是照深色主题的绿底选的，
+                // 浅色主题的绿（#287A60）上压深青只有 2.9:1，文字几乎读不出。
+                // 用 c.paper 让两种主题都成立 ——
+                // 深色主题 paper 是深色，压在浅绿底上；浅色主题 paper 是白，
+                // 压在深绿底上。与分段控件选中态的处理保持一致。
+                color = c.paper,
             )
         }
     }

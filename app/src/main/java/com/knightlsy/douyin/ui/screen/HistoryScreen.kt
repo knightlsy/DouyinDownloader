@@ -207,8 +207,17 @@ fun HistoryScreen(
                         isSelected = item.id in selectedIds,
                         isSelectMode = isSelectMode,
                         onClick = {
-                            if (isSelectMode) viewModel.toggleSelect(item.id)
-                            else viewModel.toggleSelectMode()
+                            if (isSelectMode) {
+                                viewModel.toggleSelect(item.id)
+                            } else {
+                                // 单击 = 选中这一条并进入选择模式，与长按行为一致。
+                                //
+                                // 原来只 toggleSelectMode() —— 点一条记录，视频没打开、
+                                // 也没有任何勾选出现，只是顶部多出一行「已选 0」。
+                                // 这是最反直觉的第三种结果，用户完全猜不到发生了什么。
+                                viewModel.toggleSelectMode()
+                                viewModel.toggleSelect(item.id)
+                            }
                         },
                         onLongClick = {
                             if (!isSelectMode) {
