@@ -46,6 +46,9 @@ final class ImmersiveUi {
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<View, ViewGroup.LayoutParams> EXPANDED_VIEWPORTS =
             Collections.synchronizedMap(new WeakHashMap<>());
+    /** 上一次内容检查是否处于「拿不到 model」状态；只用于状态翻转时打日志。 */
+    private static volatile boolean contentUnavailableLogged;
+
     private static final ViewTreeObserver.OnPreDrawListener HIDDEN_VIEW_GUARD =
             () -> {
                 reassertHiddenViews();
@@ -1954,6 +1957,22 @@ final class ImmersiveUi {
         if (model == null) {
             // 离开信息流（搜索页、个人页等）后不要留下上次的图文标记。
             PlaybackState.setPhotoContent(false);
+            /* 拿不到 model 时原来完全静默 —— 而这是排查「某个页面功能全失效」的
+             * 关键信号：FeedContentTracker 只 hook BaseListFragmentPanel，
+             * 如果某个页面（比如短剧剧场页）用的不是这个容器，current() 会一直
+             * 返回 null，整条识别+跳过链路在该页面静默失效，连"识别不出来"都看不到。
+             * 只在状态翻转时打一次，避免 scan 每 100ms 刷屏。 */
+            if (!contentUnavailableLogged) {
+                contentUnavailableLogged = true;
+                Log.i(DouyinModule.TAG,
+                        "feed content unavailable: FeedContentTracker returned null"
+                                + " (page container may not be BaseListFragmentPanel)");
+            }
+        } else {
+            if (contentUnavailableLogged) {
+                contentUnavailableLogged = false;
+                Log.i(DouyinModule.TAG, "feed content available again");
+            }
         }
         if (model != null) {
             PlaybackState.setPhotoContent(model.photoContent);
@@ -1983,7 +2002,10 @@ final class ImmersiveUi {
             resetFilterCandidate();
             if (!model.aid.equals(lastAcceptedAid)) {
                 lastAcceptedAid = model.aid;
-                Log.d(DouyinModule.TAG,
+                // 用 Log.i 而不是 Log.d：这行是排查「某个内容为什么没被识别成广告」
+                // 的唯一入口（含 aid/type/isAd/rawAd/adMarkers）。降到 d 级的话
+                // 一旦将来有人给 proguard 加 assumenosideeffects 剥 v/d，用户就再也抓不到。
+                Log.i(DouyinModule.TAG,
                         "feed item accepted as video: "
                                 + model.classificationDetails());
             }
