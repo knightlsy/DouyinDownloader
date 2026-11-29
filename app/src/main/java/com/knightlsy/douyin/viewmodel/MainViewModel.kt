@@ -14,6 +14,7 @@ import com.knightlsy.douyin.data.CloudSyncRepository
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
+import com.knightlsy.douyin.data.DownloadKeepAliveService
 import com.knightlsy.douyin.data.DownloadNotificationHelper
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
@@ -442,10 +443,20 @@ class MainViewModel @JvmOverloads constructor(
             }
         }
         activeJobs[taskId] = job
+        // 下载开始：拉起前台服务保活。
+        // 没有它的话，用户切到别的 App 被系统回收时，onCleared 会取消所有 job，
+        // 而通知栏还挂着「下载中 x%」—— 给人的预期恰恰是能后台。
+        DownloadKeepAliveService.start(getApplication<Application>())
         // 两参 remove：只删自己这条。（不能写在 launch 体内的 finally 里 ——
         // `val job = launch { ... job ... }` 的 lambda 内看不到正在初始化的 job。
         // 任务极快完成时单参 remove 会把同 taskId 的**新** job 一起摘掉，留下残留条目）
-        job.invokeOnCompletion { activeJobs.remove(taskId, job) }
+        job.invokeOnCompletion {
+            activeJobs.remove(taskId, job)
+            // 最后一个任务结束时撤掉保活，避免常驻通知白挂着
+            if (activeJobs.isEmpty()) {
+                DownloadKeepAliveService.stop(getApplication<Application>())
+            }
+        }
     }
 
     fun retryDownload(taskId: String) {

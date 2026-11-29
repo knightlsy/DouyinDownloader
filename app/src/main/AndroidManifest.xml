@@ -13,6 +13,9 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 下载期间保活：没有前台服务时，切后台被回收会让所有下载任务静默消失 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- 强制更新需要在本应用内触发 APK 安装，而不是丢给浏览器 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -85,6 +88,12 @@
             android:exported="false"
             tools:ignore="ExportedContentProvider" />
 
+        <!-- 下载保活。dataSync 类型与「传输数据」的实际行为一致，
+             Android 14+ 必须声明且类型要匹配，否则 startForeground 抛异常 -->
+        <service
+            android:name=".data.DownloadKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 
 </manifest>
