@@ -193,6 +193,13 @@ fun SettingsScreen(
             // 以下三个键在 hook 侧一直生效，但此前设置页没有任何入口（用户控不了的隐形行为）
             var showDanmaku by remember { mutableStateOf(FilterPreferences.DEFAULT_SHOW_DANMAKU) }
             var doubleTapComments by remember { mutableStateOf(false) }
+            var hideFluxComponents by remember {
+                mutableStateOf(FilterPreferences.DEFAULT_HIDE_FLUX_COMPONENTS)
+            }
+            // 评论区媒体保存：CommentHook 长按带图片/语音的评论时出现保存入口
+            var commentDownload by remember {
+                mutableStateOf(FilterPreferences.DEFAULT_COMMENT_DOWNLOAD)
+            }
             var videoQuality by remember { mutableStateOf(FilterPreferences.DEFAULT_VIDEO_QUALITY) }
             var qualityDialogOpen by remember { mutableStateOf(false) }
 
@@ -213,6 +220,8 @@ fun SettingsScreen(
                     val bdt = prefs?.let { FilterPreferences.readBlockDoubleTap(it) }
                     val sd = prefs?.let { FilterPreferences.readShowDanmaku(it) }
                     val dtc = prefs?.let { FilterPreferences.readDoubleTapComments(it) }
+                    val hfc = prefs?.let { FilterPreferences.readHideFluxComponents(it) }
+                    val cdl = prefs?.let { FilterPreferences.readCommentDownload(it) }
                     val vq = prefs?.let { FilterPreferences.readVideoQuality(it) }
                     withContext(Dispatchers.Main) {
                         bridgeConnected = conn
@@ -230,6 +239,8 @@ fun SettingsScreen(
                             bdt?.let { blockDoubleTap = it }
                             sd?.let { showDanmaku = it }
                             dtc?.let { doubleTapComments = it }
+                            hfc?.let { hideFluxComponents = it }
+                            cdl?.let { commentDownload = it }
                             vq?.let { videoQuality = it }
                         }
                     }
@@ -444,6 +455,46 @@ fun SettingsScreen(
                          onChange = { enabled ->
                              immersiveEnabled = enabled
                              writeModulePref(FilterPreferences.KEY_IMMERSIVE_ENABLED, enabled)
+                         },
+                     )
+                     RowDivider()
+                     /*
+                      * 数据源层移除组件，和上面的「沉浸式播放」是两套机制：
+                      *   沉浸式 = 白名单，只留视频层，其余 View 全 alpha=0，
+                      *            还要 OnPreDraw 每帧重新断言防刷新复活；
+                      *   这一项 = 黑名单，只摘点赞/标题/音乐封面，让宿主根本不创建它们，
+                      *            不占布局、不绘制、不需要每帧重断言。
+                      * 所以它能在「不想全屏沉浸、只想去掉几个碍眼的」场景下用。
+                      * 改这个开关要重启抖音（hook 是进程启动时装的）。
+                      */
+                     SettingsSwitchRow(
+                         title = "精简播放页组件",
+                         description = "移除点赞、标题、音乐封面（比隐藏更省电）· 需重启抖音",
+                         checked = hideFluxComponents,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             hideFluxComponents = enabled
+                             writeModulePref(
+                                 FilterPreferences.KEY_HIDE_FLUX_COMPONENTS,
+                                 enabled,
+                             )
+                         },
+                     )
+                     RowDivider()
+                     // 评论区媒体保存：入口是我们自己的悬浮按钮 + 选择框
+                     // （CommentHook），不依赖抖音混淆过的「保存到相册」链路。
+                     // 改这个开关要重启抖音（hook 是进程启动时装的）。
+                     SettingsSwitchRow(
+                         title = "保存评论图片/语音",
+                         description = "长按带图片或语音的评论时出现保存入口（图片进相册、语音转 MP3）· 需重启抖音",
+                         checked = commentDownload,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             commentDownload = enabled
+                             writeModulePref(
+                                 FilterPreferences.KEY_COMMENT_DOWNLOAD,
+                                 enabled,
+                             )
                          },
                      )
                      RowDivider()

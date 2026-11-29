@@ -90,6 +90,24 @@ public final class DouyinModule extends XposedModule {
                     QualityHooks.install(this, param.getClassLoader(), preferences);
                 }
         );
+        installSubsystem(
+                "flux component removal",
+                () -> {
+                    SharedPreferences preferences = getRemotePreferences(
+                            com.zz.douyin.FilterPreferences.NAME
+                    );
+                    FluxComponentHook.install(this, param.getClassLoader(), preferences);
+                }
+        );
+        installSubsystem(
+                "comment media download",
+                () -> {
+                    SharedPreferences preferences = getRemotePreferences(
+                            com.zz.douyin.FilterPreferences.NAME
+                    );
+                    CommentHook.install(this, param.getClassLoader(), preferences);
+                }
+        );
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
     }
 

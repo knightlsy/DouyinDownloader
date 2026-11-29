@@ -35,6 +35,28 @@ public final class FilterPreferences {
     public static final String KEY_DOUBLE_TAP_COMMENTS = "double_tap_comments";
     public static final String KEY_VIDEO_QUALITY = "video_quality";
 
+    /*
+     * 播放页组件移除（数据源层）。
+     *
+     * 和 immersive_enabled 是两套东西，别混：
+     *   immersive_enabled 是白名单 —— 只留视频层，其余 View 全部 alpha=0
+     *                      （ImmersiveUi.hideOutsidePreservedPaths），
+     *                      还要靠 OnPreDraw 每帧重新断言防刷新复活。
+     *   这一组是黑名单 —— 只摘掉点名的几个组件，让宿主根本不创建它们，
+     *                      其余 UI 保持原样。省布局、省绘制、不用每帧重断言。
+     *
+     * 默认关：摘错组件可能导致宿主空指针，而用户很难联想到是「隐藏点赞」引起的。
+     */
+    public static final String KEY_HIDE_FLUX_COMPONENTS = "hide_flux_components";
+    public static final String KEY_FLUX_BLOCKED_COMPONENTS = "flux_blocked_components";
+
+    /*
+     * 评论区媒体下载（图片 + 语音）。
+     * 打开后长按带图/带语音的评论，会出现模块自己的保存入口：
+     * 图片进相册 Pictures、语音转 MP3 进音乐目录 Music。
+     */
+    public static final String KEY_COMMENT_DOWNLOAD = "comment_download";
+
     /** 清晰度选项：跟随抖音自动调整。 */
     public static final String QUALITY_AUTO = "auto";
     /** 清晰度选项：始终选择可用档位中最高的。 */
@@ -47,6 +69,18 @@ public final class FilterPreferences {
     public static final boolean DEFAULT_SKIP_VIDEOS = false;
     public static final boolean DEFAULT_SHOW_DANMAKU = false;
     public static final boolean DEFAULT_DOUBLE_TAP_COMMENTS = false;
+    public static final boolean DEFAULT_HIDE_FLUX_COMPONENTS = false;
+    /**
+     * 默认只摘这三个。
+     *
+     * 挑的都是「不参与布局计算、不被其他组件按下标引用」的：
+     * DIGG 点赞按钮、TITLE 视频标题、MUSIC_COVER 音乐封面。
+     * COMMENT/SHARE/AVATAR 之类彼此有联动，没放进默认值。
+     */
+    public static final String DEFAULT_FLUX_BLOCKED_COMPONENTS = "DIGG,TITLE,MUSIC_COVER";
+
+    /** 评论区媒体下载：新功能默认关，愿意用的人自己开。 */
+    public static final boolean DEFAULT_COMMENT_DOWNLOAD = false;
 
     private FilterPreferences() {
     }
@@ -97,6 +131,51 @@ public final class FilterPreferences {
                 && preferences.getBoolean(
                 KEY_DOUBLE_TAP_COMMENTS,
                 DEFAULT_DOUBLE_TAP_COMMENTS
+        );
+    }
+
+    public static boolean readHideFluxComponents(SharedPreferences preferences) {
+        return preferences != null
+                && preferences.getBoolean(
+                KEY_HIDE_FLUX_COMPONENTS,
+                DEFAULT_HIDE_FLUX_COMPONENTS
+        );
+    }
+
+    /**
+     * 读取要移除的组件 id 常量名（DIGG / TITLE / MUSIC_COVER ...）。
+     *
+     * 用<b>常量名</b>而不是序号：枚举顺序会随版本调整，按序号定位等于埋雷。
+     * 这些名字在宿主里是明文（FluxComponentId 枚举没混淆），
+     * 只有枚举的<b>值</b>是混淆的，所以按名反射是安全的。
+     */
+    public static List<String> readBlockedComponents(SharedPreferences preferences) {
+        String raw = preferences == null
+                ? DEFAULT_FLUX_BLOCKED_COMPONENTS
+                : preferences.getString(
+                KEY_FLUX_BLOCKED_COMPONENTS,
+                DEFAULT_FLUX_BLOCKED_COMPONENTS
+        );
+        if (raw == null || raw.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (String part : raw.split("[\\r\\n,，;；\\s]+")) {
+            String name = part.trim();
+            if (!name.isEmpty()) {
+                unique.add(name);
+            }
+        }
+        return unique.isEmpty()
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(unique));
+    }
+
+    public static boolean readCommentDownload(SharedPreferences preferences) {
+        return preferences != null
+                && preferences.getBoolean(
+                KEY_COMMENT_DOWNLOAD,
+                DEFAULT_COMMENT_DOWNLOAD
         );
     }
 

@@ -528,8 +528,8 @@ final class VideoDownloader {
         }
     }
 
-    /** 按指定 Accept 下载二进制内容。 */
-    private static void downloadBinary(String url, File target, String accept)
+    // 包内可见：评论区媒体下载（CommentMediaDownloader）复用同一套下载/转码实现
+    static void downloadBinary(String url, File target, String accept)
             throws IOException {
         IOException lastError = null;
         // 两个 UA 都试：CDN 对抖音 UA 有时返回 200 的网页而不是视频，
@@ -596,7 +596,8 @@ final class VideoDownloader {
         return data;
     }
 
-    private static PreparedImage normalizeImage(
+    // 包内可见：评论图片同样要过「AVIF/HEIC 统一转 JPEG」的归一化
+    static PreparedImage normalizeImage(
             Context context,
             File source,
             String mime
@@ -672,7 +673,8 @@ final class VideoDownloader {
         }
     }
 
-    private static final class PreparedImage {
+    // 包内可见：CommentMediaDownloader 取归一化结果的 file/mime
+    static final class PreparedImage {
         final File file;
         final String mime;
 
@@ -682,7 +684,7 @@ final class VideoDownloader {
         }
     }
 
-    private static boolean isGzip(File file) {
+    static boolean isGzip(File file) {
         byte[] head = new byte[2];
         int read;
         try (InputStream input = new FileInputStream(file)) {
@@ -693,7 +695,7 @@ final class VideoDownloader {
         return read == 2 && (head[0] & 0xFF) == 0x1F && (head[1] & 0xFF) == 0x8B;
     }
 
-    private static File gunzip(Context context, File source) throws IOException {
+    static File gunzip(Context context, File source) throws IOException {
         File expanded = File.createTempFile(
                 "douxianren-image-",
                 ".raw",
@@ -1110,7 +1112,8 @@ final class VideoDownloader {
         }
     }
 
-    private static String sniffImageMime(File file) {
+    // 包内可见：评论图片复用同一套容器嗅探 / gzip 解包 / 扩展名推导
+    static String sniffImageMime(File file) {
         byte[] header = new byte[16];
         int read;
         try (InputStream input = new FileInputStream(file)) {
@@ -1159,7 +1162,7 @@ final class VideoDownloader {
         return value.startsWith("image/") ? value : null;
     }
 
-    private static String extensionOf(String mimeType) {
+    static String extensionOf(String mimeType) {
         return switch (mimeType) {
             case "image/png" -> ".png";
             case "image/webp" -> ".webp";

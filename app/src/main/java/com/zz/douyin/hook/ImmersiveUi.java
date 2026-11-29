@@ -833,6 +833,15 @@ final class ImmersiveUi {
         return resolved;
     }
 
+    /**
+     * 评论区媒体下载（CommentHook）复用的当前 Activity 入口。
+     * activeActivity 是私有的 —— 给同包的 CommentHook 开一个包内只读入口，
+     * 免得它为了拿 Activity 再去 hook 一遍 Activity 生命周期（重复 hook 无谓）。
+     */
+    static Activity currentActivity() {
+        return activeActivity();
+    }
+
     private static View activeDecor(Activity activity) {
         if (activity != null) {
             View decor = activity.getWindow().getDecorView();
