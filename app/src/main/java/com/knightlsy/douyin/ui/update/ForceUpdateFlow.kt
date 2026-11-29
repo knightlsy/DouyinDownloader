@@ -295,6 +295,12 @@ fun ForceUpdateFlow(context: Context) {
                             }
                             val id = apkUpdater.startDownload(ep.url, result.version)
                             if (id == null) {
+                                // 「无法创建下载任务」也必须计入失败次数。
+                                // 原来这里绕过了 recordFailure —— 而这条路径在
+                                // ROM 禁用系统下载服务 / 存储受限的机型上会稳定复现，
+                                // 于是那个「3 次失败后放行」的逃生口永远不触发，
+                                // 用户被永久锁死在更新弹窗里，连重试都救不了。
+                                ForceUpdateGuard.recordFailure(context, result.version)
                                 stage = UpdateStage.Failed("无法创建下载任务")
                             } else {
                                 downloadId = id

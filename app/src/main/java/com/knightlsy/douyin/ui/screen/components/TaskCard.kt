@@ -143,6 +143,23 @@ fun TaskCard(
                         color = statusColor,
                     )
                 }
+                // 下载完告诉用户文件在哪。
+                // 原来完成态只有「已完成」三个字 + 一个删除图标，
+                // downloadedFiles 里明明存着完整路径却从不展示 ——
+                // 用户最关心的「下到哪去了」没有任何答案，只能自己翻相册碰运气。
+                if (task.status == DownloadStatus.COMPLETED && task.downloadedFiles.isNotEmpty()) {
+                    val dir = task.downloadedFiles.first()
+                        .substringAfter("/storage/emulated/0/", task.downloadedFiles.first())
+                        .substringBeforeLast("/")
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (dir.isBlank()) "已保存 · ${task.downloadedFiles.size} 个文件"
+                               else "已保存到 $dir · ${task.downloadedFiles.size} 个文件",
+                        fontSize = 9.5.sp,
+                        color = c.ink3,
+                        maxLines = 1,
+                    )
+                }
             }
 
             // 操作：只有图标可点，触摸区 44dp

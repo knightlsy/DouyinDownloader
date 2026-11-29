@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -151,7 +152,9 @@ fun MainScreen(
             // 已经自动复制进剪贴板了。
             val human = raw.substringBefore("\n\n").ifBlank { raw }
             Toast.makeText(context, human, Toast.LENGTH_LONG).show()
-            viewModel.clearError()
+            // 不再 clearError：Toast 几秒就没了，用户一低头就错过全部信息，
+            // 回头看是个「什么都没发生过」的界面，不知道该重试还是换链接。
+            // 错误现在常驻在输入框下方的错误条里，由用户主动关闭。
         }
     }
 
@@ -213,6 +216,16 @@ fun MainScreen(
                     onParse = viewModel::parseAndPreview,
                     onCancel = viewModel::cancelParse,
                 )
+                // 常驻错误条：失败是主流程高频分支（链接失效、断网），
+                // 只靠 Toast 用户根本来不及看。
+                uiState.error?.let { raw ->
+                    Spacer(Modifier.height(10.dp))
+                    ErrorBanner(
+                        message = raw.substringBefore("\n\n").ifBlank { raw },
+                        onRetry = viewModel::parseAndPreview,
+                        onDismiss = viewModel::clearError,
+                    )
+                }
             }
 
             // 预览
@@ -571,6 +584,45 @@ private fun RecentParsesCard(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * 常驻错误条：解析失败时留在输入框下方，直到用户主动关闭或重新解析成功。
+ *
+ * 和 Toast 的分工：Toast 负责「立刻知道出事了」，错误条负责「事后还能查」。
+ * 失败原因原来只走 Toast，几秒就消失，用户回头看界面一片平静，
+ * 既不知道错在哪，也不知道该重试还是换链接。
+ */
+@Composable
+private fun ErrorBanner(
+    message: String,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = LocalBgColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(BgRadius.r2))
+            .background(c.raise)
+            .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
+            .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = message,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = c.ink2,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onRetry) {
+            Text("重试", fontSize = 12.sp, color = c.accent)
+        }
+        TextButton(onClick = onDismiss) {
+            Text("关闭", fontSize = 12.sp, color = c.ink3)
         }
     }
 }
