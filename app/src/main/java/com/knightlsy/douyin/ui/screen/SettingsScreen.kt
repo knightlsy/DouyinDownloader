@@ -1,5 +1,11 @@
 package com.knightlsy.douyin.ui.screen
 
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
@@ -401,120 +407,132 @@ fun SettingsScreen(
                          writeModulePref(FilterPreferences.KEY_MODULE_ENABLED, enabled)
                      },
                  )
-                 RowDivider()
-                 SettingsSwitchRow(
-                     title = "沉浸式播放",
-                     description = "全屏沉浸、隐藏原生控件",
-                     checked = immersiveEnabled,
-                     enabled = bridgeConnected,
-                     onChange = { enabled ->
-                         immersiveEnabled = enabled
-                         writeModulePref(FilterPreferences.KEY_IMMERSIVE_ENABLED, enabled)
-                     },
-                 )
-                 RowDivider()
-                 SettingsSwitchRow(
-                     title = "跳过广告",
-                     description = "自动划走信息流广告",
-                     checked = skipAds,
-                     enabled = bridgeConnected,
-                     onChange = { enabled ->
-                         skipAds = enabled
-                         writeModulePref(FilterPreferences.KEY_SKIP_ADS, enabled)
-                     },
-                 )
-                 RowDivider()
-                 // 这两个默认是 true（FilterPreferences.DEFAULT_SKIP_IMAGES/LIVES），
-                 // 之前没有入口 —— 用户在抖音里会莫名其妙被自动划走图文和直播，
-                 // 却找不到任何开关能关掉。
-                 SettingsSwitchRow(
-                     title = "跳过图文",
-                     description = "自动划走纯图文作品",
-                     checked = skipImages,
-                     enabled = bridgeConnected,
-                     onChange = { enabled ->
-                         skipImages = enabled
-                         writeModulePref(FilterPreferences.KEY_SKIP_IMAGES, enabled)
-                     },
-                 )
-                 RowDivider()
-                 SettingsSwitchRow(
-                     title = "跳过直播",
-                     description = "自动划走直播推荐",
-                     checked = skipLives,
-                     enabled = bridgeConnected,
-                     onChange = { enabled ->
-                         skipLives = enabled
-                         writeModulePref(FilterPreferences.KEY_SKIP_LIVES, enabled)
-                     },
-                 )
-                 RowDivider()
-                 // 防误触双击：ImmersiveUi 一直在读这个 key，但设置页从来没给过入口
-                 SettingsSwitchRow(
-                     title = "防误触双击",
-                     description = "双击屏幕不再点赞或跳进评论，避免误触",
-                     checked = blockDoubleTap,
-                     enabled = bridgeConnected,
-                     onChange = { enabled ->
-                         blockDoubleTap = enabled
-                         writeModulePref(FilterPreferences.KEY_BLOCK_DOUBLE_TAP, enabled)
-                     },
-                 )
-                 RowDivider()
-                 // 沉浸式下保留弹幕：ImmersiveUi:290→:729，之前只有 hook 没有开关
-                 SettingsSwitchRow(
-                     title = "沉浸式保留弹幕",
-                     description = "全屏沉浸时不隐藏弹幕层（关闭时弹幕随其他浮层一起收起）",
-                     checked = showDanmaku,
-                     enabled = bridgeConnected,
-                     onChange = { enabled ->
-                         showDanmaku = enabled
-                         writeModulePref(FilterPreferences.KEY_SHOW_DANMAKU, enabled)
-                     },
-                 )
-                 RowDivider()
-                 // 双击进评论区：ImmersiveUi:292 + DoubleTapGuard。与「防误触双击」互斥 ——
-                 // 一个禁用双击、一个改写双击用途，同开时行为未定义，所以互斥处理。
-                 SettingsSwitchRow(
-                     title = "双击进评论区",
-                     description = "双击屏幕直接打开评论区（替代点赞）。与「防误触双击」互斥",
-                     checked = doubleTapComments,
-                     enabled = bridgeConnected && !blockDoubleTap,
-                     onChange = { enabled ->
-                         doubleTapComments = enabled
-                         writeModulePref(FilterPreferences.KEY_DOUBLE_TAP_COMMENTS, enabled)
-                         if (enabled && blockDoubleTap) {
-                             // 互斥：开了这个就关掉防误触，并明确告知
-                             blockDoubleTap = false
-                             writeModulePref(FilterPreferences.KEY_BLOCK_DOUBLE_TAP, false)
-                         }
-                     },
-                 )
-                 RowDivider()
-                 // 视频画质：QualityHooks:472 会钉死档位，FeedContentTracker:601 还会按档位
-                 // 把对应码率的 play_addr 排到最前 —— 直接影响抖音内下载到的文件。
-                 // 之前完全没有 UI，用户拿到什么画质全看这个隐形默认值。
-                 SettingsNavRow(
-                     title = "下载画质",
-                     value = when (videoQuality) {
-                         "auto" -> "跟随抖音"
-                         "max" -> "最高可用"
-                         else -> "${videoQuality}P"
-                     },
-                     onClick = { qualityDialogOpen = true },
-                 )
-                 RowDivider()
-                 // 视频关键词过滤：替代已移除的「跳过全部视频」。
-                 // 原开关一旦打开会把整条 feed 全部划走，而且没有 UI 能关掉。
-                 SettingsNavRow(
-                     title = "视频关键词过滤",
-                     value = if (videoKeywordText.isBlank()) "未设置" else
-                         "${videoKeywordText.split(",").count { it.isNotBlank() }} 个",
-                     onClick = {
-                         keywordDraft = videoKeywordText
-                         keywordDialogOpen = true
-                     },
-                 )
+                 // 模块关掉时，下面这些开关全部折叠起来。
+                 // 理由：这些开关在模块停用状态下拨了也不会有任何效果（hook 压根没装），
+                 // 平铺着只会让人以为「改了会生效」。收起后页面上只留「启用模块功能」
+                 // 这一个决定，逻辑关系一眼可见；打开它，能调什么才展开。
+                 AnimatedVisibility(
+                     visible = moduleEnabled,
+                     enter = expandVertically(animationSpec = tween(260)) + fadeIn(tween(200)),
+                     exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(tween(120)),
+                 ) {
+                     Column {
+                     RowDivider()
+                     SettingsSwitchRow(
+                         title = "沉浸式播放",
+                         description = "全屏沉浸、隐藏原生控件",
+                         checked = immersiveEnabled,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             immersiveEnabled = enabled
+                             writeModulePref(FilterPreferences.KEY_IMMERSIVE_ENABLED, enabled)
+                         },
+                     )
+                     RowDivider()
+                     SettingsSwitchRow(
+                         title = "跳过广告",
+                         description = "自动划走信息流广告",
+                         checked = skipAds,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             skipAds = enabled
+                             writeModulePref(FilterPreferences.KEY_SKIP_ADS, enabled)
+                         },
+                     )
+                     RowDivider()
+                     // 这两个默认是 true（FilterPreferences.DEFAULT_SKIP_IMAGES/LIVES），
+                     // 之前没有入口 —— 用户在抖音里会莫名其妙被自动划走图文和直播，
+                     // 却找不到任何开关能关掉。
+                     SettingsSwitchRow(
+                         title = "跳过图文",
+                         description = "自动划走纯图文作品",
+                         checked = skipImages,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             skipImages = enabled
+                             writeModulePref(FilterPreferences.KEY_SKIP_IMAGES, enabled)
+                         },
+                     )
+                     RowDivider()
+                     SettingsSwitchRow(
+                         title = "跳过直播",
+                         description = "自动划走直播推荐",
+                         checked = skipLives,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             skipLives = enabled
+                             writeModulePref(FilterPreferences.KEY_SKIP_LIVES, enabled)
+                         },
+                     )
+                     RowDivider()
+                     // 防误触双击：ImmersiveUi 一直在读这个 key，但设置页从来没给过入口
+                     SettingsSwitchRow(
+                         title = "防误触双击",
+                         description = "双击屏幕不再点赞或跳进评论，避免误触",
+                         checked = blockDoubleTap,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             blockDoubleTap = enabled
+                             writeModulePref(FilterPreferences.KEY_BLOCK_DOUBLE_TAP, enabled)
+                         },
+                     )
+                     RowDivider()
+                     // 沉浸式下保留弹幕：ImmersiveUi:290→:729，之前只有 hook 没有开关
+                     SettingsSwitchRow(
+                         title = "沉浸式保留弹幕",
+                         description = "全屏沉浸时不隐藏弹幕层（关闭时弹幕随其他浮层一起收起）",
+                         checked = showDanmaku,
+                         enabled = bridgeConnected,
+                         onChange = { enabled ->
+                             showDanmaku = enabled
+                             writeModulePref(FilterPreferences.KEY_SHOW_DANMAKU, enabled)
+                         },
+                     )
+                     RowDivider()
+                     // 双击进评论区：ImmersiveUi:292 + DoubleTapGuard。与「防误触双击」互斥 ——
+                     // 一个禁用双击、一个改写双击用途，同开时行为未定义，所以互斥处理。
+                     SettingsSwitchRow(
+                         title = "双击进评论区",
+                         description = "双击屏幕直接打开评论区（替代点赞）。与「防误触双击」互斥",
+                         checked = doubleTapComments,
+                         enabled = bridgeConnected && !blockDoubleTap,
+                         onChange = { enabled ->
+                             doubleTapComments = enabled
+                             writeModulePref(FilterPreferences.KEY_DOUBLE_TAP_COMMENTS, enabled)
+                             if (enabled && blockDoubleTap) {
+                                 // 互斥：开了这个就关掉防误触，并明确告知
+                                 blockDoubleTap = false
+                                 writeModulePref(FilterPreferences.KEY_BLOCK_DOUBLE_TAP, false)
+                             }
+                         },
+                     )
+                     RowDivider()
+                     // 视频画质：QualityHooks:472 会钉死档位，FeedContentTracker:601 还会按档位
+                     // 把对应码率的 play_addr 排到最前 —— 直接影响抖音内下载到的文件。
+                     // 之前完全没有 UI，用户拿到什么画质全看这个隐形默认值。
+                     SettingsNavRow(
+                         title = "下载画质",
+                         value = when (videoQuality) {
+                             "auto" -> "跟随抖音"
+                             "max" -> "最高可用"
+                             else -> "${videoQuality}P"
+                         },
+                         onClick = { qualityDialogOpen = true },
+                     )
+                     RowDivider()
+                     // 视频关键词过滤：替代已移除的「跳过全部视频」。
+                     // 原开关一旦打开会把整条 feed 全部划走，而且没有 UI 能关掉。
+                     SettingsNavRow(
+                         title = "视频关键词过滤",
+                         value = if (videoKeywordText.isBlank()) "未设置" else
+                             "${videoKeywordText.split(",").count { it.isNotBlank() }} 个",
+                         onClick = {
+                             keywordDraft = videoKeywordText
+                             keywordDialogOpen = true
+                         },
+                     )
+                     }
+                 }
             }
 
             Spacer(Modifier.height(22.dp))
