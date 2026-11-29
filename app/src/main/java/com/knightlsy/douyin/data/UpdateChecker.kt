@@ -20,7 +20,9 @@ class UpdateChecker(private val context: Context) {
     companion object {
         private const val TAG = "UpdateChecker"
         // 第一优先级：自有服务器
-        private const val API_URL = "https://douyinapi.knightlsy.cn"
+        // 公开给 AboutScreen 复用 —— 那边原来直接问 GitHub 匿名 API，
+        // 国内被限流（403）时更新日志整块变空，改为先问这里。
+        const val API_URL = "https://douyinapi.knightlsy.cn"
         // 备选：GitHub 最新 Release
         private const val GITHUB_LATEST_API =
             "https://api.github.com/repos/knightlsy/DouyinDownloader/releases/latest"

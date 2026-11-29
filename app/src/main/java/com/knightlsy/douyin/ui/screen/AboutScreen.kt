@@ -46,6 +46,7 @@ import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.data.UpdateChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,7 +69,78 @@ private fun formatPackagedAt(iso: String): String = try {
     iso.take(10)
 }
 
+/**
+ * 检查更新并取「本版更新内容」。
+ *
+ * 先问自有服务器，失败才回退 GitHub。这个顺序很重要：
+ * GitHub 的匿名 API 在国内会被限流（实测 60 次/小时/IP，超了直接 403），
+ * 而 403 的响应体里根本没有 body 字段 —— 老实现用正则去抠 body，
+ * 匹配不到就得到空串，界面上「本版更新内容」整块消失，而且看不出原因。
+ * 自有服务器的 release_notes 字段稳定可用，所以让它当第一优先级。
+ */
 private suspend fun checkUpdate(): UpdateInfo = withContext(Dispatchers.IO) {
+    checkFromServer() ?: checkFromGithub()
+}
+
+/**
+ * 自有服务器的 /api/check-update。
+ *
+ * 返回体形如：
+ * {"has_update":true,"version":"1.14.23","download_url":"...","sha256":"...",
+ *  "size":11648283,"release_notes":"更新内容：...","published_at":"2026-11-29T13:54:15Z"}
+ *
+ * 用 org.json 解析而不是正则：body 里有大量换行和中文标点，
+ * 正则处理转义容易漏（GitHub 那份就是这么丢的）。
+ */
+private fun checkFromServer(): UpdateInfo? = try {
+    val url = URL("${UpdateChecker.API_URL}/api/check-update")
+    val conn = url.openConnection() as java.net.HttpURLConnection
+    conn.connectTimeout = 8_000
+    conn.readTimeout = 8_000
+    conn.setRequestProperty("User-Agent", "DouyinDownloader-Android")
+    val json = try {
+        conn.inputStream.use { it.bufferedReader().readText() }
+    } finally {
+        conn.disconnect()
+    }
+
+    val obj = org.json.JSONObject(json)
+    val version = obj.optString("version")
+    if (version.isBlank()) {
+        null
+    } else {
+        UpdateInfo(
+            // 服务器说 has_update 也未必真的更新（缓存/回滚可能返回旧版号），
+            // 再比一次版本号，避免把「装回旧版」当成更新推给用户。
+            hasUpdate = obj.optBoolean("has_update") &&
+                compareVersions(version, BuildConfig.VERSION_NAME) > 0,
+            version = version,
+            downloadUrl = obj.optString("download_url"),
+            releaseNotes = obj.optString("release_notes"),
+            packagedAt = obj.optString("published_at").let {
+                if (it.isBlank()) "" else formatPackagedAt(it)
+            }
+        )
+    }
+} catch (e: Exception) {
+    android.util.Log.w("AboutScreen", "server check failed: ${e.message?.take(60)}")
+    null
+}
+
+/** 版本号逐段数值比较（1.14.10 > 1.14.9，字符串比较会反过来）。 */
+private fun compareVersions(a: String, b: String): Int {
+    val left = a.split('.').mapNotNull { it.toIntOrNull() }
+    val right = b.split('.').mapNotNull { it.toIntOrNull() }
+    for (i in 0 until maxOf(left.size, right.size)) {
+        val l = left.getOrElse(i) { 0 }
+        val r = right.getOrElse(i) { 0 }
+        if (l != r) return l.compareTo(r)
+    }
+    return 0
+}
+
+/** GitHub 兜底。匿名访问经常 403，所以只当备用。 */
+private suspend fun checkFromGithub(): UpdateInfo = withContext(Dispatchers.IO) {
     try {
         val url = URL("https://api.github.com/repos/knightlsy/DouyinDownloader/releases/latest")
         val conn = url.openConnection()
