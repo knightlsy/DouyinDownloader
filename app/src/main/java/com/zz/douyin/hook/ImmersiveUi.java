@@ -49,6 +49,24 @@ final class ImmersiveUi {
     /** 上一次内容检查是否处于「拿不到 model」状态；只用于状态翻转时打日志。 */
     private static volatile boolean contentUnavailableLogged;
 
+    /*
+     * 翻页诊断与兜底用的状态。
+     *
+     * 背景：抖音短剧集间广告在倒计时结束前不让滑。拦截很可能发生在 RTViewPager
+     * （com.ss.android.ugc.aweme.common.widget.RTViewPager，一个自定义 ViewPager 子类）
+     * 内部的私有开关上 —— 那个字段混淆后会改名，静态读代码根本不知道叫什么。
+     * 所以这里做两件事：
+     *   1. 翻页收尾时把 pager 的实际状态打出来（含所有 boolean 字段名），
+     *      一次日志就能看出「手势到没到 pager」「哪个开关是 false」。
+     *   2. 如果手势翻页没生效，改用 setCurrentItem 直接跳 —— 这个方法不经过
+     *      触摸链路，天生不受任何「禁止触摸」开关影响。
+     */
+    private static WeakReference<View> swipeTarget = new WeakReference<>(null);
+    private static volatile int swipeOriginItem = -1;
+    /** 按 class 缓存反射到的 pager 方法，避免每次翻页重新找。 */
+    private static final java.util.Map<String, java.lang.reflect.Method> PAGER_METHODS =
+            java.util.Collections.synchronizedMap(new java.util.HashMap<>());
+
     private static final ViewTreeObserver.OnPreDrawListener HIDDEN_VIEW_GUARD =
             () -> {
                 reassertHiddenViews();
@@ -1805,6 +1823,8 @@ final class ImmersiveUi {
             gestureTarget = decor;
         }
         final View target = gestureTarget;
+        swipeTarget = new WeakReference<>(target);
+        swipeOriginItem = pagerCurrentItem(target);
         int width = target.getWidth();
         int height = target.getHeight();
         if (width <= 0 || height <= 0) {
@@ -1880,6 +1900,10 @@ final class ImmersiveUi {
             return;
         }
         swipeRunning = false;
+        // 只在手势正常走完时做兜底与诊断（watchdog/失败路径不碰，那时手势还没结束）
+        if (reason == null) {
+            verifySwipeResult();
+        }
         if (reason != null) {
             if (error == null) {
                 Log.w(DouyinModule.TAG,
@@ -1890,6 +1914,157 @@ final class ImmersiveUi {
             }
         }
         scheduleScan(0L);
+    }
+
+    /**
+     * 翻页收尾时核对结果：手势有没有真的翻过去？没翻就改用 setCurrentItem 直接跳。
+     *
+     * 两条日志/行为合并在这里，因为它们是同一个观测点：
+     *  · 日志：itemBefore / itemAfter / enabled / adapterCount / 所有 boolean 字段值
+     *    —— 一次就能看出抖音是靠哪个开关禁止滑动的（字段名混淆过，只能 dump 出来）
+     *  · 兜底：itemAfter == itemBefore 时调 setCurrentItem(before + 1, true)。
+     *    这个方法不经过 onTouchEvent/onInterceptTouchEvent，所以「禁止触摸」类
+     *    的限制对它无效。失败即 no-op，等于现状。
+     */
+    private static void verifySwipeResult() {
+        View target = swipeTarget.get();
+        int origin = swipeOriginItem;
+        swipeTarget.clear();
+        swipeOriginItem = -1;
+        if (target == null || !target.isAttachedToWindow() || origin < 0) {
+            return;
+        }
+        try {
+            int after = pagerCurrentItem(target);
+            logPagerDiagnostics(target, origin, after);
+            if (after == origin) {
+                // 手势被吞了（最可能是 RTViewPager 内部的滚动开关为 false）
+                int next = origin + 1;
+                int count = pagerAdapterCount(target);
+                if (count > 0 && next >= count) {
+                    return;
+                }
+                boolean jumped = pagerSetCurrentItem(target, next);
+                Log.i(DouyinModule.TAG,
+                        "setCurrentItem fallback: from=" + origin + " to=" + next
+                                + " count=" + count + " result=" + jumped);
+            }
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "verify swipe failed", error);
+        }
+    }
+
+    /**
+     * 打出 pager 的翻页相关状态。
+     *
+     * 重点是把**所有 boolean 字段的名字和值**都列出来 —— 抖音禁止滑动用的私有开关
+     * 混淆成了短名字（mScrollEnabled / canScroll 之类会被改掉），只有真机 dump
+     * 才知道当前版本叫什么。这一步不做任何修改，纯观测。
+     */
+    private static void logPagerDiagnostics(View pager, int before, int after) {
+        try {
+            StringBuilder flags = new StringBuilder();
+            java.lang.reflect.Field[] fields = pager.getClass().getDeclaredFields();
+            int dumped = 0;
+            for (java.lang.reflect.Field field : fields) {
+                if (field.getType() != boolean.class && field.getType() != Boolean.class) {
+                    continue;
+                }
+                if (dumped >= 12) {
+                    break;
+                }
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(pager);
+                    if (flags.length() > 0) {
+                        flags.append(", ");
+                    }
+                    flags.append(field.getName()).append('=').append(value);
+                    dumped++;
+                } catch (Throwable ignored) {
+                    // 单个字段读不到不影响其余
+                }
+            }
+            Log.i(DouyinModule.TAG,
+                    "pager diag: cls=" + pager.getClass().getSimpleName()
+                            + " itemBefore=" + before
+                            + " itemAfter=" + after
+                            + " enabled=" + pager.isEnabled()
+                            + " adapterCount=" + pagerAdapterCount(pager)
+                            + " boolFlags={" + flags + "}");
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "pager diag failed", error);
+        }
+    }
+
+    /** 反射取 pager 的当前页；拿不到返回 -1（不继承标准 ViewPager 时就是这样）。 */
+    private static int pagerCurrentItem(View pager) {
+        Object value = invokePagerMethod(pager, "getCurrentItem", new Class<?>[0]);
+        return value instanceof Integer ? (Integer) value : -1;
+    }
+
+    /** 反射调 setCurrentItem(index, smooth)。不经过触摸链路，绕开「禁止滑动」。 */
+    private static boolean pagerSetCurrentItem(View pager, int index) {
+        java.lang.reflect.Method method =
+                findPagerMethod(pager, "setCurrentItem", int.class, boolean.class);
+        if (method == null) {
+            return false;
+        }
+        try {
+            method.invoke(pager, index, true);
+            return true;
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "setCurrentItem invoke failed", error);
+            return false;
+        }
+    }
+
+    /** 反射取 adapter 的 item 总数；拿不到返回 -1。 */
+    private static int pagerAdapterCount(View pager) {
+        try {
+            Object adapter = invokePagerMethod(pager, "getAdapter", new Class<?>[0]);
+            if (adapter == null) {
+                return -1;
+            }
+            java.lang.reflect.Method count = adapter.getClass().getMethod("getCount");
+            Object value = count.invoke(adapter);
+            return value instanceof Integer ? (Integer) value : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static Object invokePagerMethod(View pager, String name, Class<?>[] types) {
+        java.lang.reflect.Method method = findPagerMethod(pager, name, types);
+        if (method == null) {
+            return null;
+        }
+        try {
+            return method.invoke(pager);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 按「类名 + 方法名 + 形参」缓存反射结果；找不到时缓存 null，避免反复抛异常。 */
+    private static java.lang.reflect.Method findPagerMethod(
+            View pager,
+            String name,
+            Class<?>... types
+    ) {
+        Class<?> type = pager.getClass();
+        String key = type.getName() + "#" + name + "/" + types.length;
+        if (PAGER_METHODS.containsKey(key)) {
+            return PAGER_METHODS.get(key);
+        }
+        java.lang.reflect.Method found = null;
+        try {
+            found = type.getMethod(name, types);
+        } catch (NoSuchMethodException missing) {
+            found = null;
+        }
+        PAGER_METHODS.put(key, found);
+        return found;
     }
 
     /** Real touch injection; some feed buttons only react to touch, not performClick(). */
