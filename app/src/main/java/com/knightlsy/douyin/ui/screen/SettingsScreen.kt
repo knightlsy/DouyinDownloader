@@ -252,6 +252,12 @@ fun SettingsScreen(
                 XposedServiceBridge.prefs()?.edit()?.putString(key, value)?.apply()
             }
 
+            // 关键词分隔符归一化：中文逗号/顿号/分号都换成英文逗号。
+            // 否则「词、词2」会被整个存成一个关键词，界面显示「1 个」，
+            // 过滤规则静默失效 —— 用户完全察觉不到。
+            fun normalizeKeywords(raw: String): String =
+                raw.replace("，", ",").replace("、", ",").replace("；", ",")
+
             BgSectionLabel("外观", accent = null)
 
             SettingsCard(
@@ -369,7 +375,11 @@ fun SettingsScreen(
                      Spacer(Modifier.height(4.dp))
                      Text(
                          text = "在 LSPosed 里启用本应用、作用域勾选抖音，重启抖音后生效。" +
-                             "不启用也完全不影响本应用的下载功能。",
+                             "不启用也完全不影响本应用的下载功能。" +
+                             // 生效时机统一说明：不同开关机制不同（有的 hook 内
+                             // OnSharedPreferenceChangeListener 即时生效，有的需重启），
+                             // 不说明的话用户只能反复试
+                             "开关改动对已打开的抖音页面多数即时生效，部分设置需重启抖音后完全生效。",
                          fontFamily = FontFamily.SansSerif,
                          fontSize = 11.5.sp,
                          lineHeight = 17.sp,
@@ -379,8 +389,16 @@ fun SettingsScreen(
                      // 连接状态必须显式显示：没连上时开关是灰的，
                      // 不解释原因用户只会觉得「设置坏了」
                      Text(
+                         // bridgeDesc 形如 "LSPosed · API 102"：API 版本号是 Xposed 术语，
+                         // 普通用户不需要也不理解，可见正文里截掉只留框架名；
+                         // describe() 异常兜底返回「已连接」（无框架名）时显示默认名
                          text = if (bridgeConnected) {
-                             "已连接 · $bridgeDesc"
+                             val framework = if (" · API " in bridgeDesc) {
+                                 bridgeDesc.substringBefore(" · API ")
+                             } else {
+                                 "LSPosed"
+                             }
+                             "已连接 · $framework"
                          } else {
                              "未连接 LSPosed，设置不可修改"
                          },
@@ -500,9 +518,15 @@ fun SettingsScreen(
                              doubleTapComments = enabled
                              writeModulePref(FilterPreferences.KEY_DOUBLE_TAP_COMMENTS, enabled)
                              if (enabled && blockDoubleTap) {
-                                 // 互斥：开了这个就关掉防误触，并明确告知
+                                 // 互斥：开了这个就关掉防误触，并明确告知。
+                                 // 静默关闭会让用户回头发现开关被关了、以为是 bug
                                  blockDoubleTap = false
                                  writeModulePref(FilterPreferences.KEY_BLOCK_DOUBLE_TAP, false)
+                                 Toast.makeText(
+                                     context,
+                                     "已同时关闭「防误触双击」（两者互斥）",
+                                     Toast.LENGTH_SHORT,
+                                 ).show()
                              }
                          },
                      )
@@ -512,6 +536,10 @@ fun SettingsScreen(
                      // 之前完全没有 UI，用户拿到什么画质全看这个隐形默认值。
                      SettingsNavRow(
                          title = "下载画质",
+                         // 只影响抖音内 ↓ 按钮下载（QualityHooks/FeedContentTracker），
+                         // 不影响本应用粘贴链接后的下载 —— 不在入口写明，
+                         // 用户会以为这里管的是 App 内的下载清晰度
+                         description = "仅影响抖音内 ↓ 按钮下载的清晰度；本应用粘贴链接下载不受影响",
                          value = when (videoQuality) {
                              "auto" -> "跟随抖音"
                              "max" -> "最高可用"
@@ -570,14 +598,17 @@ fun SettingsScreen(
                         Column {
                             Text(
                                 "标题或描述命中任一关键词的视频会被自动划走。" +
-                                    "多个关键词用英文逗号分隔；留空表示不过滤。",
+                                    "多个关键词用英文逗号分隔（输入中文逗号、顿号、分号会自动转换为英文逗号）；" +
+                                    "留空表示不过滤。",
                                 fontSize = 12.sp,
                                 color = c.ink3,
                             )
                             Spacer(Modifier.height(10.dp))
                             BasicTextField(
                                 value = keywordDraft,
-                                onValueChange = { keywordDraft = it },
+                                // 输入时实时归一化：打「词、词2」立刻看到变成「词,词2」，
+                                // 归一化结果直接反映在输入框里，不用等保存后才发现
+                                onValueChange = { keywordDraft = normalizeKeywords(it) },
                                 textStyle = TextStyle(fontSize = 14.sp, color = c.ink),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -600,7 +631,9 @@ fun SettingsScreen(
                                     ).show()
                                     return@TextButton
                                 }
-                                videoKeywordText = keywordDraft.trim()
+                                // 保存前再归一化一次兜底（防御：即使输入路径被绕过，
+                                // 例如旧版本已存入的顿号分隔文本重新编辑时）
+                                videoKeywordText = normalizeKeywords(keywordDraft).trim()
                                 writeModulePrefString(
                                     FilterPreferences.KEY_VIDEO_KEYWORDS,
                                     videoKeywordText,
@@ -626,7 +659,8 @@ fun SettingsScreen(
                     text = {
                         Column {
                             Text(
-                                "决定抖音内 ↓ 下载拿到的文件清晰度。" +
+                                "仅决定抖音内 ↓ 下载按钮拿到的文件清晰度，" +
+                                    "不影响本应用粘贴链接后的下载（应用内下载固定 1080P）。" +
                                     "「跟随抖音」即不干预当前播放档位；" +
                                     "选具体档位时会尽量取该档，取不到则降级。",
                                 fontSize = 12.sp,
@@ -737,12 +771,14 @@ private fun RowDivider() {
     )
 }
 
-/** 可跳转的设置行：标题 + 单值 + ›。行高 ≥56dp。 */
+/** 可跳转的设置行：标题 + 描述（可选）+ 单值 + ›。行高 ≥56dp。 */
 @Composable
 private fun SettingsNavRow(
     title: String,
     value: String,
     onClick: () -> Unit,
+    /** 可选副标题：入口行直接写明作用范围，用户不必点开才知道 */
+    description: String? = null,
 ) {
     val c = LocalBgColors.current
     Row(
@@ -757,14 +793,25 @@ private fun SettingsNavRow(
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = title,
-            fontFamily = FontFamily.SansSerif,
-            fontSize = 14.5.sp,
-            fontWeight = FontWeight.W500,
-            color = c.ink,
-            modifier = Modifier.weight(1f),
-        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontFamily = FontFamily.SansSerif,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.W500,
+                color = c.ink,
+            )
+            if (description != null) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = description,
+                    fontFamily = FontFamily.SansSerif,
+                    fontSize = 11.5.sp,
+                    lineHeight = 17.sp,
+                    color = c.ink3,
+                )
+            }
+        }
         Text(
             text = value,
             fontFamily = FontFamily.Monospace,

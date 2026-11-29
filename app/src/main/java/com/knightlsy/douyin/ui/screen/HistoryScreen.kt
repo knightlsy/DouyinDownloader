@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -31,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,8 +41,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,6 +55,7 @@ import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.BgMonoLabel
+import com.knightlsy.douyin.ui.components.BgSegmented
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -84,6 +90,29 @@ fun HistoryScreen(
     val isSelectMode by viewModel.isSelectMode.collectAsStateWithLifecycle()
 
     var showClearDialog by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+
+    /* ── 搜索 + 类型过滤（纯 UI 层，不动仓库）──
+       查询词 / 过滤下标是 State，在 derivedStateOf 里被读取后按依赖重算：
+       敲一个字符只重算一次过滤，其余重组不会反复跑 contains。 */
+    var searchQuery by remember { mutableStateOf("") }
+    var typeFilter by remember { mutableStateOf(0) } // 0=全部 1=视频 2=图集
+
+    val filteredItems by remember(items) {
+        derivedStateOf {
+            val q = searchQuery.trim()
+            items.filter { item ->
+                val typeOk = when (typeFilter) {
+                    1 -> item.contentType == ContentType.VIDEO
+                    2 -> item.contentType == ContentType.IMAGE_COLLECTION
+                    else -> true
+                }
+                typeOk && (q.isEmpty() ||
+                    item.title.contains(q, ignoreCase = true) ||
+                    item.author.contains(q, ignoreCase = true))
+            }
+        }
+    }
 
     LaunchedEffect(Unit) { viewModel.loadHistory() }
 
@@ -138,9 +167,8 @@ fun HistoryScreen(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClick = {
-                                    val count = selectedIds.size
-                                    viewModel.deleteSelected()
-                                    Toast.makeText(context, "已删除 $count 条记录", Toast.LENGTH_SHORT).show()
+                                    // 删除是不可撤销的批量操作，和「清空」一样先弹确认
+                                    showDeleteDialog = true
                                 },
                             )
                             .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -179,6 +207,56 @@ fun HistoryScreen(
 
         // 顶部通宽实线已去掉：Tab 栏自带玻璃底和边框
 
+        /* ── 搜索框 + 类型过滤 ──
+           只在非选择模式且列表非空时出现：选择态下顶栏已经被「已选/全选/删除/取消」
+           占满，再叠一行搜索框会和选择操作打架。样式沿用 LinkInputCard 的输入框
+           （圆角 r2 + raise 底 + 等宽字 12sp + accent 光标）。 */
+        if (!isSelectMode && items.isNotEmpty()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = BgSpace.gutter)
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(BgRadius.r2))
+                    .background(c.raise)
+                    .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f)) {
+                    if (searchQuery.isEmpty()) {
+                        Text(
+                            text = "搜索标题或作者…",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = c.ink3,
+                        )
+                    }
+                    BasicTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = c.ink,
+                        ),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            BgSegmented(
+                options = listOf("全部", "视频", "图集"),
+                selectedIndex = typeFilter,
+                onSelect = { typeFilter = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = BgSpace.gutter),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
         /* ── 列表 ── */
         if (items.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -196,12 +274,29 @@ fun HistoryScreen(
                     )
                 }
             }
+        } else if (filteredItems.isEmpty()) {
+            // 有记录但全被搜索/过滤掉了：和「暂无历史」区分开，不然用户以为数据丢了
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "没有匹配的记录",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = c.ink2,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "换个关键词，或把类型过滤切回「全部」",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.ink3,
+                    )
+                }
+            }
         } else {
             LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 32.dp),
             ) {
-                items(items, key = { it.id }) { item ->
+                items(filteredItems, key = { it.id }) { item ->
                     HistoryItemCard(
                         item = item,
                         isSelected = item.id in selectedIds,
@@ -263,6 +358,41 @@ fun HistoryScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showClearDialog = false }) {
+                    Text("取消", color = c.ink3)
+                }
+            },
+        )
+    }
+
+    /* ── 删除选中确认 ──
+       和「清空」确认同一套写法（containerColor/shape/按钮配色），只是文案带上条数。 */
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text("删除记录", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+            },
+            text = {
+                Text(
+                    "确认删除这 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val count = selectedIds.size
+                    viewModel.deleteSelected()
+                    showDeleteDialog = false
+                    Toast.makeText(context, "已删除 $count 条记录", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("删除", color = c.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
                     Text("取消", color = c.ink3)
                 }
             },

@@ -21,6 +21,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -56,6 +57,11 @@ final class ImmersiveUi {
     private static volatile boolean moduleEnabled = true;
     private static volatile boolean blockDoubleTap;
     private static volatile boolean immersiveEnabled = true;
+    // 首次使用引导：两个标志各只允许弹一次 Toast，避免每次暂停都骚扰用户。
+    // 只在进程内记一次（不写 SharedPreferences：抖音进程对模块偏好是只读桥接，
+    // 写回去会引入跨进程写风险，静态标志已满足「首次提示」语义）。
+    private static volatile boolean downloadHintShown;
+    private static volatile boolean landscapeHintShown;
     private static SharedPreferences immersivePreferences;
     private static final SharedPreferences.OnSharedPreferenceChangeListener
             PREFERENCE_LISTENER = (preferences, key) -> {
@@ -671,6 +677,8 @@ final class ImmersiveUi {
             // Leave the landscape long-video page completely native.
             removeDownloadButton();
             restoreAll(activity, decor);
+            // 横屏页没有下载按钮：只提示一次，说明回到竖屏暂停即可用。
+            maybeShowLandscapeHint(activity);
             scheduleScan(300L);
             return;
         }
@@ -853,6 +861,8 @@ final class ImmersiveUi {
         if (current != null && current.getParent() == container) {
             current.setVisibility(View.VISIBLE);
             current.bringToFront();
+            // 按钮已可见：首次到达这里时给一次使用引导。
+            maybeShowFirstDownloadHint(activity);
             return;
         }
         removeDownloadButton();
@@ -907,6 +917,49 @@ final class ImmersiveUi {
         // 但抖音的布局变更往往更晚，这一次重算照样拿到旧值，反而掩盖了问题。
         Log.i(DouyinModule.TAG,
                 "pause download button shown: top=" + params.topMargin);
+        // 新建按钮成功挂载：同样是「首次成功 showDownloadButton」的到达点。
+        maybeShowFirstDownloadHint(activity);
+    }
+
+    /**
+     * 首次使用引导：模块生效后第一次让用户看到下载按钮时，提示触发方式
+     * （先暂停）。只弹一次；被 isPlaying() 挡掉的路径不调用本方法。
+     */
+    private static void maybeShowFirstDownloadHint(Activity activity) {
+        if (downloadHintShown || activity == null) {
+            return;
+        }
+        downloadHintShown = true;
+        postHintToast(activity,
+                "抖音下载器：暂停视频后，右侧会出现↓按钮，可下载视频/音频/图片");
+    }
+
+    /** 横屏长视频页没有下载按钮，首次进入时提示一次替代方案。 */
+    private static void maybeShowLandscapeHint(Activity activity) {
+        if (landscapeHintShown || activity == null) {
+            return;
+        }
+        landscapeHintShown = true;
+        postHintToast(activity, "横屏视频不支持下载按钮，竖屏暂停后可用");
+    }
+
+    /**
+     * 统一的引导 Toast：post 到已有 MAIN handler，用 applicationContext 避免
+     * 吊住一个可能正在 finish 的 Activity；双层 try/catch，异常绝不外抛。
+     */
+    private static void postHintToast(Activity activity, String message) {
+        try {
+            android.content.Context appContext = activity.getApplicationContext();
+            MAIN.post(() -> {
+                try {
+                    Toast.makeText(appContext, message, Toast.LENGTH_LONG).show();
+                } catch (Throwable error) {
+                    Log.w(DouyinModule.TAG, "hint toast failed", error);
+                }
+            });
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "hint toast post failed", error);
+        }
     }
 
     private static void removeDownloadButton() {

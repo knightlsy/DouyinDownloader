@@ -105,6 +105,8 @@ fun MainScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val tasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
     val stats by viewModel.stats.collectAsStateWithLifecycle()
+    // 上次进程被杀时的未完成任务提示（一次性的，null = 不显示）
+    val interruptedNotice by viewModel.interruptedNotice.collectAsStateWithLifecycle()
 
     // 播放中的视频地址（null = 没在播）
     var playingUrl by remember { mutableStateOf<String?>(null) }
@@ -200,6 +202,18 @@ fun MainScreen(
             // 从它们下面开始即可 —— 只留 12dp 呼吸空间。bottom 24dp 避手势条。
             contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
         ) {
+
+            // 上次中断提示条：进程被杀后重启、且残留记录非空时显示一次。
+            // 放在页面最顶上 —— 这是一条「关于过去」的信息，不该排在任务流后面。
+            interruptedNotice?.let { notice ->
+                item {
+                    InterruptedNoticeBanner(
+                        message = notice,
+                        onDismiss = { viewModel.clearInterruptedNotice() },
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
 
             // 链接输入 —— 唯一主角，紧跟顶栏
             item {
@@ -584,6 +598,41 @@ private fun RecentParsesCard(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * 上次中断提示条：进程被杀导致有下载未完成时，重启后显示一次。
+ *
+ * 样式对齐 [ErrorBanner]（raise 底 + hair 边 + 12sp 正文），但语义是「知会」
+ * 而非「出错」，所以操作按钮只有「知道了」，点掉即清空、下次启动不再出现。
+ */
+@Composable
+private fun InterruptedNoticeBanner(
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    val c = LocalBgColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = BgSpace.gutter)
+            .clip(RoundedCornerShape(BgRadius.r2))
+            .background(c.raise)
+            .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
+            .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = message,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = c.ink2,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onDismiss) {
+            Text("知道了", fontSize = 12.sp, color = c.accent)
         }
     }
 }

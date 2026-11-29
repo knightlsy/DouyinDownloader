@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.knightlsy.douyin.data.AppDatabase
 import com.knightlsy.douyin.data.CloudSyncRepository
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.data.ContentType
@@ -22,6 +23,7 @@ import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.data.ParseDiag
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.ParseRecord
+import com.knightlsy.douyin.data.PendingTaskEntity
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.data.ThemePreferences
 import com.knightlsy.douyin.data.VideoRepository
@@ -57,6 +59,40 @@ class MainViewModel @JvmOverloads constructor(
 ) : AndroidViewModel(application) {
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val downloadSemaphore = Semaphore(5)
+
+    /**
+     * 进行中下载任务的 Room 记录。
+     *
+     * 任务开始时插入、正常收尾（完成/失败/取消/移除）时删除；
+     * 进程被杀时来不及删的残留，就是下次启动时的「上次有 N 个下载未完成」。
+     */
+    private val pendingTaskDao = AppDatabase.getDatabase(application).pendingTaskDao()
+
+    /**
+     * 启动时发现上次有未完成下载的一次性提示。null = 无提示；
+     * 由 MainScreen 显示，用户点「知道了」后调 [clearInterruptedNotice] 清空。
+     */
+    private val _interruptedNotice = MutableStateFlow<String?>(null)
+    val interruptedNotice: StateFlow<String?> = _interruptedNotice.asStateFlow()
+
+    fun clearInterruptedNotice() { _interruptedNotice.value = null }
+
+    init {
+        // 启动恢复：残留的 pending 记录 = 上次进程死亡时未完成的下载。
+        // 协程早已不存在，不能也不该恢复成「下载中」—— 只提示用户，然后清表，
+        // 保证下一次启动不会重复弹同一条提示。
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val leftover = pendingTaskDao.getAll()
+                if (leftover.isNotEmpty()) {
+                    pendingTaskDao.deleteAll()
+                    _interruptedNotice.value = "上次有 ${leftover.size} 个下载未完成，已清除记录"
+                }
+            } catch (e: Exception) {
+                Log.w("MainVM", "Restore pending tasks failed: ${e.message}")
+            }
+        }
+    }
 
     /** 解析任务的句柄。没有它就无法中断正在跑的解析 —— 网络卡住时用户只能杀 App。 */
     private var parseJob: Job? = null
@@ -380,6 +416,28 @@ class MainViewModel @JvmOverloads constructor(
         val job = viewModelScope.launch(Dispatchers.IO) {
             downloadSemaphore.withPermit {
                 try {
+                    // 落一条「运行中」记录：进程若在此后被杀，重启时据此提示用户。
+                    // 插在 job 体最前面而非 launch 外 —— 外面是主线程，不能阻塞写库。
+                    val pendingType = when (contentInfo) {
+                        is ContentInfo.Video -> ContentType.VIDEO
+                        is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
+                    }
+                    try {
+                        pendingTaskDao.insert(
+                            PendingTaskEntity(
+                                id = taskId,
+                                title = contentInfo.title,
+                                contentId = contentInfo.id,
+                                contentType = pendingType.name,
+                                originalUrl = originalUrl,
+                                statusName = DownloadStatus.DOWNLOADING.name,
+                                createdAt = System.currentTimeMillis(),
+                            )
+                        )
+                    } catch (e: Exception) {
+                        // 记录失败不该挡住下载本身
+                        Log.w("MainVM", "Insert pending task failed: ${e.message}")
+                    }
                     updateTaskStatus(taskId, DownloadStatus.DOWNLOADING)
                     var lastNotifiedPercent = -1
                     var lastUiPercent = -1
@@ -452,9 +510,23 @@ class MainViewModel @JvmOverloads constructor(
         // 任务极快完成时单参 remove 会把同 taskId 的**新** job 一起摘掉，留下残留条目）
         job.invokeOnCompletion {
             activeJobs.remove(taskId, job)
+            // 任务以任何方式收尾（完成/失败/取消）都删掉持久化记录：
+            // 只有进程被杀时这条删除来不及执行，残留即「中断」。
+            deletePendingTask(taskId)
             // 最后一个任务结束时撤掉保活，避免常驻通知白挂着
             if (activeJobs.isEmpty()) {
                 DownloadKeepAliveService.stop(getApplication<Application>())
+            }
+        }
+    }
+
+    /** 异步删除一条持久化任务记录（IO，不阻塞主线程；失败只记日志）。 */
+    private fun deletePendingTask(taskId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                pendingTaskDao.deleteById(taskId)
+            } catch (e: Exception) {
+                Log.w("MainVM", "Delete pending task failed: ${e.message}")
             }
         }
     }
@@ -478,6 +550,8 @@ class MainViewModel @JvmOverloads constructor(
     fun removeTask(taskId: String) {
         cancelDownload(taskId)
         _downloadTasks.value = _downloadTasks.value.filter { it.id != taskId }
+        // 持久化记录同步删除（invokeOnCompletion 里的删除依赖 viewModelScope，这里兜底）
+        deletePendingTask(taskId)
     }
 
     fun clearCompletedTasks() {
@@ -491,6 +565,14 @@ class MainViewModel @JvmOverloads constructor(
         }
         activeJobs.clear()
         _downloadTasks.value = emptyList()
+        // 清空列表的同时清空持久化记录，避免残留下次被当成「中断」
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                pendingTaskDao.deleteAll()
+            } catch (e: Exception) {
+                Log.w("MainVM", "Clear pending tasks failed: ${e.message}")
+            }
+        }
     }
 
     private fun addTask(task: DownloadTask) {
