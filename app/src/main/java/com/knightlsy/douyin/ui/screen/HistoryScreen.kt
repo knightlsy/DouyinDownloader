@@ -604,7 +604,7 @@ private fun HistoryToolbarAction(
             .clip(RoundedCornerShape(BgRadius.r1))
             .pressable(onClick = onClick)
             .padding(horizontal = 12.dp),
-        contentAlignment = Alignment.CenterVertically,
+        contentAlignment = Alignment.Center,
     ) {
         BgMonoLabel(text = text, color = color)
     }
