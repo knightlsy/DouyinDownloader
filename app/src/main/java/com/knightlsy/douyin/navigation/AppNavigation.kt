@@ -251,7 +251,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                     // 否则从「跟随系统」点「深色」会连切两次，揭示动画被打断
                     onSelectTheme = { mode -> mainViewModel.setThemeMode(mode) },
                     onNavigateToLogs = { currentScreen = "logs" },
-                    onNavigateToAbout = { currentScreen = "about" }
+                    onNavigateToAbout = { currentScreen = "about" },
                     onNavigateToSpark = { currentScreen = "spark" },
                     wallpaperMood = wallpaperMood,
                     onWallpaperMoodChange = { mainViewModel.setWallpaperMood(it) },
