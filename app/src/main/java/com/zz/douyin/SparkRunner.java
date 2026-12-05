@@ -1,0 +1,384 @@
+package com.zz.douyin;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import io.github.libxposed.api.XposedModule;
+
+/**
+ * 续火花的规则执行层。
+ *
+ * ## 一轮都做了什么
+ *
+ * ```
+ * 1. 读配置（一份快照，整轮共用，避免中途规则变了）
+ * 2. 拉会话 → 解析火花状态 → 发快照广播（让 App 先看到真实状态）
+ * 3. 按规则选人（固定不发 > 固定发 > 规则命中）
+ * 4. 逐个渲染文案、发送、间隔等待
+ * 5. 连续失败达上限就熔断中止（不硬撑，免得把号搞进风控）
+ * 6. 发结果广播
+ * ```
+ *
+ * ## 触发方式
+ *
+ * **自动**：hook `Activity.onResume`，满足「开关开 + 今天没跑过 + 在允许时段」就后台跑一轮。
+ * 抖音一打开就顺带续完，用户不需要任何额外操作 —— 这是这个功能最合理的形态，
+ * 因为续火花本质上要求「今天打开过抖音」。
+ *
+ * **手动**：App 侧点「立即执行」时，通过 {@link #runNow} 直接触发（不受时段限制）。
+ *
+ * ## 并发与安全
+ *
+ * - {@link #RUNNING} 保证同一时刻只有一轮在跑。执行中再次触发直接返回，不排队。
+ * - 整轮在独立线程执行，绝不占用 Activity 生命周期回调的线程。
+ * - 每个会话的失败都单独吞掉并计数，不会因为一个会话异常中断整轮。
+ * - 连续失败达 maxFailures 立即中止 —— 宁可少续几个，不要在被限流的情况下
+ *   继续猛发（那是把账号往风控里推）。
+ */
+public final class SparkRunner {
+
+    private static final String TAG = "DouyinSpark";
+
+    private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
+    private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
+
+    private static volatile Context appContext;
+    private static volatile ClassLoader hostLoader;
+    private static volatile SharedPreferences modulePrefs;
+
+    /** 距上次自动检查的最小间隔（毫秒）。避免用户频繁切页时反复拉会话列表。 */
+    private static final long AUTO_CHECK_INTERVAL_MS = 60_000L;
+
+    private static volatile long lastAutoCheckAt = 0L;
+
+    private SparkRunner() {
+    }
+
+    /**
+     * 装子系统。由 DouyinModule 在 onPackageReady 里调用。
+     *
+     * @param module 用于 hook 的模块实例
+     * @param loader 宿主 ClassLoader
+     * @param prefs  远程偏好（LSPosed 托管，App 侧写的是同一份）
+     */
+    public static void install(XposedModule module, ClassLoader loader, SharedPreferences prefs)
+            throws NoSuchMethodException {
+        if (!INSTALLED.compareAndSet(false, true)) {
+            return;
+        }
+        hostLoader = loader;
+        modulePrefs = prefs;
+
+        Method onResume = Activity.class.getDeclaredMethod("onResume");
+        module.hook(onResume)
+                .setId("douyin-spark-on-resume")
+                .setExceptionMode(XposedModule.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    try {
+                        Activity activity = (Activity) chain.getThisObject();
+                        if (activity != null) {
+                            appContext = activity.getApplicationContext();
+                            maybeAutoRun();
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "onResume 触发检查失败: " + t);
+                    }
+                    return result;
+                });
+        Log.i(TAG, "续火花子系统已安装");
+    }
+
+    /**
+     * 自动触发检查。
+     *
+     * 三条同时满足才跑：开关开、今天没跑过、在允许时段。
+     * 另外加一条 60 秒节流 —— 用户在一次使用里会切很多次页面。
+     */
+    private static void maybeAutoRun() {
+        long now = System.currentTimeMillis();
+        if (now - lastAutoCheckAt < AUTO_CHECK_INTERVAL_MS) {
+            return;
+        }
+        lastAutoCheckAt = now;
+
+        SparkPreferences.Config config = SparkPreferences.read(modulePrefs);
+        if (!config.enabled || !config.autoRun) {
+            return;
+        }
+        String today = todayKey();
+        if (SparkPreferences.ranToday(modulePrefs, today)) {
+            return;
+        }
+        Calendar cal = Calendar.getInstance();
+        int minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE);
+        if (!config.inSendWindow(minuteOfDay)) {
+            return;
+        }
+        dispatch(config, true);
+    }
+
+    /**
+     * 手动立即执行。供 App 侧「立即续一次」按钮使用。
+     *
+     * @return 是否成功启动（正在跑或条件不满足时返回 false）
+     */
+    public static boolean runNow() {
+        SparkPreferences.Config config = SparkPreferences.read(modulePrefs);
+        if (!config.enabled) {
+            return false;
+        }
+        return dispatch(config, false);
+    }
+
+    /**
+     * 起一个后台线程跑一轮。
+     *
+     * @param auto true 表示自动触发（成功后要记「今天跑过了」）；false 是手动，
+     *             不写账本，否则用户手动跑一次之后当天的自动触发就被跳过了
+     */
+    private static boolean dispatch(final SparkPreferences.Config config, final boolean auto) {
+        final Context ctx = appContext;
+        final ClassLoader loader = hostLoader;
+        if (ctx == null || loader == null) {
+            Log.w(TAG, "上下文或 ClassLoader 还没就绪");
+            return false;
+        }
+        if (!RUNNING.compareAndSet(false, true)) {
+            Log.i(TAG, "已有一轮在执行，本次跳过");
+            return false;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                execute(ctx, loader, config, auto);
+            } catch (Throwable t) {
+                Log.e(TAG, "执行失败: " + t, t);
+            } finally {
+                RUNNING.set(false);
+            }
+        }, "douyin-spark-runner");
+        worker.setDaemon(true);
+        worker.start();
+        return true;
+    }
+
+    /** 真正的一轮执行。 */
+    private static void execute(
+            Context ctx,
+            ClassLoader loader,
+            SparkPreferences.Config config,
+            boolean auto) {
+
+        // ── 1. 快照 ──
+        String snapshotJson = SparkImBridge.buildSnapshot(loader);
+        SparkEvents.publishSnapshot(ctx, snapshotJson);
+
+        List<Session> sessions = parseSnapshot(snapshotJson);
+        if (sessions.isEmpty()) {
+            // 读不到会话：可能是宿主还没登录、或者 SDK 结构变了。
+            // 不发结果广播，免得 App 上显示「扫描 0 个」让用户以为规则没生效
+            Log.w(TAG, "快照为空，本轮不执行");
+            return;
+        }
+
+        // ── 2. 选人 ──
+        List<Session> candidates = pick(sessions, config);
+        Log.i(TAG, "扫描 " + sessions.size() + "，命中 " + candidates.size());
+
+        if (candidates.isEmpty()) {
+            SparkEvents.publishResult(ctx, sessions.size(), 0, 0, 0, false, "");
+            if (auto) {
+                SparkPreferences.markRanToday(modulePrefs, todayKey());
+            }
+            return;
+        }
+
+        // ── 3. 逐个发送 ──
+        int sent = 0;
+        int failed = 0;
+        int consecutiveFailures = 0;
+        boolean aborted = false;
+        JSONArray detail = new JSONArray();
+
+        for (int i = 0; i < candidates.size(); i++) {
+            Session session = candidates.get(i);
+            String text = render(config.template, session);
+
+            SparkSender.Result result = SparkSender.sendText(
+                    loader, session.id, text, config.sendTimeoutSec);
+
+            JSONObject row = new JSONObject();
+            try {
+                row.put("id", session.id);
+                row.put("n", session.name);
+                row.put("ok", result.ok);
+                if (!result.ok) {
+                    row.put("e", result.error);
+                }
+            } catch (Throwable ignored) {
+            }
+            detail.put(row);
+
+            if (result.ok) {
+                sent++;
+                consecutiveFailures = 0;
+            } else {
+                failed++;
+                consecutiveFailures++;
+                Log.w(TAG, "发送失败 " + session.name + ": " + result.error);
+                if (consecutiveFailures >= config.maxFailures) {
+                    aborted = true;
+                    Log.w(TAG, "连续失败 " + consecutiveFailures + " 次，熔断中止本轮");
+                    break;
+                }
+            }
+
+            // 最后一条不需要等间隔
+            if (i < candidates.size() - 1) {
+                sleepRandom(config.gapMinSec, config.gapMaxSec);
+            }
+        }
+
+        // ── 4. 回报 ──
+        SparkEvents.publishResult(
+                ctx, sessions.size(), candidates.size(), sent, failed, aborted, detail.toString());
+
+        if (auto) {
+            // 只有自动轮才记「今天跑过」。手动跑不记账：用户手动补一次之后
+            // 当天的自动触发仍然应该发生
+            SparkPreferences.markRanToday(modulePrefs, todayKey());
+        }
+
+        Log.i(TAG, "本轮完成：成功 " + sent + "，失败 " + failed + (aborted ? "，已熔断" : ""));
+    }
+
+    /**
+     * 选人。
+     *
+     * 优先级：固定不发 > 固定发 > 规则命中。
+     *
+     * 「固定发」是用户点名要续的，**无视状态和天数门槛** —— 用户既然点名了，
+     * 说明他知道自己在做什么（比如某个会话火花已经断了但想重燃）。
+     */
+    private static List<Session> pick(List<Session> all, SparkPreferences.Config config) {
+        List<Session> out = new ArrayList<>();
+        for (Session s : all) {
+            if (config.forcedSkip.contains(s.id)) {
+                continue;
+            }
+            if (config.forcedRenew.contains(s.id)) {
+                out.add(s);
+                continue;
+            }
+            if (s.isGroup && config.skipGroups) {
+                continue;
+            }
+            int state = s.state;
+            int days = s.days;
+            if (state == 2 && config.renewState2 && days >= config.minDays) {
+                out.add(s);
+            } else if (state == 3 && config.renewState3 && days >= config.state3MinDays) {
+                out.add(s);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 渲染文案。
+     *
+     * 只支持固定占位符，不跑脚本引擎（原项目用 Rhino，为这一个能力多背 1.2MB
+     * 和一套沙箱不值得）。
+     *
+     * 支持的占位符：{nickname} {days} {date} {time} {state}
+     * 不认识的占位符原样保留 —— 静默吞掉会让用户以为自己写错了还被忽略。
+     */
+    static String render(String template, Session session) {
+        if (template == null) {
+            return "";
+        }
+        Date now = new Date();
+        String date = new SimpleDateFormat("M月d日", Locale.CHINA).format(now);
+        String time = new SimpleDateFormat("HH:mm", Locale.CHINA).format(now);
+        return template
+                .replace("{nickname}", session.name == null ? "" : session.name)
+                .replace("{days}", String.valueOf(session.days))
+                .replace("{date}", date)
+                .replace("{time}", time)
+                .replace("{state}", session.stateText == null ? "" : session.stateText);
+    }
+
+    private static void sleepRandom(int minSec, int maxSec) {
+        if (maxSec <= 0 && minSec <= 0) {
+            return;
+        }
+        int lo = Math.max(0, Math.min(minSec, maxSec));
+        int hi = Math.max(lo, maxSec);
+        int span = hi - lo;
+        long ms = (lo + (span > 0 ? (long) (Math.random() * (span + 1)) : 0)) * 1000L;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static List<Session> parseSnapshot(String json) {
+        List<Session> out = new ArrayList<>();
+        if (json == null || json.isEmpty()) {
+            return out;
+        }
+        try {
+            JSONArray array = new JSONArray(json);
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject o = array.optJSONObject(i);
+                if (o == null) {
+                    continue;
+                }
+                Session s = new Session();
+                s.id = o.optString("id", "");
+                s.name = o.optString("n", "");
+                s.isGroup = o.optInt("g", 0) == 1;
+                s.state = o.optInt("s", -1);
+                s.days = o.optInt("d", 0);
+                s.stateText = o.optString("t", "");
+                s.lastMessageAt = o.optLong("lm", 0L);
+                if (!s.id.isEmpty()) {
+                    out.add(s);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "快照解析失败: " + t);
+        }
+        return out;
+    }
+
+    private static String todayKey() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(new Date());
+    }
+
+    /** 一轮执行用的会话模型（内部用，字段名可读性优先，不走广播缩写）。 */
+    static final class Session {
+        String id;
+        String name;
+        boolean isGroup;
+        int state;
+        int days;
+        String stateText;
+        long lastMessageAt;
+    }
+}

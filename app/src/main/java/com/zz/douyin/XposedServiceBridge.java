@@ -68,6 +68,27 @@ public final class XposedServiceBridge implements XposedServiceHelper.OnServiceL
         return service != null;
     }
 
+    /**
+     * 指定偏好组。
+     *
+     * 内容过滤用 {@code content_filter}，续火花用 {@code spark} —— 两组独立，
+     * 互不影响。hook 侧通过 {@code getRemotePreferences(组名)} 读同一份。
+     *
+     * @return 服务未连接或读取失败时返回 null，调用方必须处理
+     */
+    public static SharedPreferences prefs(String name) {
+        XposedService current = service;
+        if (current == null) {
+            return null;
+        }
+        try {
+            return current.getRemotePreferences(name);
+        } catch (Throwable error) {
+            Log.w(TAG, "读取远程偏好失败: " + name, error);
+            return null;
+        }
+    }
+
     /** 直接给设置页显示的一行状态。 */
     public static String describe() {
         XposedService current = service;

@@ -108,6 +108,23 @@ public final class DouyinModule extends XposedModule {
                     CommentHook.install(this, param.getClassLoader(), preferences);
                 }
         );
+        /*
+         * 续火花。独立偏好组（spark），配置项由 App 侧通过 XposedServiceBridge.prefs("spark") 写入。
+         *
+         * 这个子系统只在抖音主进程里装：它要 hook Activity.onResume 来判断
+         * 「用户今天打开过抖音了吗」。push 等子进程里没有 Activity，装了也是空跑。
+         *
+         * 注意 onPackageReady 已经用 isFirstPackage() 过滤过主进程，这里不用再判一次。
+         */
+        installSubsystem(
+                "spark renew",
+                () -> {
+                    SharedPreferences sparkPreferences = getRemotePreferences(
+                            com.zz.douyin.SparkPreferences.NAME
+                    );
+                    SparkRunner.install(this, param.getClassLoader(), sparkPreferences);
+                }
+        );
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
     }
 
