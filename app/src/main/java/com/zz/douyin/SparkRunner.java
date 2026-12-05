@@ -111,13 +111,39 @@ public final class SparkRunner {
      */
     private static void maybeAutoRun() {
         long now = System.currentTimeMillis();
-        if (now - lastAutoCheckAt < AUTO_CHECK_INTERVAL_MS) {
+
+        /* 手动触发优先于一切自动条件。
+         *
+         * 用户在 App 里点「立即续一次」，写入的是一个带时效的请求标记；
+         * 拉到前台后 hook 看到它就跑一轮。这条路绕过了「今天跑过」和
+         * 「允许时段」—— 用户已经明确表达「就是现在」，不该再被规则挡回去。
+         *
+         * 也不受下面的 60 秒节流限制：手动触发是显式动作，每一次点击都该有回应。
+         */
+        boolean forced = SparkPreferences.hasPendingForceRun(modulePrefs);
+        if (!forced && now - lastAutoCheckAt < AUTO_CHECK_INTERVAL_MS) {
             return;
         }
         lastAutoCheckAt = now;
 
         SparkPreferences.Config config = SparkPreferences.read(modulePrefs);
-        if (!config.enabled || !config.autoRun) {
+        if (!config.enabled) {
+            // 开关关着时把手动请求吃掉，否则它会一直滞留到过期
+            if (forced) {
+                SparkPreferences.consumeForceRun(modulePrefs);
+            }
+            return;
+        }
+
+        if (forced) {
+            SparkPreferences.consumeForceRun(modulePrefs);
+            // auto=false：手动补一次之后，当天的自动触发仍然应该发生
+            dispatch(config, false);
+            return;
+        }
+
+        // 以下都是自动触发的条件
+        if (!config.autoRun) {
             return;
         }
         String today = todayKey();

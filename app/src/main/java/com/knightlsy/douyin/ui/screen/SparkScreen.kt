@@ -1,5 +1,7 @@
 package com.knightlsy.douyin.ui.screen
 
+import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +59,9 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * 因为 App 进程根本拿不到会话列表 —— 那些数据只存在于抖音进程里。
  * 用户点「刷新」时，实际上是把抖音拉起来让它重新读一遍。
  */
+/** 抖音包名。拉起前台、判断是否安装都用它。 */
+private const val DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
+
 @Composable
 fun SparkScreen() {
     val c = LocalBgColors.current
@@ -142,7 +147,40 @@ fun SparkScreen() {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 BgPrimaryButton(
                     text = "立即续一次",
-                    onClick = { refreshed++ },
+                    onClick = {
+                        /* 手动触发的完整链路：
+                         *   写标记 → 拉起抖音 → 抖音 onResume → hook 看到标记 → 跑一轮
+                         *
+                         * 为什么要拉起抖音：hook 只在 Activity.onResume 里检查请求，
+                         * App 无法直接命令抖音进程执行（那需要 exported 广播，
+                         * 等于把「能触发发私信」暴露给所有应用）。
+                         */
+                        if (!SparkConfigStore.forceRun()) {
+                            Toast.makeText(
+                                context,
+                                "LSPosed 未连接，请求没写进去",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            val launched = runCatching {
+                                context.packageManager
+                                    .getLaunchIntentForPackage(DOUYIN_PACKAGE)
+                                    ?.let { intent ->
+                                        context.startActivity(
+                                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                        true
+                                    } ?: false
+                            }.getOrDefault(false)
+                            Toast.makeText(
+                                context,
+                                if (launched) "已拉起抖音，几秒后点「刷新状态」看结果"
+                                else "没找到抖音，请手动打开一次",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        refreshed++
+                    },
                     enabled = cfg?.enabled == true && available,
                     modifier = Modifier.weight(1f),
                 )

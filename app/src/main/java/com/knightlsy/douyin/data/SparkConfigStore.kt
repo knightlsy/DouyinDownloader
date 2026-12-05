@@ -124,6 +124,26 @@ object SparkConfigStore {
         }
     }
 
+    /**
+     * 请求 hook 立刻跑一轮。
+     *
+     * 写的是一个带时效的标记（hook 侧 5 分钟内有效），不直接发广播 ——
+     * 见 [SparkPreferences.KEY_FORCE_RUN_AT] 的注释，广播方案会把
+     * 「能触发发私信」的能力暴露给所有应用。
+     *
+     * @return false 表示 LSPosed 未连接，请求没写进去
+     */
+    fun forceRun(): Boolean {
+        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return false
+        return try {
+            prefs.edit()
+                .putLong(SparkPreferences.KEY_FORCE_RUN_AT, System.currentTimeMillis())
+                .commit()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /** 最近一次自动执行日期。由 hook 侧写，UI 只读来显示「今天已跑过」。 */
     fun lastRunDay(): String {
         val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return ""

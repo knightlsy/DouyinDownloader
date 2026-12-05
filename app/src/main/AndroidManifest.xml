@@ -19,6 +19,15 @@
     <!-- 强制更新需要在本应用内触发 APK 安装，而不是丢给浏览器 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!--
+        Android 11+ 包可见性：不声明 queries 时 getLaunchIntentForPackage 会返回 null，
+        startActivity 直接抛 ActivityNotFoundException —— 界面上表现成「抖音没装」。
+        续火花的「立即续一次」需要把抖音拉到前台触发 onResume，必须有这条声明。
+    -->
+    <queries>
+        <package android:name="com.ss.android.ugc.aweme" />
+    </queries>
+
     <application
         android:name=".App"
         android:allowBackup="true"

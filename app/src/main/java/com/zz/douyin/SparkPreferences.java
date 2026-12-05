@@ -54,6 +54,21 @@ public final class SparkPreferences {
     public static final String KEY_FORCED_SKIP = "forced_skip";
     public static final String KEY_LAST_RUN_DAY = "last_run_day";
 
+    /**
+     * 手动触发的请求时间戳。
+     *
+     * App 侧「立即续一次」写这个键，hook 侧读到比上次执行更新就强制跑一轮。
+     *
+     * 为什么不用广播：从本应用往抖音进程发广播要注册 exported receiver，
+     * 而 exported 意味着任何第三方应用都能发同一条 action 触发续火花 ——
+     * 那是把一个「会发私信的动作」暴露给了所有应用。远程偏好是 LSPosed
+     * 托管的中立存储，只有本模块的 App 和 hook 两侧能写，没有这个口子。
+     */
+    public static final String KEY_FORCE_RUN_AT = "force_run_at";
+
+    /** 手动触发请求的有效期：超过这个时间的请求作废，避免上次没跑成的请求一直滞留。 */
+    private static final long FORCE_RUN_TTL_MS = 5 * 60 * 1000L;
+
     /** 默认文案。用户不改也能跑，改了就用自己的。 */
     public static final String DEFAULT_TEMPLATE = "早呀～";
 
@@ -263,6 +278,39 @@ public final class SparkPreferences {
         }
         try {
             prefs.edit().putString(KEY_LAST_RUN_DAY, todayKey).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 是否有待处理的手动触发请求。
+     *
+     * 有效期 5 分钟：用户点了「立即续一次」，但抖音可能过很久才被拉到前台
+     * （或者根本没拉起来）。过期的请求不该在半夜突然执行 —— 用户当时的意图
+     * 是「现在这一下」。
+     */
+    public static boolean hasPendingForceRun(SharedPreferences prefs) {
+        if (prefs == null) {
+            return false;
+        }
+        try {
+            long at = prefs.getLong(KEY_FORCE_RUN_AT, 0L);
+            if (at <= 0L) {
+                return false;
+            }
+            return System.currentTimeMillis() - at < FORCE_RUN_TTL_MS;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 消费掉手动触发请求，避免同一请求被执行两次。 */
+    public static void consumeForceRun(SharedPreferences prefs) {
+        if (prefs == null) {
+            return;
+        }
+        try {
+            prefs.edit().remove(KEY_FORCE_RUN_AT).apply();
         } catch (Throwable ignored) {
         }
     }
