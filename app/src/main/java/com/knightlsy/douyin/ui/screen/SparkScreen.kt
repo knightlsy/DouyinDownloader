@@ -62,6 +62,48 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
 /** 抖音包名。拉起前台、判断是否安装都用它。 */
 private const val DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
 
+/** 某个会话的手动指定状态。 */
+private enum class ForceState { AUTO, RENEW, SKIP }
+
+/** 把配置里存的逗号分隔 ID 串解析成集合。用户可能用中英文逗号或空格分隔。 */
+private fun String.splitIds(): Set<String> =
+    split(",", "，", " ", "\n").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+/**
+ * 循环切换某会话的手动状态，返回新的配置。
+ *
+ * 两个名单互斥：加到「必续」就得从「不续」里摘掉，否则 hook 侧按
+ * 「固定不发优先」的规则会永远跳过它，用户看到的是「点了没反应」。
+ */
+private fun cycleForce(
+    cfg: SparkConfigStore.Config,
+    id: String,
+    renew: Set<String>,
+    skip: Set<String>,
+): SparkConfigStore.Config {
+    val current = when {
+        renew.contains(id) -> ForceState.RENEW
+        skip.contains(id) -> ForceState.SKIP
+        else -> ForceState.AUTO
+    }
+    val next = when (current) {
+        ForceState.AUTO -> ForceState.RENEW
+        ForceState.RENEW -> ForceState.SKIP
+        ForceState.SKIP -> ForceState.AUTO
+    }
+    val newRenew = renew.toMutableSet().apply {
+        if (next == ForceState.RENEW) add(id) else remove(id)
+    }
+    val newSkip = skip.toMutableSet().apply {
+        if (next == ForceState.SKIP) add(id) else remove(id)
+    }
+    return cfg.copy(
+        forcedRenew = newRenew.joinToString(","),
+        forcedSkip = newSkip.joinToString(","),
+    )
+}
+
+
 @Composable
 fun SparkScreen() {
     val c = LocalBgColors.current
@@ -208,8 +250,22 @@ fun SparkScreen() {
                     compareByDescending<SparkRepository.Session> { it.needsRenew }
                         .thenByDescending { it.lastMessageAt }
                 )
+                val renewIds = cfg?.forcedRenew.orEmpty().splitIds()
+                val skipIds = cfg?.forcedSkip.orEmpty().splitIds()
                 ordered.take(30).forEach { s ->
-                    SessionRow(s)
+                    val state = when {
+                        renewIds.contains(s.id) -> ForceState.RENEW
+                        skipIds.contains(s.id) -> ForceState.SKIP
+                        else -> ForceState.AUTO
+                    }
+                    val conf = cfg
+                    SessionRow(
+                        session = s,
+                        forceState = state,
+                        onCycle = if (conf == null) null else {
+                            { persist(cycleForce(conf, s.id, renewIds, skipIds)) }
+                        },
+                    )
                 }
                 if (ordered.size > 30) {
                     Spacer(Modifier.height(6.dp))
@@ -264,7 +320,11 @@ private fun StatCell(label: String, value: String, color: androidx.compose.ui.gr
 }
 
 @Composable
-private fun SessionRow(session: SparkRepository.Session) {
+private fun SessionRow(
+    session: SparkRepository.Session,
+    forceState: ForceState,
+    onCycle: (() -> Unit)?,
+) {
     val c = LocalBgColors.current
     val badgeColor = when (session.kind) {
         SparkRepository.SparkKind.LIT -> c.success
@@ -303,6 +363,35 @@ private fun SessionRow(session: SparkRepository.Session) {
             color = badgeColor,
         )
         Spacer(Modifier.weight(1f))
+        /* 手动指定「这个会话一定要续 / 一定不续」。
+         *
+         * 为什么做成三态循环按钮而不是让用户填会话 ID：用户根本不知道自己的
+         * 会话 ID 是什么，让他在设置页手打一串数字等于这个功能不存在。
+         * 点一下循环：按规则 → 必续 → 不续 → 按规则。
+         */
+        if (onCycle != null) {
+            val chipText = when (forceState) {
+                ForceState.AUTO -> "规则"
+                ForceState.RENEW -> "必续"
+                ForceState.SKIP -> "不续"
+            }
+            val chipColor = when (forceState) {
+                ForceState.AUTO -> c.ink4
+                ForceState.RENEW -> c.accent
+                ForceState.SKIP -> c.ink2
+            }
+            Box(
+                Modifier
+                    .width(48.dp)
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(BgRadius.r1))
+                    .background(c.raise)
+                    .pressable(onClick = onCycle, pressedScale = 0.94f),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(chipText, fontSize = 10.sp, color = chipColor)
+            }
+        }
     }
 }
 
