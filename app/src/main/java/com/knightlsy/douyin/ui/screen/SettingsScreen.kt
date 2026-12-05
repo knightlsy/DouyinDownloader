@@ -57,6 +57,8 @@ import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.data.ThemePreferences
 import com.knightlsy.douyin.ui.components.BgSegmented
 import com.knightlsy.douyin.ui.components.BgHair
+import com.knightlsy.douyin.ui.components.BgGlassTier
+import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.components.pressFeedbackOnly
@@ -828,9 +830,8 @@ private fun SettingsCard(
     Column(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .background(c.glass)
-            .border(1.dp, c.glassEdge, RoundedCornerShape(20.dp))
+            // 设置分组卡是结构面：它框住一整组设置项，比单个输入框重
+            .bgGlassSurface(BgRadius.r3, BgGlassTier.STRUCTURAL)
             .padding(contentPadding),
         content = content,
     )

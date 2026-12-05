@@ -192,7 +192,7 @@ fun BgCheckBox(
             // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现；
             // disabled 由 pressable 的 enabled 直接关掉点击
             .pressable(onClick = onToggle, enabled = enabled)
-            .alpha(if (enabled) 1f else 0.45f),
+            .alpha(if (enabled) 1f else 0.55f),
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -412,7 +412,7 @@ fun BgGhostButton(
             .clip(RoundedCornerShape(BgRadius.r2))
             // 次按钮描边压淡，避免和主按钮抢注意力
             .border(BorderStroke(1.dp, c.hair.copy(alpha = 0.6f)), RoundedCornerShape(BgRadius.r2))
-            .alpha(if (enabled) 1f else 0.45f)
+            .alpha(if (enabled) 1f else 0.55f)
             .bgInnerShadow(shadowAlpha)
             .then(
                 if (enabled) {

@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.ui.components.BgGhostButton
 import com.knightlsy.douyin.ui.components.BgPrimaryButton
 import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.components.BgGlassTier
+import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -121,9 +123,7 @@ fun LinkInputCard(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
-                .clip(RoundedCornerShape(BgRadius.r2))
-                .background(c.glass)
-                .border(1.dp, c.glassEdge, RoundedCornerShape(BgRadius.r2))
+                .bgGlassSurface(BgRadius.r2, BgGlassTier.INTERACTIVE)
                 .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

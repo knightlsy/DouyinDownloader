@@ -33,6 +33,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import com.knightlsy.douyin.ui.components.BgGlassTier
+import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.theme.BgRadius
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -428,9 +430,9 @@ internal fun TabBar(
             // 而不是滚动的列表，采样意义不大；半透明 + 细边就够，也省掉一层模糊开销。
             // 注意去掉 shadow：clip=false 的阴影边缘处最深，浅色底上看着就是一圈灰线
             // （用户说的「小白条」是它，不是 border）。
-            .clip(RoundedCornerShape(BgRadius.r4))
-            .background(c.glass)
-            .border(1.dp, c.glassEdge, RoundedCornerShape(BgRadius.r4))
+            // 结构面档：56dp 的 TabBar 是页面里最大的玻璃面，用 interactive 档
+            // 会和小 chip 一样薄，托不住底下滚动的内容（审查 B 条目 6）。
+            .bgGlassSurface(BgRadius.r4, BgGlassTier.STRUCTURAL)
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val tabWidth = maxWidth / 3

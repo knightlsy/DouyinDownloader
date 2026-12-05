@@ -33,6 +33,8 @@ import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.components.BgGlassTier
+import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -97,8 +99,10 @@ fun CollectionPreviewCard(
                 Text(
                     text = if (liveCount > 0) "▦ 图集 · ${liveCount}张实况" else "▦ 图集",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 8.5.sp,
-                    letterSpacing = 0.6.sp,
+                    // 8.5sp 低于可读下限，中文等宽小标签 10sp 起（审查 B 条目 10）。
+                    // 字号提上来后字距要收：等宽中文本就宽，1.0 以上会散开。
+                    fontSize = 10.sp,
+                    letterSpacing = 0.4.sp,
                     color = c.ink3,
                 )
             }
@@ -139,8 +143,8 @@ fun CollectionPreviewCard(
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(BgRadius.r2))
-                .background(c.glass)
+                // 临时面档：图集网格是「看完就走的」临时内容，不该和信息卡等重
+                .bgGlassSurface(BgRadius.r2, BgGlassTier.EPHEMERAL)
         ) {
                     // 分组结果按图集 id 缓存：原来 chunked(3) 在一次重组里算两遍（遍历 + lastIndex），
                     // 图集有二十张时就是白白构造两个 List<List<String>>。

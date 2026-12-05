@@ -149,8 +149,10 @@ val StatusRunningLight = Color(0xFF8A5F0D)
 
 
 /* ══════════ 液态玻璃 ══════════
- * 玻璃配方 = 半透明底 + 1dp 边线（浅色暗边 / 深色亮边）。
- * 早期注释宣称的「顶部内高光」第三层已在实现中删除，不要按旧文档去补齐。
+ * 玻璃配方 = 半透明底 + 1dp 边线（浅色暗边 / 深色亮边）+ 顶部内高光短渐变。
+ * 三层都在实现里：底色来自 glassTintFor(tier)，边线用 c.glassEdge，
+ * 顶部高光用 c.glassTop（见 BgGlass.kt 的 bgTopHighlight）。
+ * 曾经有一版把第三层删掉过，后来又恢复了 —— 现在三层齐。
  *
  * ## 材质权重分级（apple-design §12：material weight encodes hierarchy）
  * 全部面共用一个配方的老做法，让 56dp 的 TabBar 和 8.5sp 的小 chip 一样「薄」，

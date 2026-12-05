@@ -54,6 +54,7 @@ import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.ui.components.BgMonoLabel
 import com.knightlsy.douyin.ui.components.BgSectionLabel
+import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.screen.components.CollectionPreviewCard
 import com.knightlsy.douyin.ui.screen.components.ImageSelectionSheet
 import com.knightlsy.douyin.ui.screen.components.ImageViewerDialog
@@ -495,7 +496,9 @@ private fun SubduedStatCell(
     val c = LocalBgColors.current
     Column(modifier) {
         Text(
-            text = label.uppercase(),
+            // 不做 uppercase：标签是中文，uppercase 对中文无效；
+            // 一旦有人把标签写成英文，全大写反而更难读（审查 B 条目 10）。
+            text = label,
             fontFamily = FontFamily.Monospace,
             // 8sp 低于无障碍可读下限（报告 C 条目 20：元信息 ≥11sp）。
             // TODO(theme): 等宽元信息字号 token 就位后替换这个字面量。
@@ -530,9 +533,7 @@ private fun OnboardingGuideCard() {
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = BgSpace.gutter)
-                .clip(RoundedCornerShape(BgRadius.r2))
-                .background(c.glass)
-                .border(1.dp, c.glassEdge, RoundedCornerShape(BgRadius.r2))
+                .bgGlassSurface(BgRadius.r2)
                 .padding(horizontal = 16.dp, vertical = 16.dp)
         ) {
             GuideStep("01", "复制抖音分享链接", "在抖音里点分享 → 复制链接")
@@ -597,9 +598,7 @@ private fun RecentParsesCard(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = BgSpace.gutter)
-                .clip(RoundedCornerShape(BgRadius.r2))
-                .background(c.glass)
-                .border(1.dp, c.glassEdge, RoundedCornerShape(BgRadius.r2))
+                .bgGlassSurface(BgRadius.r2)
         ) {
             items.forEachIndexed { i, item ->
                 Row(

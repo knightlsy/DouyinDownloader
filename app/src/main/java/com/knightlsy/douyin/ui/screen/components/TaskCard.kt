@@ -89,7 +89,9 @@ fun TaskCard(
             .fillMaxWidth()
             .animateContentSize()
             .clip(RoundedCornerShape(BgRadius.r2))
-            .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
+            // 描边压淡到 0.6：整卡实边 1dp 会把卡片切成「表格行」，
+            // 而卡片应该是浮起来的，边界靠阴影和底色差表达（审查 B 条目 13）。
+            .border(1.dp, c.hair.copy(alpha = 0.6f), RoundedCornerShape(BgRadius.r2))
             .padding(12.dp)
     ) {
         Row {
