@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.BuildConfig
 import com.knightlsy.douyin.data.LogStore
+import com.knightlsy.douyin.data.SparkConfigStore
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.data.ThemePreferences
 import com.knightlsy.douyin.ui.components.BgSegmented
@@ -103,6 +104,7 @@ fun SettingsScreen(
     onCycleTheme: () -> Unit,
     onNavigateToLogs: () -> Unit,
     onNavigateToAbout: () -> Unit,
+    onNavigateToSpark: () -> Unit = {},
     /** 壁纸氛围开关的当前值。由 ViewModel 驱动，Theme 读同一个源。 */
     wallpaperMood: Boolean = false,
     onWallpaperMoodChange: (Boolean) -> Unit = {},
@@ -622,6 +624,23 @@ fun SettingsScreen(
                      )
                      }
                  }
+            }
+
+            Spacer(Modifier.height(22.dp))
+            BgSectionLabel("增强", accent = null)
+
+            SettingsCard(
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+            ) {
+                SettingsNavRow(
+                    title = "续火花",
+                    value = when {
+                        !XposedServiceBridge.isConnected() -> "未连接"
+                        SparkConfigStore.load()?.enabled == true -> "已开启"
+                        else -> "已关闭"
+                    },
+                    onClick = onNavigateToSpark,
+                )
             }
 
             Spacer(Modifier.height(22.dp))

@@ -51,6 +51,7 @@ import com.knightlsy.douyin.ui.screen.HistoryScreen
 import com.knightlsy.douyin.ui.screen.LogScreen
 import com.knightlsy.douyin.ui.screen.MainScreen
 import com.knightlsy.douyin.ui.screen.SettingsScreen
+import com.knightlsy.douyin.ui.screen.SparkScreen
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgSpace
@@ -96,11 +97,13 @@ private fun screenOrder(screen: String): Int = when (screen) {
     "settings" -> 2
     "logs" -> 3
     "about" -> 3
+    "spark" -> 3
     else -> 0
 }
 
-/** settings 的两个二级页。它们与 settings 之间的切换走 push/pop 转场，不走 Tab 平移。 */
-private fun isChildScreen(screen: String): Boolean = screen == "logs" || screen == "about"
+/** settings 的二级页（日志 / 关于 / 续火花）。与 settings 之间走 push/pop 转场，不走 Tab 平移。 */
+private fun isChildScreen(screen: String): Boolean =
+    screen == "logs" || screen == "about" || screen == "spark"
 
 /**
  * push 时旧页向左「让位」的比例（iOS UINavigationController 的视差做法）。
@@ -124,7 +127,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     val wallpaperTick by mainViewModel.wallpaperTick.collectAsState()
     val hasCustomBackdrop by mainViewModel.hasCustomBackdrop.collectAsState()
 
-    val nonMainScreens = listOf("history", "about", "settings", "logs")
+    val nonMainScreens = listOf("history", "about", "settings", "logs", "spark")
     BackHandler(enabled = currentScreen in nonMainScreens) {
         // logs 的上级是 settings，其余页面上级都是 main
         // about 是从设置页进的，上级也应该是设置页 —— 原来直接跳回首页，层级断层
@@ -161,7 +164,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     // 与下面 BackHandler 的规则保持一致，避免标题栏的返回键和系统返回键去不同地方。
     val goBack: () -> Unit = {
         currentScreen = when (currentScreen) {
-            "logs", "about" -> "settings"
+            "logs", "about", "spark" -> "settings"
             else -> "main"
         }
     }
@@ -248,7 +251,8 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                     // 否则从「跟随系统」点「深色」会连切两次，揭示动画被打断
                     onSelectTheme = { mode -> mainViewModel.setThemeMode(mode) },
                     onNavigateToLogs = { currentScreen = "logs" },
-                    onNavigateToAbout = { currentScreen = "about" },
+                    onNavigateToAbout = { currentScreen = "about" }
+                    onNavigateToSpark = { currentScreen = "spark" },
                     wallpaperMood = wallpaperMood,
                     onWallpaperMoodChange = { mainViewModel.setWallpaperMood(it) },
                     accentFromWallpaper = accentFromWallpaper,
@@ -267,6 +271,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                     }
                 )
                 "about" -> AboutScreen()
+                "spark" -> SparkScreen()
             }
         }
       }
@@ -356,6 +361,7 @@ private fun headerTitle(screen: String): String = when (screen) {
     "settings" -> "设置"
     "logs" -> "日志"
     "about" -> "关于"
+    "spark" -> "续火花"
     else -> ""
 }
 
@@ -365,6 +371,7 @@ private fun headerSubtitle(screen: String): String = when (screen) {
     "settings" -> "外观、背景与增强模块"
     "logs" -> "运行过程中的诊断信息"
     "about" -> "版本与说明"
+    "spark" -> "打开抖音时自动续火花"
     else -> ""
 }
 

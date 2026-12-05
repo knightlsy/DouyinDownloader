@@ -75,6 +75,21 @@
             </intent-filter>
         </receiver>
 
+        <!--
+            续火花数据通道。和 HistoryReceiver 同一套安全模型：
+            exported 必须 true（hook 从抖音进程发跨应用广播），不挂 signature
+            permission，发送方校验在 SparkReceiver.isTrustedSender 里做。
+            两条 action 分别是「会话快照」和「执行结果」。
+        -->
+        <receiver
+            android:name="com.zz.douyin.SparkReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.zz.douyin.SPARK_SNAPSHOT" />
+                <action android:name="com.zz.douyin.SPARK_RESULT" />
+            </intent-filter>
+        </receiver>
+
 
         <!--
           libxposed service 库的 AAR 里原本带这个声明，改成 libs/*.jar 之后

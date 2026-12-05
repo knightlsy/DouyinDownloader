@@ -1,0 +1,433 @@
+package com.knightlsy.douyin.ui.screen
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.knightlsy.douyin.data.SparkConfigStore
+import com.knightlsy.douyin.data.SparkRepository
+import com.knightlsy.douyin.ui.components.BgCheckBox
+import com.knightlsy.douyin.ui.components.BgGhostButton
+import com.knightlsy.douyin.ui.components.BgGlassCard
+import com.knightlsy.douyin.ui.components.BgMonoLabel
+import com.knightlsy.douyin.ui.components.BgPrimaryButton
+import com.knightlsy.douyin.ui.components.BgSectionLabel
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.BgRadius
+import com.knightlsy.douyin.ui.theme.BgSpace
+import com.knightlsy.douyin.ui.theme.LocalBgColors
+
+/**
+ * 续火花页：状态看板 + 规则设置。
+ *
+ * ## 为什么把「真实状态」和「规则」严格分开
+ *
+ * 列表上的徽章**永远是抖音自己怎么说**（已燃 / 待发 / 3 天后消失 / 重燃中 / 无火花），
+ * 规则只决定「谁被自动续」。这两件事混在一起，用户就没法信任倒计时 ——
+ * 而倒计时恰恰是他做决策的唯一依据。
+ *
+ * ## 数据从哪来
+ *
+ * 全部来自 hook 在抖音进程里读到的快照（[SparkRepository]）。本页不自己拉数据，
+ * 因为 App 进程根本拿不到会话列表 —— 那些数据只存在于抖音进程里。
+ * 用户点「刷新」时，实际上是把抖音拉起来让它重新读一遍。
+ */
+@Composable
+fun SparkScreen() {
+    val c = LocalBgColors.current
+    val context = LocalContext.current
+
+    var config by remember { mutableStateOf(SparkConfigStore.load()) }
+    val available = remember { SparkConfigStore.isAvailable() }
+    var sessions by remember { mutableStateOf<List<SparkRepository.Session>>(emptyList()) }
+    var results by remember { mutableStateOf<List<SparkRepository.RunResult>>(emptyList()) }
+    var refreshed by remember { mutableIntStateOf(0) }
+
+    // 每次刷新都重读盘：hook 可能在上次进入页面后更新过快照
+    androidx.compose.runtime.LaunchedEffect(refreshed) {
+        sessions = SparkRepository.loadSessions(context)
+        results = SparkRepository.loadResults(context, 5)
+    }
+
+    fun persist(next: SparkConfigStore.Config) {
+        config = next
+        SparkConfigStore.save(next)
+    }
+
+    val cfg = config
+    val pending = sessions.count { it.needsRenew }
+    val lastRun = results.firstOrNull()
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = BgSpace.gutter)
+            .padding(top = 18.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!available) {
+            NotConnectedCard()
+        }
+
+        // ── 总览 ──
+        BgGlassCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BgSectionLabel("续火花", accent = "AUTO")
+                Spacer(Modifier.weight(1f))
+                if (cfg != null) {
+                    BgCheckBox(
+                        checked = cfg.enabled,
+                        onToggle = { persist(cfg.copy(enabled = !cfg.enabled)) },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                StatCell("会话", sessions.size.toString(), c.ink)
+                StatCell("待续", pending.toString(), if (pending > 0) c.accent else c.ink2)
+                StatCell(
+                    "上次发出",
+                    lastRun?.sent?.toString() ?: "—",
+                    if ((lastRun?.failed ?: 0) > 0) c.accent else c.success,
+                )
+            }
+
+            if (lastRun != null && lastRun.aborted) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "上轮因连续失败已中止 · 检查抖音是否能正常发消息",
+                    fontSize = 12.sp,
+                    color = c.accent,
+                )
+            }
+
+            val today = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).format(java.util.Date()) }
+            val ranToday = remember(refreshed) { SparkConfigStore.lastRunDay() == today }
+            Spacer(Modifier.height(10.dp))
+            BgMonoLabel(
+                text = if (ranToday) "TODAY · 已自动执行过" else "TODAY · 尚未执行",
+                color = if (ranToday) c.ink3 else c.ink2,
+            )
+
+            Spacer(Modifier.height(14.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                BgPrimaryButton(
+                    text = "立即续一次",
+                    onClick = { refreshed++ },
+                    enabled = cfg?.enabled == true && available,
+                    modifier = Modifier.weight(1f),
+                )
+                BgGhostButton(
+                    text = "刷新状态",
+                    onClick = { refreshed++ },
+                )
+            }
+        }
+
+        // ── 会话状态 ──
+        BgGlassCard {
+            BgSectionLabel("会话状态", accent = "${sessions.size}")
+            Spacer(Modifier.height(10.dp))
+
+            if (sessions.isEmpty()) {
+                Text(
+                    "还没有读到会话。打开一次抖音，或在上面点「刷新状态」。",
+                    fontSize = 13.sp,
+                    color = c.ink3,
+                )
+            } else {
+                // 需要续的排前面，其余按最近消息时间倒序
+                val ordered = sessions.sortedWith(
+                    compareByDescending<SparkRepository.Session> { it.needsRenew }
+                        .thenByDescending { it.lastMessageAt }
+                )
+                ordered.take(30).forEach { s ->
+                    SessionRow(s)
+                }
+                if (ordered.size > 30) {
+                    Spacer(Modifier.height(6.dp))
+                    BgMonoLabel(text = "还有 ${ordered.size - 30} 个未显示")
+                }
+            }
+        }
+
+        // ── 规则 ──
+        if (cfg != null) {
+            RulesCard(cfg) { persist(it) }
+        }
+
+        // ── 说明 ──
+        BgGlassCard {
+            BgSectionLabel("说明")
+            Spacer(Modifier.height(8.dp))
+            ExplainLine("· 自动续只在打开抖音且当天没跑过时触发，一次只发一条。")
+            ExplainLine("· 群聊默认不续：在群里发消息的影响面比私聊大得多。")
+            ExplainLine("· 连续失败会自动中止本轮，不硬撑 —— 避免把账号推进风控。")
+            ExplainLine("· 状态徽章显示的是抖音真实状态，规则只决定「谁被续」。")
+        }
+    }
+}
+
+@Composable
+private fun NotConnectedCard() {
+    val c = LocalBgColors.current
+    BgGlassCard {
+        BgSectionLabel("LSPosed 未连接", accent = "!")
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "设置改不了也存不下 —— 在 LSPosed 里启用本模块、勾选抖音作用域，然后重启抖音。",
+            fontSize = 13.sp,
+            color = c.ink2,
+        )
+    }
+}
+
+@Composable
+private fun StatCell(label: String, value: String, color: androidx.compose.ui.graphics.Color) {
+    Column {
+        BgMonoLabel(text = label)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            value,
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Light,
+            color = color,
+        )
+    }
+}
+
+@Composable
+private fun SessionRow(session: SparkRepository.Session) {
+    val c = LocalBgColors.current
+    val badgeColor = when (session.kind) {
+        SparkRepository.SparkKind.LIT -> c.success
+        SparkRepository.SparkKind.WAITING -> c.accent
+        SparkRepository.SparkKind.RELIGHT,
+        SparkRepository.SparkKind.RELIGHT_VANISH -> c.ink2
+        SparkRepository.SparkKind.NONE -> c.ink4
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            session.name,
+            fontSize = 13.sp,
+            color = if (session.needsRenew) c.ink else c.ink2,
+            maxLines = 1,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (session.isGroup) {
+            Spacer(Modifier.width(5.dp))
+            BgMonoLabel(text = "群", color = c.ink4)
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(
+            Modifier
+                .size(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(badgeColor)
+        )
+        Spacer(Modifier.width(5.dp))
+        BgMonoLabel(
+            text = if (session.days > 0) "${session.kind.label} ${session.days}天" else session.kind.label,
+            color = badgeColor,
+        )
+        Spacer(Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun RulesCard(
+    cfg: SparkConfigStore.Config,
+    onChange: (SparkConfigStore.Config) -> Unit,
+) {
+    val c = LocalBgColors.current
+    BgGlassCard {
+        BgSectionLabel("规则", accent = "RULES")
+        Spacer(Modifier.height(10.dp))
+
+        ToggleRow("打开抖音时自动续", cfg.autoRun) {
+            onChange(cfg.copy(autoRun = it))
+        }
+        ToggleRow("续「待发」（今天还没聊）", cfg.renewState2) {
+            onChange(cfg.copy(renewState2 = it))
+        }
+        ToggleRow("续「待重燃」（火花断了在倒计时）", cfg.renewState3) {
+            onChange(cfg.copy(renewState3 = it))
+        }
+        ToggleRow("群聊不续", cfg.skipGroups) {
+            onChange(cfg.copy(skipGroups = it))
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        StepperRow(
+            label = "火花至少要这么多天才续",
+            value = cfg.minDays,
+            step = 1,
+            range = 0..365,
+            suffix = "天",
+        ) { onChange(cfg.copy(minDays = it)) }
+
+        StepperRow(
+            label = "待重燃门槛",
+            value = cfg.state3MinDays,
+            step = 1,
+            range = 0..365,
+            suffix = "天",
+        ) { onChange(cfg.copy(state3MinDays = it)) }
+
+        Spacer(Modifier.height(10.dp))
+
+        StepperRow(
+            label = "两条之间至少间隔",
+            value = cfg.gapMinSec,
+            step = 5,
+            range = 0..300,
+            suffix = "秒",
+        ) { onChange(cfg.copy(gapMinSec = it, gapMaxSec = maxOf(it, cfg.gapMaxSec))) }
+
+        StepperRow(
+            label = "最多间隔",
+            value = cfg.gapMaxSec,
+            step = 5,
+            range = 0..300,
+            suffix = "秒",
+        ) { onChange(cfg.copy(gapMaxSec = maxOf(it, cfg.gapMinSec))) }
+
+        StepperRow(
+            label = "连续失败这么多条就停",
+            value = cfg.maxFailures,
+            step = 1,
+            range = 1..10,
+            suffix = "条",
+        ) { onChange(cfg.copy(maxFailures = it)) }
+
+        Spacer(Modifier.height(10.dp))
+
+        BgMonoLabel(text = "文案模板")
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "可用占位符：{nickname} {days} {date} {time} {state}",
+            fontSize = 12.sp,
+            color = c.ink3,
+        )
+        Spacer(Modifier.height(6.dp))
+        SimpleTextInput(
+            value = cfg.template,
+            placeholder = "早呀～",
+            onValueChange = { onChange(cfg.copy(template = it)) },
+        )
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val c = LocalBgColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(44.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, fontSize = 13.sp, color = c.ink, modifier = Modifier.weight(1f))
+        BgCheckBox(checked = checked, onToggle = { onCheckedChange(!checked) })
+    }
+}
+
+@Composable
+private fun StepperRow(
+    label: String,
+    value: Int,
+    step: Int,
+    range: IntRange,
+    suffix: String,
+    onChange: (Int) -> Unit,
+) {
+    val c = LocalBgColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(44.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, fontSize = 13.sp, color = c.ink, modifier = Modifier.weight(1f))
+        StepperButton("−") { onChange((value - step).coerceIn(range.first, range.last)) }
+        Text(
+            "$value$suffix",
+            fontSize = 13.sp,
+            color = c.ink2,
+            modifier = Modifier.width(58.dp),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+        StepperButton("+") { onChange((value + step).coerceIn(range.first, range.last)) }
+    }
+}
+
+@Composable
+private fun StepperButton(symbol: String, onClick: () -> Unit) {
+    val c = LocalBgColors.current
+    Box(
+        Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(BgRadius.r1))
+            .background(c.raise)
+            .pressable(onClick = onClick, pressedScale = 0.9f),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(symbol, fontSize = 16.sp, color = c.ink2)
+    }
+}
+
+@Composable
+private fun SimpleTextInput(value: String, placeholder: String, onValueChange: (String) -> Unit) {
+    val c = LocalBgColors.current
+    androidx.compose.material3.OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        placeholder = { Text(placeholder, fontSize = 13.sp, color = c.ink4) },
+        singleLine = true,
+        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = c.ink),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(BgRadius.r1),
+    )
+}
+
+@Composable
+private fun ExplainLine(text: String) {
+    val c = LocalBgColors.current
+    Text(text, fontSize = 12.sp, color = c.ink3, lineHeight = 18.sp)
+    Spacer(Modifier.height(3.dp))
+}
