@@ -59,6 +59,7 @@ import com.knightlsy.douyin.ui.screen.SparkScreen
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgSpace
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
 import com.knightlsy.douyin.viewmodel.MainViewModel
@@ -110,6 +111,19 @@ private fun isChildScreen(screen: String): Boolean =
     screen == "logs" || screen == "about" || screen == "spark"
 
 /**
+ * 某个页面返回到哪里去 —— 返回层级的唯一事实源。
+ *
+ * 标题栏返回键、系统返回键（以及将来可能加的侧滑返回）全部走这里。
+ *
+ * 之前是三处各写一份规则：screenOrder 管动画方向、BackHandler 管物理返回键、
+ * goBack 管标题栏箭头。加「续火花」页时只改了 goBack 和 BackHandler 的列表，
+ * BackHandler 的 when 里忘了加 spark —— 结果系统返回键回首页、标题栏返回键回设置，
+ * 同一个页面两条返回路径去不同地方。这种 bug 不会编译报错，只能靠人眼发现。
+ */
+private fun parentOf(screen: String): String =
+    if (isChildScreen(screen)) "settings" else "main"
+
+/**
  * push 时旧页向左「让位」的比例（iOS UINavigationController 的视差做法）。
  * 只让位四分之一：新页从右盖上来时，旧页比新页慢，深度感就出来了，
  * 但位移量仍远小于 [BgMotion.MAX_TRANSLATION] 允许的夸张滑动。
@@ -131,15 +145,10 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     val wallpaperTick by mainViewModel.wallpaperTick.collectAsState()
     val hasCustomBackdrop by mainViewModel.hasCustomBackdrop.collectAsState()
 
-    val nonMainScreens = listOf("history", "about", "settings", "logs", "spark")
-    BackHandler(enabled = currentScreen in nonMainScreens) {
-        // logs 的上级是 settings，其余页面上级都是 main
-        // about 是从设置页进的，上级也应该是设置页 —— 原来直接跳回首页，层级断层
-        currentScreen = if (currentScreen == "logs" || currentScreen == "about") {
-            "settings"
-        } else {
-            "main"
-        }
+    // 不在首页就拦返回键。原来是一份手写白名单，加页面时必须记得往里补 ——
+    // 用「不是 main」判断，新页面自动被覆盖。
+    BackHandler(enabled = currentScreen != "main") {
+        currentScreen = parentOf(currentScreen)
     }
 
     // 历史页点「重新解析」时会把 url 放进 pendingReparseUrl。
@@ -164,13 +173,9 @@ fun AppNavigation(mainViewModel: MainViewModel) {
      * 状态栏内边距在这里统一处理，各页面自己的 systemBarsPadding 已移除，
      * 否则会算两次。
      */
-    // 返回层级：logs/about 的上级是 settings，其余回首页。
-    // 与下面 BackHandler 的规则保持一致，避免标题栏的返回键和系统返回键去不同地方。
+    // 返回层级和系统返回键共用 parentOf，两条路径不可能再走岔
     val goBack: () -> Unit = {
-        currentScreen = when (currentScreen) {
-            "logs", "about", "spark" -> "settings"
-            else -> "main"
-        }
+        currentScreen = parentOf(currentScreen)
     }
 
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
@@ -185,6 +190,9 @@ fun AppNavigation(mainViewModel: MainViewModel) {
             modifier = Modifier.padding(top = 4.dp),
         )
         Box(Modifier.weight(1f)) {
+        // 系统要求移除动画时，页面切换瞬时完成。这里必须在 Composable 作用域
+        // 取（transitionSpec 的 lambda 不是 @Composable，但能捕获这个值）。
+        val reducedMotion = rememberReducedMotion()
         AnimatedContent(
             targetState = currentScreen,
             transitionSpec = {
@@ -217,7 +225,16 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                  */
                 val enter: EnterTransition
                 val exit: ExitTransition
-                when {
+                /* 移除动画时：两页瞬时交换，不位移也不淡入。
+                 *
+                 * 不用 fade 过渡：这个容器里两页都是 fillMaxSize，
+                 * 交叉淡入的中间帧会半透明地叠在一起，透出下面的底色
+                 * （和下面「不加 fade」的结论同源）。瞬时切换反而干净。
+                 */
+                if (reducedMotion) {
+                    enter = EnterTransition.None
+                    exit = ExitTransition.None
+                } else when {
                     initialState == "settings" && isChildScreen(targetState) -> {
                         // push：子页全幅从右滑入，父页以 25% 视差向左让位
                         enter = slideInHorizontally(tween(duration)) { it }
