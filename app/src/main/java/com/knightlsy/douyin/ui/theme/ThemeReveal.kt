@@ -3,6 +3,7 @@ package com.knightlsy.douyin.ui.theme
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.provider.Settings
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.tween
@@ -15,6 +16,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
@@ -53,7 +55,18 @@ class ThemeRevealState(
     var radius by mutableStateOf(0f)
         private set
 
-    private var running = false
+    /** 当前揭示动画的 job。连点时它会被取消，换成新一轮。 */
+    private var job: Job? = null
+
+    /**
+     * 代数计数器。
+     *
+     * 被取消的旧 job 的 finally 仍然会执行，而那时新一轮可能已经设好了
+     * snapshot / radius —— 旧 job 若无条件清 state，会把新一轮的截图抹掉，
+     * 屏幕闪一下旧画面。带上代数就能让旧 job 认出「我已经不是当前那轮了」，
+     * 什么都不做。
+     */
+    private var generation = 0
 
     /**
      * 从 [from] 开始做一次圆形揭示，[switchTheme] 负责真正修改主题状态。
@@ -62,15 +75,30 @@ class ThemeRevealState(
      * 那时候再截就是新画面了。所以顺序是「先截 → 再切 → 再扩散」。
      */
     fun reveal(from: Offset, switchTheme: () -> Unit) {
-        // 动画进行中再次触发（连点）时直接忽略，避免两层覆盖叠在一起
-        if (running) return
-        running = true
+        /* 系统要求移除动画时不做圆形揭示，直接切。
+         *
+         * 这不是「动得快一点」的降级 —— reduced motion 的语义就是「没有位移」。
+         * 一个从点击点扩散到全屏的圆，对动效敏感的人正是最难受的那种动效。
+         * 颜色变化本身保留（主题必须变），只是没有空间运动。
+         */
+        if (reducedMotion()) {
+            switchTheme()
+            return
+        }
+
+        /* 动画进行中再次触发（连点）时，取消上一轮、从新落点重开。
+         *
+         * 原来这里是 `if (running) return` —— 第二次点击被静默吞掉。
+         * 用户看到的是「点了没反应」，而屏幕上还在按旧落点播上一轮，
+         * 落点和手指位置对不上。静默忽略输入是交互里最差的一种反馈。
+         */
+        job?.cancel()
+        val myGeneration = ++generation
 
         val bmp = captureWindow()
         if (bmp == null) {
             // 截图失败（窗口尺寸为 0、HardwareBitmap 不可读等）就退化成直接切换，
             // 宁可没有动画也不要把界面卡住
-            running = false
             switchTheme()
             return
         }
@@ -83,7 +111,7 @@ class ThemeRevealState(
 
         // 覆盖整屏对角线：以 from 为中心能到达的最远角
         val target = maxRadiusFor(from)
-        scope.launch {
+        job = scope.launch {
             try {
                 /* 曲线上必须让「起点」有一小段独占时间，否则看不出圆是从哪长出来的。
                  *
@@ -102,14 +130,34 @@ class ThemeRevealState(
                         (target * 0.12f) at 110
                         (target * 0.55f) at 300
                     },
-                ) { value, _ -> radius = value }
+                ) { value, _ ->
+                    // 只有当前这一轮才允许改半径
+                    if (generation == myGeneration) radius = value
+                }
             } finally {
-                snapshot = null
-                radius = 0f
-                running = false
+                // 被新一轮顶掉的旧 job 不许清理 state —— 那是新一轮的
+                if (generation == myGeneration) {
+                    snapshot = null
+                    radius = 0f
+                }
             }
         }
     }
+
+    /**
+     * 系统是否要求移除动画。
+     *
+     * 这里直接读 Settings.Global 而不是复用 rememberReducedMotion()：
+     * 后者是 @Composable，而这个类不是 Composable（它被 CompositionLocal 持有，
+     * 只是在 Composable 里被读取）。数据源是同一个 ANIMATOR_DURATION_SCALE。
+     */
+    private fun reducedMotion(): Boolean = runCatching {
+        Settings.Global.getFloat(
+            activity.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+    }.getOrDefault(false)
 
     /** 以 [from] 为圆心，覆盖整个窗口所需的最大半径。 */
     private fun maxRadiusFor(from: Offset): Float {
