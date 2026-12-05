@@ -37,7 +37,13 @@ jobs:
             echo "$DOUYIN_KEYSTORE_B64" | base64 -d > release-key.jks
           fi
 
-      - name: Compile debug Kotlin
+      # 编译整个 debug 变体，不只是 Kotlin。
+      #
+      # 原来只跑 compileDebugKotlin —— 它不依赖 compileDebugJavaWithJavac，
+      # 所以 hook 层的 Java 代码（com.zz.douyin.*）根本没有被编译过。一个漏写
+      # 的 import（cannot find symbol）能一路绿到发版时才在 release 构建里爆出来。
+      # assembleDebug 会跑完整编译链，多花一分钟，换掉「发版才发现编译不过」。
+      - name: Compile debug (Kotlin + Java)
         env:
           DOUYIN_SYNC_API_URL: ${{ secrets.DOUYIN_SYNC_API_URL }}
           DOUYIN_SYNC_API_KEY: ${{ secrets.DOUYIN_SYNC_API_KEY }}
@@ -45,7 +51,7 @@ jobs:
           DOUYIN_KEY_PASSWORD: ${{ secrets.DOUYIN_KEY_PASSWORD }}
         run: |
           set -o pipefail
-          ./gradlew compileDebugKotlin --stacktrace 2>&1 | tee compile.log
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee compile.log
 
       - name: Show errors
         if: failure()

@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedModule;
+import com.zz.douyin.SparkRunner;
 
 public final class DouyinModule extends XposedModule {
     static final String TAG = "DouyinImmersive";
