@@ -67,7 +67,6 @@ import com.knightlsy.douyin.ui.theme.BgRadius
 //  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
-import com.knightlsy.douyin.ui.theme.StatRed
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -385,7 +384,7 @@ fun HistoryScreen(
                     showClearDialog = false
                 }) {
                     // 破坏性确认钮用危险色，不和普通确认共用主行动橙
-                    Text("清空", color = StatRed) // TODO(theme): 换 danger token
+                    Text("清空", color = c.danger)
                 }
             },
             dismissButton = {
@@ -421,7 +420,7 @@ fun HistoryScreen(
                     Toast.makeText(context, "已删除 $count 条记录", Toast.LENGTH_SHORT).show()
                 }) {
                     // 和「清空」弹窗统一：确认钮直接用动词 + 危险色
-                    Text("删除", color = StatRed) // TODO(theme): 换 danger token
+                    Text("删除", color = c.danger)
                 }
             },
             dismissButton = {

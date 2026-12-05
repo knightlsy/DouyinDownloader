@@ -68,7 +68,6 @@ import com.knightlsy.douyin.ui.theme.BgSpace
 // TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
 //  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.LocalBgColors
-import com.knightlsy.douyin.ui.theme.StatRed
 import com.knightlsy.douyin.viewmodel.DownloadStats
 import com.knightlsy.douyin.viewmodel.MainViewModel
 import com.knightlsy.douyin.data.DownloadStatus
@@ -450,7 +449,7 @@ fun MainScreen(
                     viewModel.clearCompletedTasks()
                     showClearCompletedDialog = false
                 }) {
-                    Text("清空", color = StatRed) // TODO(theme): 换 danger token
+                    Text("清空", color = c.danger)
                 }
             },
             dismissButton = {

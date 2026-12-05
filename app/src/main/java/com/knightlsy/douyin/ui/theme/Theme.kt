@@ -184,6 +184,7 @@ private fun animateBgColors(target: BgColors): BgColors {
         accent = anim(target.accent),
         accentInk = anim(target.accentInk),
         success = anim(target.success),
+        danger = anim(target.danger),
         glass = anim(target.glass),
         glassEdge = anim(target.glassEdge),
         glassTop = anim(target.glassTop),
@@ -221,6 +222,8 @@ data class BgColors(
     val accent: Color,    // 橙：主操作（解析 / 下载 / 主 CTA），全应用唯一强调色
     val accentInk: Color, // 压在橙底上的文字色
     val success: Color,   // 绿：成功 / 选中 / 进行中，不做装饰
+    val danger: Color,    // 红：破坏性操作（清空 / 删除）的警示色，只用在确认动作上
+                          // 和 success 一样是「语义色」不是「装饰色」，不做大面积铺色
     val glass: Color,     // 玻璃底（半透明，alpha 必须低否则变灰膜）
     val glassEdge: Color, // 玻璃 1dp 边（模拟边缘反光）
     val glassTop: Color,  // 顶部内高光（光从上方来）
@@ -239,6 +242,8 @@ private val LightTokens = BgColors(
     accent = PrimaryLight,
     accentInk = OnPrimaryLight,
     success = SecondaryLight,
+    // 浅底上用压暗的红：StatRed(#F26B5E) 在米白上只有 2.7:1，当文字色不够
+    danger = StatusFailedLight,
     glass = BgGlassInteractiveLight,
     glassEdge = GlassEdgeLight,
     glassTop = GlassTopLight,
@@ -257,6 +262,8 @@ private val DarkTokens = BgColors(
     accent = PrimaryDark,
     accentInk = OnPrimaryDark,
     success = SecondaryDark,
+    // 深底上用亮红：和 StatRed 同值，对深色 paper 6.6:1
+    danger = StatRed,
     glass = BgGlassInteractiveDark,
     glassEdge = GlassEdgeDark,
     glassTop = GlassTopDark,

@@ -51,7 +51,6 @@ import com.knightlsy.douyin.ui.theme.BgSpace
 // TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
 //  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.LocalBgColors
-import com.knightlsy.douyin.ui.theme.StatRed
 
 /**
  * 日志页（三级）：日志开关 + 复制日志 + 清空日志 + 完整流水预览。
@@ -219,7 +218,7 @@ fun LogScreen() {
                     showClearDialog = false
                     Toast.makeText(context, "日志已清空", Toast.LENGTH_SHORT).show()
                 }) {
-                    Text("清空", color = StatRed) // TODO(theme): 换 danger token
+                    Text("清空", color = c.danger)
                 }
             },
             dismissButton = {
