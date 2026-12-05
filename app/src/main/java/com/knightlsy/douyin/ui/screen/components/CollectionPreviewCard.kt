@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -125,6 +126,9 @@ fun CollectionPreviewCard(
                         },
                         pressedScale = 0.94f,
                     )
+                    // 触摸区扩到 48dp，视觉尺寸一点不变 —— 小 chip 靠加大 padding
+                    // 会让它视觉上变胖，靠这个 API 只扩热区。
+                    .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(BgRadius.r1))
                     .background(c.raise)
                     .padding(horizontal = 9.dp, vertical = 4.dp)

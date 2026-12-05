@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -257,6 +258,7 @@ fun ImageSelectionSheet(
                                 },
                                 pressedScale = 0.94f,
                             )
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(BgRadius.r1))
                             .background(c.raise)
                             .padding(horizontal = 10.dp, vertical = 6.dp)
@@ -439,7 +441,10 @@ private fun SelectionCell(
             modifier = Modifier
                 .padding(4.dp)
                 .align(Alignment.TopEnd)
-                .size(20.dp),
+                // 20dp：BgCheckBox 内部自带 44dp 热区，但外层 size(20) 排在前面，
+                // 把热区直接钳到 20dp —— 缩略图上的勾选框因此极难点中。
+                // 视觉上框还是 17dp，热区恢复 44dp。
+                .size(44.dp),
         )
     }
 }

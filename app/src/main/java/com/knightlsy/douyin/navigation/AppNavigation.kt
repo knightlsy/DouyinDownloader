@@ -44,6 +44,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
@@ -495,6 +497,12 @@ private fun TabItem(
     Box(
         modifier
             .fillMaxSize()
+            // TalkBack 需要知道「这是 Tab，且当前选中」：
+            // 只靠指示条和颜色表达选中态，读屏用户完全拿不到这个信息。
+            .semantics {
+                role = Role.Tab
+                this.selected = selected
+            }
             .pressable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

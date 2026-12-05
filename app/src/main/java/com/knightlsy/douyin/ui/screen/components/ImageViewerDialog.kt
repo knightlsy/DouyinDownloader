@@ -160,7 +160,8 @@ fun ImageViewerDialog(
             ) {
                 Box(
                     Modifier
-                        .size(40.dp)
+                        // 44dp：手写尺寸时容易停在 40dp，但 40 在单手操作时明显偏小
+                        .size(44.dp)
                         .pressable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {

@@ -926,7 +926,17 @@ private fun SettingsSwitchRow(
             .padding(vertical = 10.dp)
             // 不可用时整行置灰。不是「点了没反应」，而是看起来就不能点 ——
             // 远程偏好拿不到时拨开关只会写进一份没人读的数据。
-            .alpha(if (enabled) 1f else 0.45f),
+            .alpha(if (enabled) 1f else 0.55f)
+            // 整行可点：56dp 高的一行里原来只有右侧那个开关能点，
+            // 手指落在标题上是没反应的 —— 这是移动端最常见的「看着能点其实点不到」。
+            // toggleable 带 role=Switch，TalkBack 会把整行读成「开关名，已开启，双击切换」，
+            // 顺带把行级语义合并掉，不用再单独加 semantics(mergeDescendants)。
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onChange,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {

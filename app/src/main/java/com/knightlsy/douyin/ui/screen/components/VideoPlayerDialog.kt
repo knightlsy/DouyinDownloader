@@ -245,7 +245,8 @@ fun VideoPlayerDialog(
                 Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
-                    .size(40.dp)
+                    // 44dp：和看图器关闭钮保持一致，40 单手点会偏
+                    .size(44.dp)
                     .pressable(onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
