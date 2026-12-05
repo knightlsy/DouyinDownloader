@@ -176,6 +176,7 @@ private fun animateBgColors(target: BgColors): BgColors {
         ink2 = anim(target.ink2),
         ink3 = anim(target.ink3),
         ink4 = anim(target.ink4),
+        inkInactive = anim(target.inkInactive),
         paper = anim(target.paper),
         surface = anim(target.surface),
         raise = anim(target.raise),
@@ -204,6 +205,15 @@ data class BgColors(
     val ink2: Color,      // 次要文字
     val ink3: Color,      // 三级文字 / 标签
     val ink4: Color,      // 四级文字：禁用态 / 极弱提示
+    /**
+     * 未选中导航 / 低强调可点文字。与 ink4 的区别：它不是「禁用」，
+     * 是「可点但未激活」，必须对玻璃最差底保持 ≥4.5:1。
+     * 深色 = ink.copy(alpha = BgInkAlphaInactiveDark)（58%，光斑玻璃 4.79:1）；
+     * 浅色 = ink2 实色 —— 浅色玻璃上 alpha 方案会跌破 4.5（46% 只有
+     * 2.97:1），见 Color.kt 档位注释。消费方（Tab 栏等）不要再用
+     * ink.copy(alpha = …) 现场调。
+     */
+    val inkInactive: Color,
     val paper: Color,     // 页面底色
     val surface: Color,   // 卡片底
     val raise: Color,     // 次级块（输入框、错误带）
@@ -219,8 +229,9 @@ data class BgColors(
 private val LightTokens = BgColors(
     ink = OnBackgroundLight,
     ink2 = OnSurfaceVariantLight,
-    ink3 = Color(0xFF6D6864),   // 4.8:1（旧值 #8C8B92 仅 2.9:1，不达 AA）
-    ink4 = Color(0xFF9A948E),   // 禁用态
+    ink3 = Color(0xFF66615D),   // 对 raise 底 4.93:1（旧值 #6D6864 压 raise 仅 4.44:1，差 0.06 过线）
+    ink4 = Color(0xFF857F79),   // ≈3.5:1（旧值 #9A948E 仅 2.62:1，浅得像忘了画；禁用可豁免但要能辨认）
+    inkInactive = OnSurfaceVariantLight, // 实色，对浅玻璃 5.11:1 —— 浅色不用 alpha 方案
     paper = BackgroundLight,
     surface = SurfaceLight,
     raise = SurfaceVariantLight,
@@ -228,7 +239,7 @@ private val LightTokens = BgColors(
     accent = PrimaryLight,
     accentInk = OnPrimaryLight,
     success = SecondaryLight,
-    glass = GlassTintLight,
+    glass = BgGlassInteractiveLight,
     glassEdge = GlassEdgeLight,
     glassTop = GlassTopLight,
 )
@@ -236,8 +247,9 @@ private val LightTokens = BgColors(
 private val DarkTokens = BgColors(
     ink = OnBackgroundDark,
     ink2 = OnSurfaceVariantDark,
-    ink3 = Color(0xFF8A837C),   // 5.3:1（旧值 #58575F 仅 2.8:1，不达 AA）
+    ink3 = Color(0xFFA8A19A),   // 对光斑玻璃 4.92:1 / 普通玻璃 6.46:1（旧值 #8A837C 压光斑仅 3.36:1）
     ink4 = Color(0xFF6B655F),   // 禁用态
+    inkInactive = OnBackgroundDark.copy(alpha = BgInkAlphaInactiveDark), // 58%，光斑玻璃 4.79:1
     paper = BackgroundDark,
     surface = SurfaceDark,
     raise = SurfaceVariantDark,
@@ -245,7 +257,7 @@ private val DarkTokens = BgColors(
     accent = PrimaryDark,
     accentInk = OnPrimaryDark,
     success = SecondaryDark,
-    glass = GlassTintDark,
+    glass = BgGlassInteractiveDark,
     glassEdge = GlassEdgeDark,
     glassTop = GlassTopDark,
 )
@@ -303,8 +315,15 @@ fun DouyinDownloaderTheme(
     } else {
         baseTokens
     }
+    // 壁纸开启 = busy 背景：玻璃整体升到 Mood 档（§12 heavier materials over
+    // busy content），否则壁纸纹理与光斑透过玻璃吃掉其上文字的对比度。
+    val moodTokens = if (wallpaperMood && wallpaper.backdrop != null) {
+        rawTokens.copy(glass = if (darkTheme) BgGlassMoodDark else BgGlassMoodLight)
+    } else {
+        rawTokens
+    }
     // 和 colorScheme 同一个 420ms spec，保证两套颜色源同步过渡
-    val tokens = animateBgColors(rawTokens)
+    val tokens = animateBgColors(moodTokens)
 
     val view = LocalView.current
     if (!view.isInEditMode) {

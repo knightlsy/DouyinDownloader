@@ -28,6 +28,13 @@ import kotlin.math.roundToInt
  * | 1.5（明显） | 0.62 | [DAMPING_PRONOUNCED] |
  * | 1.7（强弹） | 0.50 | [DAMPING_STRONG] |
  *
+ * ## damping 的默认档（apple-design §4）
+ * 过冲只属于「手势自带动量」的交互（flick / 抛掷 / 拖拽释放）。点按、
+ * 按压、勾选、点选位移都没有动量，一律默认临界阻尼 [DAMPING_CRITICAL]（1.0）——
+ * 过冲在那里是装饰性弹跳，不是物理直觉。这与 motion-spec.md 的 CSS bezier
+ * 值是有意分歧，分歧记录在此：工厂函数的默认档已改 1.0，个别保留轻微过冲的
+ * （拖尾、进度追赶）各自注明理由。
+ *
  * ## 全局约束（规范末节）
  * - 进入慢 / 退出快：[ENTER_MS] / [EXIT_MS]
  * - 位移上限 [MAX_TRANSLATION]：超过就是浮夸的滑动，不是「轻」
@@ -153,7 +160,13 @@ object BgMotion {
 
     /* ══════════════ dampingRatio 映射（唯一换算处） ══════════════ */
 
-    /** CSS bezier 第二参 1.3 —— 轻微过冲。 */
+    /**
+     * 临界阻尼：非动量交互的默认档。§4「most UI animation should start at
+     * damping 1.0」—— 没有动量的动画带过冲，是装饰不是反馈。
+     */
+    const val DAMPING_CRITICAL = Spring.DampingRatioNoBouncy
+
+    /** CSS bezier 第二参 1.3 —— 轻微过冲。只留给真正的动量场景（flick / 拖拽释放）。 */
     const val DAMPING_SLIGHT = 0.85f
 
     /** CSS bezier 第二参 1.42 —— 中等过冲。 */
@@ -170,9 +183,12 @@ object BgMotion {
     /**
      * 液态曲线的通用 spring 工厂：dampingRatio 的换算只发生在这一处，
      * 控件代码永远传 [DAMPING_*] 常量，不写裸 0.xx。
+     *
+     * 默认档是临界阻尼（§4）：新建的非动量交互什么都不用传就是对的；
+     * 确实自带动量的场景（flick / 抛掷）才显式传 [DAMPING_SLIGHT]。
      */
     fun <T> liquidSpring(
-        dampingRatio: Float = DAMPING_SLIGHT,
+        dampingRatio: Float = DAMPING_CRITICAL,
         stiffness: Float = Spring.StiffnessMediumLow,
         visibilityThreshold: T? = null,
     ): SpringSpec<T> = spring(
@@ -181,22 +197,22 @@ object BgMotion {
         visibilityThreshold = visibilityThreshold,
     )
 
-    /** 分段滑块主体（cubic-bezier(.32,1.42,.55,1)）：中等过冲。 */
-    fun <T> segBodySpring(): SpringSpec<T> = liquidSpring(DAMPING_MEDIUM)
+    /** 分段滑块主体位移：点选触发，无动量 —— 临界阻尼，不过冲。 */
+    fun <T> segBodySpring(): SpringSpec<T> = liquidSpring(DAMPING_CRITICAL)
 
-    /** 分段拖尾（cubic-bezier(.3,1.05,.6,1)）：过冲小于 1.3 → 轻微档。 */
+    /** 分段拖尾：跟的是同一次点按，也无动量，但拖尾的「丝感」依赖轻微过冲，刻意保留。 */
     fun <T> segTrailSpring(): SpringSpec<T> = liquidSpring(DAMPING_SLIGHT)
 
-    /** 按压 / 开关（cubic-bezier(.34,1.5,.64,1)）：明显过冲。 */
-    fun <T> pressSpring(): SpringSpec<T> = liquidSpring(DAMPING_PRONOUNCED, Spring.StiffnessMedium)
+    /** 按压 / 开关：pointer 事件驱动，无动量 —— 临界阻尼。 */
+    fun <T> pressSpring(): SpringSpec<T> = liquidSpring(DAMPING_CRITICAL, Spring.StiffnessMedium)
 
-    /** 勾选框（cubic-bezier(.34,1.7,.64,1)）：最强过冲，面积小要弹得明显。 */
-    fun <T> checkSpring(): SpringSpec<T> = liquidSpring(DAMPING_STRONG, Spring.StiffnessMedium)
+    /** 勾选框：点选触发，无动量 —— 临界阻尼（原 0.50 强弹是装饰性弹跳）。 */
+    fun <T> checkSpring(): SpringSpec<T> = liquidSpring(DAMPING_CRITICAL, Spring.StiffnessMedium)
 
-    /** 进度条：轻微过冲即可，超出的部分会被外层 clip 吃掉，只留下「追上去」的手感。 */
+    /** 进度条：追赶不均匀的进度回调，轻微过冲保留「追上去」的手感（刻意保留档）。 */
     fun <T> progressSpring(): SpringSpec<T> = liquidSpring(DAMPING_SLIGHT)
 
-    /* ══════════════ 按钮：按下 tween（快）/ 松手 spring（慢 + 过冲） ══════════════ */
+    /* ══════════════ 按钮：按下 tween（快）/ 松手 spring（慢） ══════════════ */
 
     /** 规范 ④ 的按压 bezier(.34,1.5,.64,1)：160ms 内压到底，easing 自带越过量程的「软胶」感。 */
     private val PressEasing = CubicBezierEasing(0.34f, 1.5f, 0.64f, 1f)
@@ -204,8 +220,8 @@ object BgMotion {
     /** 按下：固定时长快进（即时→160ms），不要 spring 的起步迟滞。 */
     fun <T> pressInSpec(): TweenSpec<T> = tween(BUTTON_PRESS_MS, easing = PressEasing)
 
-    /** 松手：spring 回弹带轻微过冲 —— 「按下快、松手慢」才有按进软胶的手感。 */
-    fun <T> pressOutSpec(): SpringSpec<T> = liquidSpring(DAMPING_PRONOUNCED, Spring.StiffnessMediumLow)
+    /** 松手：spring 回弹 —— 「按下快、松手慢」；松手无动量，临界阻尼不过冲。 */
+    fun <T> pressOutSpec(): SpringSpec<T> = liquidSpring(DAMPING_CRITICAL, Spring.StiffnessMediumLow)
 
     /** 高光扫过：一次性的 420ms 左→右，缓入缓出，不循环。 */
     fun <T> highlightSweepSpec(): TweenSpec<T> =

@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentInfo
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.formatCount
 import com.knightlsy.douyin.ui.formatDuration
 import com.knightlsy.douyin.ui.theme.BgRadius
@@ -74,11 +75,7 @@ fun VideoPreviewCard(
                 .height(236.dp)
                 .clip(RoundedCornerShape(BgRadius.r2))
                 .background(c.raise)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onPlay,
-                )
+                .pressable(pressedScale = 0.985f, onClick = onPlay)
         ) {
             AsyncImage(
                 model = video.coverUrl,
@@ -177,11 +174,7 @@ fun VideoPreviewCard(
                     .height(48.dp)
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.accent)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDownload,
-                    ),
+                    .pressable(pressedScale = 0.972f, onClick = onDownload),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -197,11 +190,7 @@ fun VideoPreviewCard(
                     .size(48.dp)
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onPlay,
-                    ),
+                    .pressable(pressedScale = 0.94f, onClick = onPlay),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

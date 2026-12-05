@@ -8,8 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -24,6 +23,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,9 +61,13 @@ import com.knightlsy.douyin.ui.screen.components.LinkInputCard
 import com.knightlsy.douyin.ui.screen.components.TaskCard
 import com.knightlsy.douyin.ui.screen.components.VideoPlayerDialog
 import com.knightlsy.douyin.ui.screen.components.VideoPreviewCard
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
+// TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
+//  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.StatRed
 import com.knightlsy.douyin.viewmodel.DownloadStats
 import com.knightlsy.douyin.viewmodel.MainViewModel
 import com.knightlsy.douyin.data.DownloadStatus
@@ -110,6 +115,10 @@ fun MainScreen(
 
     // 播放中的视频地址（null = 没在播）
     var playingUrl by remember { mutableStateOf<String?>(null) }
+    // 「清空已完成」确认弹窗：清掉的是已完成的任务条目（文件不删），
+    // 但列表记录一旦清了用户就没法再看到「下过什么」，统一三页破坏性操作
+    // 的防护行为（历史页/日志页都是确认弹窗），所以这里也补上确认。
+    var showClearCompletedDialog by remember { mutableStateOf(false) }
     // 看图：图片列表 + 起始序号（null = 没在看）
     var viewer by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
 
@@ -320,14 +329,17 @@ fun MainScreen(
                             accent = "· ${tasks.size}",
                         )
                         if (tasks.any { it.status == DownloadStatus.COMPLETED }) {
+                            // 触控目标：原来裸 clickable 热区只有约 14dp（全 App 最小）。
+                            // heightIn(min = 44.dp) 把热区补到标准 44dp；文字本身不加
+                            // 粗不变色，视觉上只是行内多了上下留白，不是按钮变大。
                             BgMonoLabel(
                                 text = "清空已完成",
                                 color = c.ink3,
-                                modifier = Modifier.clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = { viewModel.clearCompletedTasks() },
-                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 44.dp)
+                                    .clip(RoundedCornerShape(BgRadius.r1))
+                                    .pressable(onClick = { showClearCompletedDialog = true })
+                                    .padding(horizontal = 8.dp),
                             )
                         }
                     }
@@ -350,12 +362,19 @@ fun MainScreen(
             // 但字号降一档、颜色统一 ink3 —— 读数仍在，只是不再是开场白。
             item {
                 Spacer(Modifier.height(30.dp))
+                // 分隔线改为两端渐隐的 fade（报告 report_B P1#7 同款）：
+                // 全宽 1dp 实线是「一刀切」的硬边，在玻璃 + 柔光背景上尤其突兀；
+                // 两端透明让线自然融进背景，只承担分组提示，不抢视线。
                 Box(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = BgSpace.gutter)
                         .height(1.dp)
-                        .background(c.hair)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color.Transparent, c.hair, Color.Transparent)
+                            )
+                        )
                 )
                 Spacer(Modifier.height(16.dp))
                 SubduedStats(stats)
@@ -406,6 +425,41 @@ fun MainScreen(
         )
     }
 
+    /* ── 清空已完成确认 ──
+       三页破坏性操作统一走同款确认弹窗（历史页/日志页同款式）：
+       containerColor paper + r2 圆角，确认钮用危险色而不是主行动橙 ——
+       橙色只留给「解析/下载」这类前进动作，删除类确认必须一眼可辨。 */
+    if (showClearCompletedDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearCompletedDialog = false },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text("清空已完成任务", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+            },
+            text = {
+                Text(
+                    "已完成的任务会从列表移除，之前下载的文件不受影响。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.clearCompletedTasks()
+                    showClearCompletedDialog = false
+                }) {
+                    Text("清空", color = StatRed) // TODO(theme): 换 danger token
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearCompletedDialog = false }) {
+                    Text("取消", color = c.ink3)
+                }
+            },
+        )
+    }
+
 }
 
 /**
@@ -443,8 +497,10 @@ private fun SubduedStatCell(
         Text(
             text = label.uppercase(),
             fontFamily = FontFamily.Monospace,
-            fontSize = 8.sp,
-            letterSpacing = 1.4.sp,
+            // 8sp 低于无障碍可读下限（报告 C 条目 20：元信息 ≥11sp）。
+            // TODO(theme): 等宽元信息字号 token 就位后替换这个字面量。
+            fontSize = 11.sp,
+            letterSpacing = 1.2.sp,
             color = c.ink3,
         )
         Spacer(Modifier.height(4.dp))
@@ -549,10 +605,11 @@ private fun RecentParsesCard(
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
+                        // 整行可点（重新解析）：按下缩放用 0.985 —— 大面积卡片
+                        // 缩太狠会晃，苹果规范 §1 的反馈要轻、要即时。
+                        .pressable(
                             onClick = { onReparse(item) },
+                            pressedScale = 0.985f,
                         )
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,

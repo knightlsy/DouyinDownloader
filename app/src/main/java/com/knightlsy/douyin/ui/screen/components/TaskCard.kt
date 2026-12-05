@@ -3,8 +3,6 @@ package com.knightlsy.douyin.ui.screen.components
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +23,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +34,7 @@ import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.ui.components.BgProgressLine
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 
@@ -221,7 +219,7 @@ fun TaskCard(
     }
 }
 
-/** 图标按钮：视觉 20dp，触摸区 44dp。 */
+/** 图标按钮：视觉 20dp，触摸区 44dp，按下即缩放反馈（小图标 0.94 才看得出）。 */
 @Composable
 private fun TouchIcon(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -232,11 +230,7 @@ private fun TouchIcon(
     Box(
         Modifier
             .size(44.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
+            .pressable(onClick = onClick, pressedScale = 0.94f),
         contentAlignment = Alignment.Center,
     ) {
         Icon(

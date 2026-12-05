@@ -1,6 +1,7 @@
 package com.knightlsy.douyin.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
@@ -11,9 +12,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
@@ -22,6 +25,10 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.remember
+import com.knightlsy.douyin.ui.theme.BgGlassEphemeralDark
+import com.knightlsy.douyin.ui.theme.BgGlassEphemeralLight
+import com.knightlsy.douyin.ui.theme.BgGlassStructuralDark
+import com.knightlsy.douyin.ui.theme.BgGlassStructuralLight
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 
@@ -41,14 +48,71 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * 光斑没有硬边，透过去天然是柔的，视觉上与真模糊等价，
  * 而且全版本一致、零额外开销。
  *
- * ## 三层构成，缺一层就不成立
+ * ## 三层构成，缺一层就不成立（实现在下方三个玻璃入口里）
  * ```
- * 1. 半透明底   alpha 0.04~0.10 —— 高了立刻变灰膜
- * 2. 1dp 亮边   模拟玻璃边缘反光
- * 3. 顶部内高光  光从上方来，玻璃上沿更亮
+ * 1. 半透明底   alpha 按材质档位分级（见 [BgGlassTier]），高了立刻变灰膜
+ * 2. 1dp 边线   浅色暗边 / 深色亮边（c.glassEdge），模拟玻璃边缘反光
+ * 3. 顶部内高光  光从上方来（c.glassTop 短渐变，画在 clip 之后只亮上沿）
  * ```
- * 再叠一层外阴影，浮起来。
+ * 再叠一层外阴影，浮起来。亮边和内高光曾因「画成贯穿全宽的白线/白块」被删，
+ * 现已用 clip 之后的边线 + 短渐变画回来（[bgTopHighlight]），注释与实现重新对齐。
+ *
+ * ## 材质分级（apple-design §12：材质轻重编码层级）
+ * 结构面 > 交互面 > 临时面，见 [BgGlassTier]。
  */
+
+/**
+ * 玻璃材质的权重分级（apple-design §12：材质轻重编码层级）。
+ *
+ *  - [STRUCTURAL] 结构面：TabBar、设置分组卡这类托住内容的重面，最实
+ *  - [INTERACTIVE] 交互面：输入框、按钮底这类承载交互的面，中等
+ *  - [EPHEMERAL] 临时面：chip、网格容器这类一闪而过的小面，最轻
+ *
+ * 默认 [INTERACTIVE]（= 原统一配方），存量调用点观感不变。
+ */
+enum class BgGlassTier { STRUCTURAL, INTERACTIVE, EPHEMERAL }
+
+/**
+ * 按档位取玻璃底色。
+ *
+ * 三档 token 由 Color.kt 提供（Agent 1）：structural 浅 56% / 深 14%、
+ * ephemeral 浅 32% / 深 5%，interactive 即 c.glass 原配方。
+ *
+ * TODO(theme-token): BgColors 目前只挂了 interactive 一档（c.glass），
+ * 明暗主题靠 paper 明度判别 —— 主题切换动画中途 paper 明度跨 0.5 时档位会跳变，
+ * 且壁纸 mood 只覆盖 interactive。theme 层把三档挂进 BgColors（走 anim）后，
+ * 改为本函数直接读 c.glassStructural / c.glassEphemeral 即可。
+ */
+@Composable
+private fun glassTintFor(tier: BgGlassTier): Color {
+    val c = LocalBgColors.current
+    val dark = c.paper.luminance() < 0.5f
+    return when (tier) {
+        BgGlassTier.INTERACTIVE -> c.glass
+        BgGlassTier.STRUCTURAL -> if (dark) BgGlassStructuralDark else BgGlassStructuralLight
+        BgGlassTier.EPHEMERAL -> if (dark) BgGlassEphemeralDark else BgGlassEphemeralLight
+    }
+}
+
+/** 顶部内高光的展开高度：只在上沿一小段，不做整块渐变。 */
+private val TOP_HIGHLIGHT_DEPTH = 22.dp
+
+/**
+ * 顶部内高光：从上沿往下 [TOP_HIGHLIGHT_DEPTH] 的短渐变，光从上方来的那道反光。
+ *
+ * 必须放在 clip 之后调用，渐变才会被裁进圆角形状 —— 之前这层被删，
+ * 是因为画成了贯穿全宽的白线/白块（drawRect 跟圆角对不上）；
+ * 改成 clip 后的短渐变就只剩「上沿更亮」这一件事，不再有横线观感。
+ */
+private fun Modifier.bgTopHighlight(color: Color): Modifier = drawBehind {
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(color, Color.Transparent),
+            startY = 0f,
+            endY = TOP_HIGHLIGHT_DEPTH.toPx(),
+        ),
+    )
+}
 
 /** 玻璃卡片。带 padding 的 Column。 */
 @Composable
@@ -57,14 +121,17 @@ fun BgGlassCard(
     radius: Dp = BgRadius.r3,
     padding: Dp = 16.dp,
     contentPadding: Boolean = true,
+    tier: BgGlassTier = BgGlassTier.INTERACTIVE,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = LocalBgColors.current
+    val shape = RoundedCornerShape(radius)
     Column(
         modifier
-            .clip(RoundedCornerShape(radius))
-            .background(c.glass)
-            // 同上：不画描边
+            .clip(shape)
+            .background(glassTintFor(tier))
+            .border(1.dp, c.glassEdge, shape)
+            .bgTopHighlight(c.glassTop)
             .then(if (contentPadding) Modifier.padding(padding) else Modifier)
     ) {
         content()
@@ -76,14 +143,17 @@ fun BgGlassCard(
 fun BgGlassBox(
     modifier: Modifier = Modifier,
     radius: Dp = BgRadius.r3,
+    tier: BgGlassTier = BgGlassTier.INTERACTIVE,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val c = LocalBgColors.current
+    val shape = RoundedCornerShape(radius)
     Box(
         modifier
-            .clip(RoundedCornerShape(radius))
-            .background(c.glass)
-            // 同上：不画描边
+            .clip(shape)
+            .background(glassTintFor(tier))
+            .border(1.dp, c.glassEdge, shape)
+            .bgTopHighlight(c.glassTop)
     ) {
         content()
     }
@@ -96,27 +166,26 @@ fun BgGlassBox(
  * 注意顺序：调用方要保证自己的 clip 在此之后，否则圆角会被覆盖。
  */
 @Composable
-fun Modifier.bgGlassSurface(radius: Dp = BgRadius.r3): Modifier {
+fun Modifier.bgGlassSurface(
+    radius: Dp = BgRadius.r3,
+    tier: BgGlassTier = BgGlassTier.INTERACTIVE,
+): Modifier {
     val c = LocalBgColors.current
     val shape = RoundedCornerShape(radius)
     return this
         .clip(shape)
-        .background(c.glass)
-        // 同上：不画描边
+        .background(glassTintFor(tier))
+        .border(1.dp, c.glassEdge, shape)
+        .bgTopHighlight(c.glassTop)
 }
 
 /**
- * 顶部内高光：从上沿往下 22dp 的极短渐变。
+ * 顶部内高光的实现见 [bgTopHighlight]：画在 clip 之后、只展开一小段的短渐变。
  *
- * 不用整块渐变 —— 那会变成「上半亮下半暗」的立体感，像拟物按钮。
- * 真正的玻璃只有边缘那一圈反光。
+ * 之前这层被删（画成面是白块、画成贯穿全宽的细线是横线、drawRect 跟圆角对不上）；
+ * clip 后的短渐变解决了全部三个问题，玻璃的三道边（边线 / 内高光 / 外阴影）
+ * 重新凑齐 —— 缺了内高光玻璃只剩一层灰膜，没有「光从上方来」的方向感。
  */
-/* 顶部内高光已移除。
- *
- * 它始终逃不掉「一条多余的横线」这个观感：画成面就是白块（浅色顶栏上很突兀），
- * 画成贯穿全宽的细线就是横在容器里的一道白边，还因为用了 drawRect
- * 跟圆角容器边缘对不上。玻璃的边缘表达交给 border + shadow 就够了，
- * iOS 的 tab bar / 导航栏也没有这层内部高光。 */
 
 
 /**
@@ -230,6 +299,6 @@ fun Modifier.bgHazeGlass(
                 noiseFactor = 0.018f,
             )
         }
-        // 不画描边：1dp 边界在浅色底上不管是白是灰，都是一条看得见的线。
-        // 玻璃的边界交给外阴影和模糊本身。
+        // Haze 玻璃是另一种材质：边界交给模糊与外阴影本身，
+        // 不套上面实色玻璃的三层配方（1dp 边线在模糊面上只是一条脏线）。
 }

@@ -3,7 +3,6 @@ package com.knightlsy.douyin.ui.screen
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +26,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -53,22 +54,32 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
+import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.BgMonoLabel
 import com.knightlsy.douyin.ui.components.BgSegmented
+import com.knightlsy.douyin.ui.components.pressFeedbackOnly
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.screen.components.ImageViewerDialog
+import com.knightlsy.douyin.ui.screen.components.VideoPlayerDialog
 import com.knightlsy.douyin.ui.theme.BgRadius
+// TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
+//  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.StatRed
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import com.knightlsy.douyin.data.ModuleHistoryReader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 下载历史。
  *
- * 结构沿用旧版（列表 + 长按进选择模式 + 清空确认），视觉全部换掉：
+ * 结构沿用旧版（长按进选择模式 + 清空确认），视觉全部换掉：
  *
  * - 顶栏从粉色 TopAppBar 换成「细线 + 文字操作」。粉色整条铺满太抢，
  *   而且跟首页的主按钮撞色 —— 粉是「主行动」的信号，不能用在导航上。
@@ -76,6 +87,9 @@ import com.knightlsy.douyin.data.ModuleHistoryReader
  *   一屏能从 4 条看到 7 条。
  * - 选择模式用方角勾选（44dp 触摸区），不再是 Material 的 Checkbox。
  * - 「重新解析」图标触摸区从 36dp 提到 44dp。
+ * - 单击的首要语义是「看内容」（有本地文件就打开播放器/看图），长按才进多选；
+ *   列表区分「加载中 / 空 / 有数据」三态，加载完成前不渲染空态文案。
+ * - 工具条按钮热区统一 44dp（HistoryToolbarAction），确认弹窗确认钮用危险色。
  */
 @Composable
 fun HistoryScreen(
@@ -91,6 +105,24 @@ fun HistoryScreen(
 
     var showClearDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+
+    // 正在查看内容的历史记录（null = 没在看）
+    var viewingItem by remember { mutableStateOf<DownloadHistoryItem?>(null) }
+
+    // 加载态：HistoryViewModel 没暴露 loading（不在本次改动范围），
+    // 在这层自己做三态（加载中 / 空 / 有数据）。
+    // 做法：先用同一个数据源在 IO 线程热读一次 —— 热读结果为空说明
+    // 「真空历史」，直接撤加载态；非空则等 ViewModel 的 items 回流后再撤，
+    // 避免「首帧假空态」让用户以为历史丢了。
+    var isLoading by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        val warm = withContext(Dispatchers.IO) {
+            runCatching { HistoryRepository(context).getAll() }.getOrDefault(emptyList())
+        }
+        viewModel.loadHistory()
+        if (warm.isEmpty()) isLoading = false
+    }
+    LaunchedEffect(items) { if (items.isNotEmpty()) isLoading = false }
 
     /* ── 搜索 + 类型过滤（纯 UI 层，不动仓库）──
        查询词 / 过滤下标是 State，在 derivedStateOf 里被读取后按依赖重算：
@@ -144,62 +176,35 @@ fun HistoryScreen(
             }
 
             if (isSelectMode) {
-                BgMonoLabel(
+                // 工具条四个入口统一走 HistoryToolbarAction：热区 44dp + 按下反馈
+                HistoryToolbarAction(
                     text = "全选",
                     color = c.ink2,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(BgRadius.r1))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { viewModel.toggleSelectAll() },
-                        )
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    onClick = { viewModel.toggleSelectAll() },
                 )
                 if (selectedIds.isNotEmpty()) {
-                    Spacer(Modifier.width(4.dp))
-                    BgMonoLabel(
+                    Spacer(Modifier.width(8.dp))
+                    HistoryToolbarAction(
                         text = "删除",
                         color = c.accent,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(BgRadius.r1))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {
-                                    // 删除是不可撤销的批量操作，和「清空」一样先弹确认
-                                    showDeleteDialog = true
-                                },
-                            )
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        onClick = {
+                            // 删除是不可撤销的批量操作，和「清空」一样先弹确认
+                            showDeleteDialog = true
+                        },
                     )
                 }
-                Spacer(Modifier.width(4.dp))
-                BgMonoLabel(
+                Spacer(Modifier.width(8.dp))
+                HistoryToolbarAction(
                     text = "取消",
                     color = c.ink2,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(BgRadius.r1))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { viewModel.toggleSelectMode() },
-                        )
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    onClick = { viewModel.toggleSelectMode() },
                 )
             } else {
                 if (items.isNotEmpty()) {
-                    BgMonoLabel(
+                    HistoryToolbarAction(
                         text = "清空",
                         color = c.ink3,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(BgRadius.r1))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { showClearDialog = true },
-                            )
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        onClick = { showClearDialog = true },
                     )
                 }
             }
@@ -257,41 +262,64 @@ fun HistoryScreen(
             Spacer(Modifier.height(8.dp))
         }
 
-        /* ── 列表 ── */
-        if (items.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "暂无下载历史",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = c.ink2,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "下载过的视频和图集会出现在这里",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.ink3,
-                    )
+        /* ── 列表 ── 三态：加载中 / 空 / 有数据。
+           加载完成前绝不渲染空态文案 —— 慢设备上「暂无下载历史」
+           一闪而过再冒出内容，等于告诉用户「历史丢了」。 */
+        when {
+            isLoading -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = c.ink3,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "加载中…",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = c.ink3,
+                        )
+                    }
                 }
             }
-        } else if (filteredItems.isEmpty()) {
-            // 有记录但全被搜索/过滤掉了：和「暂无历史」区分开，不然用户以为数据丢了
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "没有匹配的记录",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = c.ink2,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "换个关键词，或把类型过滤切回「全部」",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.ink3,
-                    )
+            items.isEmpty() -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "暂无下载历史",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = c.ink2,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "下载过的视频和图集会出现在这里",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.ink3,
+                        )
+                    }
                 }
             }
-        } else {
+            filteredItems.isEmpty() -> {
+                // 有记录但全被搜索/过滤掉了：和「暂无历史」区分开，不然用户以为数据丢了
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "没有匹配的记录",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = c.ink2,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "换个关键词，或把类型过滤切回「全部」",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.ink3,
+                        )
+                    }
+                }
+            }
+            else -> {
             LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 32.dp),
@@ -304,12 +332,14 @@ fun HistoryScreen(
                         onClick = {
                             if (isSelectMode) {
                                 viewModel.toggleSelect(item.id)
+                            } else if (item.downloadedFiles.isNotEmpty()) {
+                                // 单击的首要预期是「看内容」（wayfinding：能干什么）。
+                                // 有本地文件就直接播放/看图，不再复用旧逻辑
+                                // 「单击进选择模式」这种第三结果。
+                                viewingItem = item
                             } else {
-                                // 单击 = 选中这一条并进入选择模式，与长按行为一致。
-                                //
-                                // 原来只 toggleSelectMode() —— 点一条记录，视频没打开、
-                                // 也没有任何勾选出现，只是顶部多出一行「已选 0」。
-                                // 这是最反直觉的第三种结果，用户完全猜不到发生了什么。
+                                // 模块下载的老记录没有本地文件可看，退回旧行为：
+                                // 单击 = 选中并进入选择模式（与长按一致）。
                                 viewModel.toggleSelectMode()
                                 viewModel.toggleSelect(item.id)
                             }
@@ -328,6 +358,7 @@ fun HistoryScreen(
                         },
                     )
                 }
+            }
             }
         }
     }
@@ -353,7 +384,8 @@ fun HistoryScreen(
                     viewModel.clearAll()
                     showClearDialog = false
                 }) {
-                    Text("确定", color = c.accent)
+                    // 破坏性确认钮用危险色，不和普通确认共用主行动橙
+                    Text("清空", color = StatRed) // TODO(theme): 换 danger token
                 }
             },
             dismissButton = {
@@ -388,7 +420,8 @@ fun HistoryScreen(
                     showDeleteDialog = false
                     Toast.makeText(context, "已删除 $count 条记录", Toast.LENGTH_SHORT).show()
                 }) {
-                    Text("删除", color = c.accent)
+                    // 和「清空」弹窗统一：确认钮直接用动词 + 危险色
+                    Text("删除", color = StatRed) // TODO(theme): 换 danger token
                 }
             },
             dismissButton = {
@@ -398,13 +431,37 @@ fun HistoryScreen(
             },
         )
     }
+
+    /* ── 查看内容 ──
+       复用首页的播放器/看图组件，数据用已下载到本地的文件。
+       视频弹窗里的「下载」对本页语义是重新下载：跳回首页按原分享链接再解析一次。 */
+    viewingItem?.let { viewed ->
+        when (viewed.contentType) {
+            ContentType.VIDEO -> {
+                val file = viewed.downloadedFiles.firstOrNull().orEmpty()
+                // 本地路径必须转成 file:// URI，ExoPlayer 才认
+                val playable = if (file.startsWith("/")) {
+                    android.net.Uri.fromFile(java.io.File(file)).toString()
+                } else file
+                VideoPlayerDialog(
+                    videoUrl = playable,
+                    onDownload = { onReparse(viewed.originalUrl) },
+                    onDismiss = { viewingItem = null },
+                )
+            }
+            ContentType.IMAGE_COLLECTION -> ImageViewerDialog(
+                urls = viewed.downloadedFiles,
+                onDismiss = { viewingItem = null },
+            )
+        }
+    }
 }
 
 /**
  * 历史记录单条。
  *
- * 点空白处进选择模式（旧版逻辑），长按也能进。选择模式下点任意处切换选中。
- * 「重新解析」只在非选择模式出现，触摸区 44dp。
+ * 单击看内容（有本地文件时，由外层 [HistoryScreen] 决定打开哪个查看器），
+ * 长按/选择模式下单击进入或切换多选。「重新解析」只在非选择模式出现，触摸区 44dp。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -418,6 +475,9 @@ fun HistoryItemCard(
 ) {
     val c = LocalBgColors.current
     val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
+    // 整行的按下反馈：combinedClickable 关掉涟漪后自己接 pressFeedbackOnly，
+    // 保证手指按下那一刻就有反馈（苹果 §1 Response），列表整卡用轻缩放。
+    val rowInteraction = remember { MutableInteractionSource() }
 
     val typeLabel = when (item.contentType) {
         ContentType.VIDEO -> "视频"
@@ -432,7 +492,13 @@ fun HistoryItemCard(
         Row(
             Modifier
                 .fillMaxWidth()
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .combinedClickable(
+                    interactionSource = rowInteraction,
+                    indication = null,
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                )
+                .pressFeedbackOnly(rowInteraction, pressedScale = 0.985f)
                 .padding(vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -501,11 +567,8 @@ fun HistoryItemCard(
                 Box(
                     Modifier
                         .size(44.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onReparse,
-                        ),
+                        // 小图标按下缩放更明显（0.94）才看得出反馈
+                        .pressable(onClick = onReparse, pressedScale = 0.94f),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -518,5 +581,31 @@ fun HistoryItemCard(
             }
         }
         // 底部通宽实线已去掉：列表最后一行到 Tab 栏靠留白区分
+    }
+}
+
+/**
+ * 历史工具条的文字按钮（全选/删除/取消/清空共用）。
+ *
+ * 原来 BgMonoLabel 只带 padding(8/6)，热区高约 27dp，且相邻间距只有 4dp，
+ * 误触率极高（苹果 §10：目标 ≥44dp 且相邻留足间距）。这里统一：
+ * - heightIn(min = 44.dp) 把热区补到标准高度，文字视觉不变；
+ * - pressable 提供按下即时的缩放反馈（§1 Response）。
+ */
+@Composable
+private fun HistoryToolbarAction(
+    text: String,
+    color: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(BgRadius.r1))
+            .pressable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.CenterVertically,
+    ) {
+        BgMonoLabel(text = text, color = color)
     }
 }

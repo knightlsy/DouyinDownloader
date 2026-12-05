@@ -2,22 +2,18 @@ package com.knightlsy.douyin.navigation
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -34,24 +30,29 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.shadow
 import com.knightlsy.douyin.ui.theme.BgRadius
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knightlsy.douyin.ui.screen.AboutScreen
 import com.knightlsy.douyin.ui.screen.HistoryScreen
 import com.knightlsy.douyin.ui.screen.LogScreen
 import com.knightlsy.douyin.ui.screen.MainScreen
 import com.knightlsy.douyin.ui.screen.SettingsScreen
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
@@ -97,6 +98,16 @@ private fun screenOrder(screen: String): Int = when (screen) {
     "about" -> 3
     else -> 0
 }
+
+/** settings 的两个二级页。它们与 settings 之间的切换走 push/pop 转场，不走 Tab 平移。 */
+private fun isChildScreen(screen: String): Boolean = screen == "logs" || screen == "about"
+
+/**
+ * push 时旧页向左「让位」的比例（iOS UINavigationController 的视差做法）。
+ * 只让位四分之一：新页从右盖上来时，旧页比新页慢，深度感就出来了，
+ * 但位移量仍远小于 [BgMotion.MAX_TRANSLATION] 允许的夸张滑动。
+ */
+private const val PUSH_PARALLAX = 0.25f
 
 @Composable
 fun AppNavigation(mainViewModel: MainViewModel) {
@@ -179,29 +190,47 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                 // 时画面还是从右边进来，方向是反的。
                 val forward = screenOrder(targetState) >= screenOrder(initialState)
 
-                /* 纯水平平移。三个「线」的来源一并去掉：
+                /* 「换 Tab」和「深入一层」是两种导航动作，动效必须能区分（苹果 §16
+                 * Familiarity / Wayfinding）—— Tab 切换 = 两页全幅等速平移（横向换卡）；
+                 * push/pop = 子页全幅盖上来、父页以视差让位（纵向进退）。
                  *
-                 * 0. scale：原来两侧都带 scaleIn/scaleOut(0.92)，页面边缘会离开
-                 *    容器边界、露出父容器背景，和标题栏接出一条横向分界线。
+                 * ## 为什么用视差而不是把 0.92 缩放加回去
                  *
-                 * 1. fade：两页都半透明时会露出底下那份纸色，形成一条过渡带。
-                 *    纯水平平移不需要交叉淡入 —— 一页进、一页出，任何时刻至少
-                 *    有一页是不透明的，永远不会透出底色。
+                 * scaleIn/scaleOut(0.92) 曾被整体删掉，原因是真实踩过的坑：页面一缩，
+                 * 四条边就离开容器边界，露出父容器背景，和标题栏接出一条横向分界线。
+                 * 只要缩放作用在页面上这个问题就无解（缩父容器会把 Tab 栏一起缩）。
                  *
-                 * 2. SizeTransform 的 clip：AnimatedContent 默认在尺寸插值时裁剪
-                 *    内容，裁剪窗口的边界正好落在两页交界处，那本身就是一条硬边。
-                 *    两页都是 fillMaxSize、尺寸一致，尺寸变换本来就没有意义，
-                 *    直接关掉裁剪。
+                 * 视差完全避开它：两页始终 fillMaxSize、始终不透明、边缘永远贴着
+                 * 容器边界 —— 任何时刻都看不到底色，分界线无从产生。但父页只让位
+                 * 1/4 宽度、子页以全速覆盖，速度差就是 iOS push 的深度语言：
+                 * 进入时父页在后面退后，返回时父页从后面追上来，层级一目了然。
+                 *
+                 * 不加 fade：同原来的理由，纯平移永远至少有一页不透明，交叉淡入
+                 * 只会透出底色。SizeTransform 继续关裁剪（两页尺寸一致，无意义）。
                  */
-                val enter = if (forward) {
-                    slideInHorizontally(tween(duration)) { it }
-                } else {
-                    slideInHorizontally(tween(duration)) { -it }
-                }
-                val exit = if (forward) {
-                    slideOutHorizontally(tween(duration)) { -it }
-                } else {
-                    slideOutHorizontally(tween(duration)) { it }
+                val enter: EnterTransition
+                val exit: ExitTransition
+                when {
+                    initialState == "settings" && isChildScreen(targetState) -> {
+                        // push：子页全幅从右滑入，父页以 25% 视差向左让位
+                        enter = slideInHorizontally(tween(duration)) { it }
+                        exit = slideOutHorizontally(tween(duration)) { fullWidth ->
+                            -(fullWidth * PUSH_PARALLAX).roundToInt()
+                        }
+                    }
+                    targetState == "settings" && isChildScreen(initialState) -> {
+                        // pop：取反 —— 子页全幅滑出，父页从 25% 视差位置滑回原位。
+                        // 进出同一条路径（苹果 §7 空间一致性）。
+                        enter = slideInHorizontally(tween(duration)) { fullWidth ->
+                            -(fullWidth * PUSH_PARALLAX).roundToInt()
+                        }
+                        exit = slideOutHorizontally(tween(duration)) { it }
+                    }
+                    else -> {
+                        // 同层 Tab 切换：维持纯水平平移，方向跟随点击方向
+                        enter = slideInHorizontally(tween(duration)) { if (forward) it else -it }
+                        exit = slideOutHorizontally(tween(duration)) { if (forward) -it else it }
+                    }
                 }
                 (enter togetherWith exit).using(SizeTransform(clip = false))
             },
@@ -282,16 +311,14 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (hasBack) {
-            // 38dp 触摸区，视觉是个 ← 字符
+            // 触摸区 44dp（原 38dp 低于触控目标底线），视觉仍是 ← 字符。
+            // semantics 让 TalkBack 读「返回」而不是字符「←」。
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(44.dp)
+                    .semantics { contentDescription = "返回" }
                     .clip(CircleShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onBack,
-                    ),
+                    .pressable(onClick = onBack),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(text = "←", fontSize = 17.sp, color = c.ink2)
@@ -342,20 +369,21 @@ private fun headerSubtitle(screen: String): String = when (screen) {
 }
 
 /**
- * Tab 切换的统一动画参数。
+ * Tab 指示条与文字共用的动画参数。
  *
- * 原来指示条用的是 CubicBezierEasing(0.34f, 1.45f, 0.64f, 1f) —— 第二个控制点为
- * 1.45，y 值超过 1，属于**过冲曲线**：指示条会先冲过目标位置再弹回来。
- * 短距离移动时这个回弹看着就是「顿一下、抖一下」；再叠上文字用 200ms
- * 无回弹曲线变色、指示条用 240ms 带回弹，两个机构各走各的节奏，
- * 视觉上就分成两截 —— 也就是反馈的「割裂感」。
+ * 原来是 tween(260) + 固定 easing —— tween 重定向时初速度归零，快速在
+ * 首页↔历史↔设置之间连点时，指示条每次反向都要「刹停再起步」，中途反向
+ * 出现速度断崖（苹果 §3 说的 brick wall）。
  *
- * 现在统一成 Material standard decelerate（0.2, 0, 0, 1）：
- * 起步快、收尾缓、全程单调递增不过冲，指示条和文字同一个时长同一条曲线。
+ * 现在换成 [BgMotion.liquidSpring]（临界阻尼、StiffnessMediumLow）：
+ * spring 重定向时从当前值与当前速度续接，反向自然弯过去，没有接缝。
+ * 用临界阻尼（dampingRatio = 1f）是因为点 Tab 没有动量 —— 过冲属于装饰性弹跳。
+ * 顺带解决 BgMotion.TAB_MS 死 token 的问题：时长类 token 被弹簧取代，不再需要。
  */
-private const val TabAnimMs = 260
+private val TabIndicatorSpring = BgMotion.liquidSpring<Dp>(dampingRatio = 1f, stiffness = Spring.StiffnessMediumLow)
 
-private val TabAnimEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+/** 文字变色与指示条共用同一条 spring 曲线 —— 同一个动作的两个表现，节奏必须一致。 */
+private val TabTextSpring = BgMotion.liquidSpring<Color>(dampingRatio = 1f, stiffness = Spring.StiffnessMediumLow)
 
 /**
  * 一级导航 Tab 栏（首页 / 历史 / 设置），固定在内容区顶部。
@@ -368,8 +396,8 @@ private val TabAnimEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
  * 结构：半透明卡片 + 1dp 边线 + 26dp 圆角，高 56dp。选中的表达只有两处：
  * 文字提亮 + 下方 2dp 橙色指示条 —— 不整片染色（motion-spec ③）。
  *
- * 指示条与文字共用 TabAnimMs · TabAnimEasing，同一节奏、无过冲；
- * 字重固定不随选中变化（否则文字排版宽度会跳）。
+ * 指示条与文字共用 TabIndicatorSpring / TabTextSpring，同一节奏、无过冲、
+ * 中断续接（见上方 spring 的说明）；字重固定不随选中变化（否则文字排版宽度会跳）。
  * 宽度按三等分推算，不依赖每个 Tab 的实测宽度，切换时不会跳变。
  */
 @Composable
@@ -406,7 +434,8 @@ internal fun TabBar(
             // Modifier.blur 是 API 31+ 专属（minSdk 26），此处省略。
             val indicatorX by animateDpAsState(
                 targetValue = tabWidth * selectedIndex + (tabWidth - 26.dp) / 2,
-                animationSpec = tween(TabAnimMs, easing = TabAnimEasing),
+                // spring：中途反向从当前速度续接，不再有 tween 的「刹停再起步」断崖
+                animationSpec = TabIndicatorSpring,
                 label = "tab_indicator_x",
             )
 
@@ -435,7 +464,8 @@ internal fun TabBar(
 }
 
 /**
- * 单个 Tab。整格可点（44dp+ 触达区），无 ripple，靠文字色/字重表达选中。
+ * 单个 Tab。整格可点（44dp+ 触达区），无 ripple，按下有 pressable 缩放反馈；
+ * 靠文字色/字重表达选中。
  */
 @Composable
 private fun TabItem(
@@ -446,35 +476,35 @@ private fun TabItem(
 ) {
     val c = LocalBgColors.current
     val textColor by animateColorAsState(
-        targetValue = if (selected) c.ink else c.ink.copy(alpha = 0.46f),
-        // 和指示条用同一条曲线、同一个时长：两者是同一个动作的两个表现，
+        targetValue = if (selected) c.ink else c.ink2,
+        // 和指示条用同一条 spring 曲线：两者是同一个动作的两个表现，
         // 节奏不一致时眼睛会看到「指示条先滑、文字后变色」的分裂感。
-        animationSpec = tween(TabAnimMs, easing = TabAnimEasing),
+        animationSpec = TabTextSpring,
         label = "tab_text_color",
     )
 
     Box(
         modifier
             .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
+            .pressable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            fontFamily = FontFamily.Monospace,
+            // 中文 Tab 用系统无衬线 + 0 字距。原来 Monospace + 0.8sp 字距是从
+            // 西文 mono 小字的习惯照搬的：等宽字体对汉字没有意义（汉字本来就是
+            // 等宽的），正字距还会把「首页」两个字撑开、破坏重心 —— 与项目
+            // 自己「中文不用 mono」的结论相矛盾。
+            fontFamily = FontFamily.SansSerif,
             fontSize = 11.sp,
             // 字重固定，不随选中变化。
             //
             // 原来是 selected 用 650、未选中用 Medium(500) —— 字重一变，两个字的
             // 排版宽度就跟着变，切换那一刻文字会「胀一下 / 缩一下」，和指示条
             // 的位移叠在一起就是第三种割裂感。选中状态已经由指示条 + 颜色
-            // （ink 与 46% 透明）表达得够清楚了，不需要再动字重。
+            // （ink 与 ink2）表达得够清楚了，不需要再动字重。
             fontWeight = FontWeight(600),
-            letterSpacing = 0.8.sp,
+            letterSpacing = 0.sp,
             color = textColor,
         )
     }

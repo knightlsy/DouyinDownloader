@@ -4,8 +4,6 @@ import android.content.Context
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.ui.components.BgGhostButton
 import com.knightlsy.douyin.ui.components.BgPrimaryButton
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -156,17 +155,14 @@ fun LinkInputCard(
                 )
             }
 
-            // 清空：只在有内容时出现，触摸区 40dp（视觉 16dp）
+            // 清空：只在有内容时出现，触摸区 44dp（视觉 16dp）。
+            // 原来 40dp 差 4dp 到触控目标底线，顺手补齐。
             if (url.isNotEmpty() && !isLoading) {
                 Box(
                     Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(BgRadius.r2))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { onUrlChange("") },
-                        ),
+                        .size(44.dp)
+                        .pressable(onClick = { onUrlChange("") }, pressedScale = 0.94f)
+                        .clip(RoundedCornerShape(BgRadius.r2)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(

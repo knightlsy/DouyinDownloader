@@ -22,9 +22,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,7 +48,10 @@ import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
+// TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
+//  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.StatRed
 
 /**
  * 日志页（三级）：日志开关 + 复制日志 + 清空日志 + 完整流水预览。
@@ -58,6 +64,8 @@ fun LogScreen() {
     // 用本地状态驱动 UI，每次操作后刷新
     var enabled by remember { mutableStateOf(LogStore.isEnabled()) }
     var lineCount by remember { mutableIntStateOf(LogStore.lineCount()) }
+    // 「清空日志」确认弹窗
+    var showClearDialog by remember { mutableStateOf(false) }
 
     fun refresh() {
         enabled = LogStore.isEnabled()
@@ -135,15 +143,12 @@ fun LogScreen() {
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(10.dp))
+                // 清空是破坏性操作：不再用主行动橙（橙色只留给前进动作），
+                // 也不直接清 —— 和首页/历史页统一，先弹确认再执行。
                 BgGhostButton(
                     text = "清空日志",
-                    onClick = {
-                        LogStore.clear()
-                        refresh()
-                        Toast.makeText(context, "日志已清空", Toast.LENGTH_SHORT).show()
-                    },
+                    onClick = { showClearDialog = true },
                     modifier = Modifier.weight(1f),
-                    color = c.accent,
                 )
             }
 
@@ -185,5 +190,43 @@ fun LogScreen() {
                 }
             }
         }
+    }
+
+    /* ── 清空日志确认 ──
+       三页破坏性操作统一为同款确认弹窗（样式对齐历史页）。
+       为什么不是「撤销」：撤销需要 LogStore 提供回灌 API（append 是私有的），
+       LogStore 不在本次允许修改的文件范围里，做不到软删除 ——
+       所以退而求其次用确认弹窗，至少不会一点就清。 */
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDialog = false },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text("清空日志", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+            },
+            text = {
+                Text(
+                    "确定要清空全部 $lineCount 条日志吗？此操作无法撤销。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    LogStore.clear()
+                    refresh()
+                    showClearDialog = false
+                    Toast.makeText(context, "日志已清空", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("清空", color = StatRed) // TODO(theme): 换 danger token
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDialog = false }) {
+                    Text("取消", color = c.ink3)
+                }
+            },
+        )
     }
 }

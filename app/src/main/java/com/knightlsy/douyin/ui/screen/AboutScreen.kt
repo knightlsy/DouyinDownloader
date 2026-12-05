@@ -59,7 +59,15 @@ private data class UpdateInfo(
     val downloadUrl: String = "",
     val releaseNotes: String = "",
     /** 最后一次完成打包的日期（yyyy-MM-dd），取自 Release 的发布时间 */
-    val packagedAt: String = ""
+    val packagedAt: String = "",
+    /**
+     * 检查失败的原因。null = 检查成功。
+     *
+     * 苹果规范 §16 反馈四分：错误必须以错误呈现。原来所有异常都被吞成
+     * UpdateInfo(false)，断网/403 时弹窗标题是「已是最新版本」——
+     * 把「我查不到」伪装成「你没问题」，用户会因此错过真实的更新。
+     */
+    val error: String? = null,
 )
 
 /** 把 GitHub 的 ISO 时间（2026-10-11T12:34:56Z）转成 2026-10-11 */
@@ -148,8 +156,12 @@ private suspend fun checkFromGithub(): UpdateInfo = withContext(Dispatchers.IO) 
         conn.setRequestProperty("User-Agent", "DouyinDownloader-Android")
         val json = conn.getInputStream().use { it.bufferedReader().readText() }
 
-        val tagMatch = Regex(""""tag_name"\s*:\s*"(v[^"]+)"""").find(json)
-        val version = tagMatch?.groupValues?.get(1)?.replace("v", "") ?: return@withContext UpdateInfo(false)
+        val tagMatch = Regex(""""tag_name"\s*:\s*"(v[^"]+)""""").find(json)
+        val version = tagMatch?.groupValues?.get(1)?.replace("v", "")
+            ?: return@withContext UpdateInfo(
+                hasUpdate = false,
+                error = "检查失败：更新服务返回了无法解析的数据",
+            )
 
         val downloadMatch = Regex(""""browser_download_url"\s*:\s*"([^"]*\.apk)"""").find(json)
         val downloadUrl = downloadMatch?.groupValues?.get(1) ?: ""
@@ -170,7 +182,13 @@ private suspend fun checkFromGithub(): UpdateInfo = withContext(Dispatchers.IO) 
             packagedAt = packagedAt
         )
     } catch (e: Exception) {
-        UpdateInfo(false)
+        // 不再把失败吞成「已是最新」：错误要作为错误呈现（§16 反馈四分），
+        // 由弹窗给出可重试的出口。
+        android.util.Log.w("AboutScreen", "github check failed: ${e.message?.take(60)}")
+        UpdateInfo(
+            hasUpdate = false,
+            error = "检查失败：网络不可用或更新服务暂时无法访问，请稍后重试",
+        )
     }
 }
 
@@ -195,6 +213,18 @@ fun AboutScreen() {
     var showUpdateDialog by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isChecking by remember { mutableStateOf(false) }
+
+    // 检查动作抽成一个本地函数：按钮和失败弹窗里的「重试」共用同一条路径，
+    // 保证重试走的就是首次检查的逻辑，不会出现两条实现漂移。
+    fun runCheck() {
+        scope.launch {
+            isChecking = true
+            val info = checkUpdate()
+            isChecking = false
+            updateInfo = info
+            showUpdateDialog = true
+        }
+    }
 
     Column(
         Modifier
@@ -252,15 +282,7 @@ fun AboutScreen() {
             BgGhostButton(
                 text = if (isChecking) "正在检查…" else "检查更新",
                 enabled = !isChecking,
-                onClick = {
-                    scope.launch {
-                        isChecking = true
-                        val info = checkUpdate()
-                        isChecking = false
-                        updateInfo = info
-                        showUpdateDialog = true
-                    }
-                },
+                onClick = { runCheck() },
             )
 
             Spacer(Modifier.height(26.dp))
@@ -339,8 +361,14 @@ fun AboutScreen() {
             containerColor = c.paper,
             shape = RoundedCornerShape(BgRadius.r2),
             title = {
+                // 三态标题：有更新 / 已是最新 / 检查失败。
+                // 检查失败绝不能显示「已是最新」——那是把错误伪装成正常结果。
                 Text(
-                    text = if (info?.hasUpdate == true) "发现新版本" else "已是最新版本",
+                    text = when {
+                        info?.error != null -> "检查失败"
+                        info?.hasUpdate == true -> "发现新版本"
+                        else -> "已是最新版本"
+                    },
                     style = MaterialTheme.typography.headlineSmall,
                     color = c.ink,
                 )
@@ -353,78 +381,113 @@ fun AboutScreen() {
                         .heightIn(max = 420.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
-                    Text(
-                        text = "当前版本: v${BuildConfig.VERSION_NAME}",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.5.sp,
-                        color = c.ink3,
-                    )
-                    if (info != null && info.version.isNotBlank() && info.hasUpdate) {
-                        Spacer(Modifier.height(4.dp))
+                    // 拿局部 val 再判空：`info?.error != null` 不会传播 smart cast，
+                    // 直接 info.error 编译器未必认账。
+                    val checkError = info?.error
+                    if (checkError != null) {
+                        // 错误态：只显示失败原因，不掺版本号/更新内容，
+                        // 「重试」按钮在下方 confirmButton 里。
                         Text(
-                            text = "最新版本: v${info.version}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.5.sp,
-                            color = c.ink3,
-                        )
-                    }
-                    if (info != null && info.packagedAt.isNotBlank()) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "最后更新: ${info.packagedAt}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.5.sp,
-                            color = c.ink3,
-                        )
-                    }
-                    // 已是最新版本时也要显示内容：用户点「检查更新」往往就是想确认
-                    // 自己装的这版改了什么，或者核对是不是最新。
-                    // 这里 releaseNotes 来自 latest Release 的 body，无更新时它正是「本版内容」。
-                    if (info != null && info.releaseNotes.isNotBlank()) {
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = if (info.hasUpdate) "更新内容：" else "本版更新内容：",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = c.ink
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            // 不再 take(600)：硬截断会让用户永远看不到后半段，
-                            // 而且看不出是被截断的（没有省略提示）。靠上面的滚动区兜住。
-                            text = info.releaseNotes,
-                            fontSize = 11.5.sp,
-                            lineHeight = 17.sp,
+                            text = checkError,
+                            style = MaterialTheme.typography.bodyMedium,
                             color = c.ink2,
                         )
+                    } else {
+                        Text(
+                            text = "当前版本: v${BuildConfig.VERSION_NAME}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.5.sp,
+                            color = c.ink3,
+                        )
+                        if (info != null && info.version.isNotBlank() && info.hasUpdate) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "最新版本: v${info.version}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                color = c.ink3,
+                            )
+                        }
+                        if (info != null && info.packagedAt.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "最后更新: ${info.packagedAt}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                color = c.ink3,
+                            )
+                        }
+                        // 已是最新版本时也要显示内容：用户点「检查更新」往往就是想确认
+                        // 自己装的这版改了什么，或者核对是不是最新。
+                        // 这里 releaseNotes 来自 latest Release 的 body，无更新时它正是「本版内容」。
+                        if (info != null && info.releaseNotes.isNotBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = if (info.hasUpdate) "更新内容：" else "本版更新内容：",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.ink
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                // 不再 take(600)：硬截断会让用户永远看不到后半段，
+                                // 而且看不出是被截断的（没有省略提示）。靠上面的滚动区兜住。
+                                text = info.releaseNotes,
+                                fontSize = 11.5.sp,
+                                lineHeight = 17.sp,
+                                color = c.ink2,
+                            )
+                        }
                     }
                 }
             },
             confirmButton = {
-                if (info?.hasUpdate == true && info.downloadUrl.isNotBlank()) {
-                    TextButton(onClick = {
-                        showUpdateDialog = false
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl))
-                            )
+                when {
+                    // 失败态：主按钮是「重试」，走和首次检查同一条 runCheck 路径
+                    info?.error != null -> {
+                        TextButton(onClick = {
+                            showUpdateDialog = false
+                            runCheck()
+                        }) {
+                            Text("重试", color = c.accent)
                         }
-                    }) {
-                        Text("下载更新", color = c.accent)
                     }
-                } else {
-                    TextButton(onClick = { showUpdateDialog = false }) {
-                        Text("确定", color = c.ink2)
+                    info?.hasUpdate == true && info.downloadUrl.isNotBlank() -> {
+                        TextButton(onClick = {
+                            showUpdateDialog = false
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl))
+                                )
+                            }
+                        }) {
+                            Text("下载更新", color = c.accent)
+                        }
+                    }
+                    else -> {
+                        TextButton(onClick = { showUpdateDialog = false }) {
+                            Text("确定", color = c.ink2)
+                        }
                     }
                 }
             },
-            dismissButton = if (info?.hasUpdate == true) {
-                {
-                    TextButton(onClick = { showUpdateDialog = false }) {
-                        Text("稍后", color = c.ink3)
+            dismissButton = when {
+                info?.error != null -> {
+                    {
+                        TextButton(onClick = { showUpdateDialog = false }) {
+                            Text("关闭", color = c.ink3)
+                        }
                     }
                 }
-            } else null,
+                info?.hasUpdate == true -> {
+                    {
+                        TextButton(onClick = { showUpdateDialog = false }) {
+                            Text("稍后", color = c.ink3)
+                        }
+                    }
+                }
+                else -> null
+            },
         )
     }
 }

@@ -1,13 +1,12 @@
 package com.knightlsy.douyin.ui.components
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -41,16 +40,30 @@ import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
+ * 分段滑块统一弹簧：临界阻尼（无过冲）。
+ *
+ * apple-design §4：默认 UI 临界阻尼，只有动量交互（flick / throw）才给过冲。
+ * 切换分段是点击触发、没有动量，故不用 [BgMotion.segBodySpring] 的 0.72 过冲档，
+ * 在调用处覆盖为 1f（theme 层修正工厂默认后可换回 token）。
+ */
+private val SegMoveSpec = BgMotion.liquidSpring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = Spring.StiffnessMediumLow,
+)
+
+/**
  * 带拖尾滑块的段控件（规范 ①：拖尾型液体）。
  *
- * 三段动画同时跑，形成「前缘冲出、后缘拖拽」的拉丝感：
- *  - 主体 340ms 位移 + 宽度 1→1.22×→1.07×→1 + 圆角 12→17→13→12dp
- *  - 拖尾 60ms 延迟启动、420ms 位移，宽度 1.34×，透明度 0.55→0
+ * 三条动画同时跑，形成「前缘冲出、后缘收拢」的拉丝感：
+ *  - 主体位移（spring 从当前值续接）
+ *  - 宽度 1 → 1.22× → 1（两段 spring：先冲到峰值再回落）
+ *  - 圆角 12 → 17 → 12dp（同上两段，与宽度同步膨胀再收）
  *
  * 形变全部走 graphicsLayer（translationX / scaleX，draw 阶段），
  * 不用 animateContentSize —— 后者每帧触发 measure/layout 会掉帧。
@@ -90,6 +103,7 @@ fun BgSegmented(
     val radius = remember { Animatable(BgMotion.SEG_RADIUS_REST.value) } // 圆角 dp
     var started by remember { mutableStateOf(false) }          // 首帧是否已就位
     var movingRight by remember { mutableStateOf(true) }       // 拉伸的锚点方向
+    val reduced = rememberReducedMotion()
 
     LaunchedEffect(idx) {
         // 首帧直接就位：不播「凭空拉一下」的入场动画
@@ -98,15 +112,34 @@ fun BgSegmented(
             return@LaunchedEffect
         }
         movingRight = idx >= bodyX.value
-        // 主体：位移 + 拉伸 + 圆角三条动画同时跑（规范 ①）
-        launch { bodyX.animateTo(idx.toFloat(), BgMotion.segBodySpring()) }
-        launch {
+        if (reduced) {
+            // 系统要求移除动画：三个值直接就位，不播过渡
+            bodyX.snapTo(idx.toFloat())
             stretch.snapTo(1f)
-            stretch.animateTo(1f, BgMotion.segStretchKeyframes())
+            radius.snapTo(BgMotion.SEG_RADIUS_REST.value)
+            return@LaunchedEffect
+        }
+        // 主体：位移 + 拉伸 + 圆角三条动画同时跑（规范 ①）
+        launch { bodyX.animateTo(idx.toFloat(), SegMoveSpec) }
+        /* 拉伸 / 圆角：两段 spring（冲到峰值 → 回落），替代原来的
+         * snapTo + keyframes，原因有三：
+         *  1. 原来的 snapTo(1f)/snapTo(rest) 把上一轮中断中的动画硬复位到
+         *     逻辑起点 —— 快速连点时若 stretch 正在 1.15× 附近，新一帧内
+         *     宽度瞬间塌回 1.0，肉眼可见的一帧硬跳（apple-design §3：
+         *     必须从当前「展示值」续接，禁止跳到逻辑值）。
+         *  2. keyframes 是固定时长脚本，被新一轮打断时从头重播、速度归零，
+         *     无法抓取反向；spring 的 animateTo 天然从当前值续接，中断无跳变，
+         *     且与主体位移共用 SegMoveSpec，节奏完全同步。
+         *  3. 两段式保留「前缘冲出后收拢」的节奏；原 keyframes 的 1.07 中继
+         *     本就是回落段的中间形态，并入回落段即可，不需要单独表达。
+         */
+        launch {
+            stretch.animateTo(BgMotion.SEG_STRETCH, SegMoveSpec)
+            stretch.animateTo(1f, SegMoveSpec)
         }
         launch {
-            radius.snapTo(BgMotion.SEG_RADIUS_REST.value)
-            radius.animateTo(BgMotion.SEG_RADIUS_REST.value, BgMotion.segRadiusKeyframes())
+            radius.animateTo(BgMotion.SEG_RADIUS_PEAK.value, SegMoveSpec)
+            radius.animateTo(BgMotion.SEG_RADIUS_REST.value, SegMoveSpec)
         }
         /* 拖尾层已移除。
          *
@@ -199,10 +232,9 @@ fun BgSegmented(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { onSelect(i) },
+                        // 按下反馈（apple-design §1）：pointer-down 即缩放，
+                        // 走共享实现（BgInteraction.pressable），不再 indication = null 裸 clickable
+                        .pressable(onClick = { onSelect(i) }),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(

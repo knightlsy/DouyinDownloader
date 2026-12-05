@@ -25,20 +25,24 @@ private val Mono = FontFamily.Monospace
 
 val Typography = Typography(
 
-    // ── 页面主标题（调用处配合 .uppercase()）──
+    // ── 页面主标题 ──
+    // display* 的消费场景全是中文标题（「抖音下载器」等）。负字距是拉丁
+    // 显示字体的规则；CJK 是满格方块字形，字面已经顶满，再收会碰笔，归 0。
+    // 1.0×/1.06× 行高在 CJK 满格字形 + 系统 fontScale 放大（1.3）时上下沿
+    // 直接贴/截，提到 1.15×/1.19×（CJK 大标题的行高下限）。
     displayLarge = TextStyle(
         fontFamily = Sans,
         fontWeight = FontWeight.Light,
         fontSize = 40.sp,
-        lineHeight = 40.sp,
-        letterSpacing = (-1.2).sp,
+        lineHeight = 46.sp,
+        letterSpacing = 0.sp,
     ),
     displayMedium = TextStyle(
         fontFamily = Sans,
         fontWeight = FontWeight.Light,
         fontSize = 32.sp,
-        lineHeight = 34.sp,
-        letterSpacing = (-0.9).sp,
+        lineHeight = 38.sp,
+        letterSpacing = 0.sp,
     ),
 
     headlineLarge = TextStyle(
@@ -141,4 +145,24 @@ val TabularMono = TextStyle(
     fontWeight = FontWeight.Medium,
     fontFeatureSettings = "tnum",
     fontSize = 12.sp,
+)
+
+/**
+ * 中文 Tab 标签专用样式（底部导航「首页 / 历史 / 设置」）。
+ *
+ * 为什么不用等宽：等宽 + 正字距是给拉丁小标签的补偿手段；中文字形本身
+ * 就是满格方块，等宽字体的中文字面窄、笔画密度高，再叠正字距只会
+ * 「字间松、字面挤」—— BgSectionLabel 的注释早已确立这条规则，Tab 栏
+ * 必须一致。字距归 0；字重保留 600，用字重做选中层次是对的。
+ *
+ * 颜色从 BgColors 取语义槽位：选中态 ink、未选中态 inkInactive ——
+ * 不要用 ink.copy(alpha = …) 现场调，alpha 档位见 Color.kt 的
+ * BgInkAlphaInactive* 注释（现场调的 0.46 在玻璃上不达 AA）。
+ */
+val CjkTabLabel = TextStyle(
+    fontFamily = Sans,
+    fontWeight = FontWeight(600),
+    fontSize = 11.sp,
+    lineHeight = 15.sp,
+    letterSpacing = 0.sp,
 )

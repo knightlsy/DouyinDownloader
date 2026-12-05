@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.knightlsy.douyin.BuildConfig
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import java.io.File
@@ -230,11 +231,8 @@ fun ForceUpdateDialog(
                         .clip(RoundedCornerShape(BgRadius.r2))
                         .background(if (busy) c.hair else c.accent)
                         .then(
-                            if (!busy) Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onUpdate,
-                            ) else Modifier
+                            if (!busy) Modifier.pressable(pressedScale = 0.972f, onClick = onUpdate)
+                            else Modifier
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -298,11 +296,10 @@ fun ForceUpdateDialog(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(42.dp)
+                        .height(44.dp)
                         .clip(RoundedCornerShape(BgRadius.r2))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
+                        .pressable(
+                            pressedScale = 0.972f,
                             enabled = !isChecking && !busy,
                             onClick = onRetry,
                         ),
@@ -366,13 +363,9 @@ fun ForceUpdateDialog(
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .height(40.dp)
+                            .height(44.dp)
                             .clip(RoundedCornerShape(BgRadius.r2))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onPass,
-                            ),
+                            .pressable(pressedScale = 0.94f, onClick = onPass),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(

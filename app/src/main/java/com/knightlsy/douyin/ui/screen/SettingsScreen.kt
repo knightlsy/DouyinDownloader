@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -45,8 +46,6 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,6 +57,8 @@ import com.knightlsy.douyin.data.ThemePreferences
 import com.knightlsy.douyin.ui.components.BgSegmented
 import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.BgSectionLabel
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.components.pressFeedbackOnly
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -339,16 +340,25 @@ fun SettingsScreen(
                         )
                     }
                     if (hasCustomBackdrop) {
-                        Text(
-                            text = "清除",
-                            fontFamily = FontFamily.SansSerif,
-                            fontSize = 12.sp,
-                            color = c.ink3,
-                            modifier = Modifier
+                        // 「清除」独立热区：原来 12sp + padding(10/6) 只有约 28dp，
+                        // 还嵌在整行「点击打开相册」的 clickable 里面 —— 想清背景图
+                        // 时极易误触选图器。现在它自己是 ≥44dp 的整条热区、自己的
+                        // 点击先行消费，不会冒泡到整行；与右侧「选择」各管各的。
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
                                 .clip(RoundedCornerShape(BgRadius.r1))
-                                .clickable { onClearBackdrop() }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
+                                .pressable(onClick = onClearBackdrop)
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "清除",
+                                fontFamily = FontFamily.SansSerif,
+                                fontSize = 12.sp,
+                                color = c.ink3,
+                            )
+                        }
                     }
                     Spacer(Modifier.width(6.dp))
                     Text(
@@ -836,11 +846,7 @@ private fun SettingsNavRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
+            .pressable(onClick = onClick)
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -994,14 +1000,22 @@ private fun BgSettingSwitch(
         targetValue = if (checked) 23.dp else 3.dp,
         label = "knobStart",
     )
+    // 按压缩放挂在 graphicsLayer 上，按下期间不触发重组。
+    val interaction = remember { MutableInteractionSource() }
     Box(
         Modifier
             .size(width = 56.dp, height = 44.dp) // 44dp 热区
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+            .pressFeedbackOnly(interaction)
+            // toggleable 而非 clickable + role：它会把 checked 写进语义
+            // （stateDescription「已开启 / 已关闭」），TalkBack 才读得出开关状态；
+            // 原来只有 Role.Switch 没有状态，读出来永远是一句光秃秃的开关名。
+            .toggleable(
+                value = checked,
+                interactionSource = interaction,
                 indication = null,
-            ) { onChange(!checked) }
-            .semantics { role = Role.Switch },
+                role = Role.Switch,
+                onValueChange = onChange,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         val trackShape = RoundedCornerShape(14.dp)

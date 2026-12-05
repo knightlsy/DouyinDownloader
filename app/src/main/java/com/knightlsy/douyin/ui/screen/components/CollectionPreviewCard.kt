@@ -2,8 +2,6 @@ package com.knightlsy.douyin.ui.screen.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +32,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.ui.components.BgCheckBox
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -114,15 +113,16 @@ fun CollectionPreviewCard(
             Spacer(Modifier.width(8.dp))
             Box(
                 Modifier
-                    .clip(RoundedCornerShape(BgRadius.r1))
-                    .background(c.raise)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
+                    // pressable 放在 clip/background 之前：按压缩放把底色一起带上。
+                    // 小 chip 用 0.94 的幅度，缩太小看不出来。
+                    .pressable(
                         onClick = {
                             selected = if (selected.size == total) emptySet() else collection.imageUrls.indices.toSet()
                         },
+                        pressedScale = 0.94f,
                     )
+                    .clip(RoundedCornerShape(BgRadius.r1))
+                    .background(c.raise)
                     .padding(horizontal = 9.dp, vertical = 4.dp)
             ) {
                 Text(
@@ -211,12 +211,8 @@ fun CollectionPreviewCard(
             Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .clip(RoundedCornerShape(BgRadius.r2))
-                // 不再依赖「先勾再点」：按钮始终可点，点开浮层在里面选。
-                .background(c.success)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
+                // pressable 放在 clip/background 之前：整颗按钮（含底色）一起按压
+                .pressable(
                     onClick = {
                         // 留一条日志：出问题时能一眼分清是「点击没触发」
                         // 还是「浮层没渲染」。adb logcat -s ImagePicker
@@ -226,7 +222,10 @@ fun CollectionPreviewCard(
                         )
                         onRequestPick(collection)
                     },
-                ),
+                )
+                .clip(RoundedCornerShape(BgRadius.r2))
+                // 不再依赖「先勾再点」：按钮始终可点，点开浮层在里面选。
+                .background(c.success),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -269,14 +268,11 @@ private fun GridCell(
     Box(
         modifier
             .aspectRatio(1f)
+            // 大面积格子缩放轻一点（0.985），整片网格一起晃会很闹
+            .pressable(onClick = onClick, pressedScale = 0.985f)
             .clip(RoundedCornerShape(BgRadius.r1))
             .background(c.raise)
             .then(if (selected) Modifier.border(2.dp, c.accent) else Modifier)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
     ) {
         AsyncImage(
             model = url,

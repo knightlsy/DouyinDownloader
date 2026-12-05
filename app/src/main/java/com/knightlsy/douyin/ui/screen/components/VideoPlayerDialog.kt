@@ -4,9 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +51,7 @@ import androidx.media3.ui.compose.material3.indicator.PositionText
 import androidx.media3.ui.compose.material3.indicator.ProgressSlider
 import androidx.media3.ui.compose.material3.indicator.RemainingDurationText
 import com.knightlsy.douyin.ui.theme.BgRadius
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import kotlinx.coroutines.delay
 
@@ -153,14 +152,19 @@ fun VideoPlayerDialog(
         onDispose { exoPlayer.removeListener(listener) }
     }
 
-    LaunchedEffect(isPlaying) {
-        if (isPlaying) {
+    // ── 自动隐藏计时 ──
+    // 原来 keyed 在 isPlaying 上：点画面唤出只改 controlsVisible，isPlaying 没变，
+    // 这个协程早已结束，计时不会重启 —— 控制层从此常驻不再自动隐藏。
+    // 现在 keyed 在 (controlsVisible, isPlaying) 上：任何一次唤出都会重新计时。
+    LaunchedEffect(controlsVisible, isPlaying) {
+        if (controlsVisible && isPlaying) {
             delay(3_000)
             controlsVisible = false
-        } else {
-            // 暂停 / 缓冲 / 播完时重新显示 —— 这几个时刻用户往往正要操作
-            controlsVisible = true
         }
+    }
+    // 暂停 / 缓冲 / 播完时立即唤出 —— 这几个时刻用户往往正要操作
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) controlsVisible = true
     }
 
     Dialog(
@@ -242,11 +246,7 @@ fun VideoPlayerDialog(
                     .align(Alignment.TopStart)
                     .padding(12.dp)
                     .size(40.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
-                    ),
+                    .pressable(onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -262,13 +262,9 @@ fun VideoPlayerDialog(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
+                    .pressable(onClick = { onDownload(videoUrl) })
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.accent)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { onDownload(videoUrl) },
-                    )
                     .padding(horizontal = 13.dp, vertical = 9.dp)
             ) {
                 Text(

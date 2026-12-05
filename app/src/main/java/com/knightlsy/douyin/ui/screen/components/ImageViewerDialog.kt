@@ -1,8 +1,11 @@
 package com.knightlsy.douyin.ui.screen.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -19,18 +22,29 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.BgMotion
+import kotlinx.coroutines.launch
 
 /**
  * 全屏看图。
@@ -40,6 +54,12 @@ import coil.compose.AsyncImage
  * 旧版的 FullscreenImageViewer 和 ImageViewerDialog 是两个组件（一个能翻页、
  * 一个只能看单张），用起来容易调错。这里合成一个：永远带翻页能力，
  * 单张时页码显示 1/1，行为一致。
+ *
+ * ## 直接操控（苹果 §2）
+ * 照片是典型的直接操控对象。双击在 1x ↔ 2.5x 之间切换；放大后捏合缩放、
+ * 单指拖动平移，全部 1:1 跟手。关键设计是**手势分区**：未放大时看图上
+ * 不挂 transform 手势，横滑完全属于 HorizontalPager；一旦放大，拖动被
+ * 图片消费，翻页自然让位 —— 两种手势不会打架，也无需等待判别。
  */
 @Composable
 fun ImageViewerDialog(
@@ -68,12 +88,65 @@ fun ImageViewerDialog(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
+                // 每页独立的缩放/平移状态：翻页即复位，不把放大状态带去下一张
+                val zoom = remember(page) { Animatable(1f) }
+                var pan by remember(page) { mutableStateOf(Offset.Zero) }
+                val scope = rememberCoroutineScope()
+                // zoom.value 是快照状态：缩放一变就重组，这里读的是当前帧的值
+                val zoomed = zoom.value > 1f
+
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     AsyncImage(
                         model = urls[page],
                         contentDescription = "第 ${page + 1} 张",
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            // 双击切换放大。detectTapGestures 不消费拖动事件，
+                            // 未放大时翻页手势完全不受它影响。
+                            .pointerInput(page) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        scope.launch {
+                                            if (zoom.value > 1f) {
+                                                zoom.animateTo(
+                                                    1f,
+                                                    BgMotion.liquidSpring(dampingRatio = 1f),
+                                                )
+                                                pan = Offset.Zero
+                                            } else {
+                                                zoom.animateTo(
+                                                    2.5f,
+                                                    BgMotion.liquidSpring(dampingRatio = 1f),
+                                                )
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            // 捏合 / 平移只在放大后接管：zoomed 一变这个 pointerInput
+                            // 就被移除，HorizontalPager 的横滑不会被抢。
+                            .then(
+                                if (zoomed) {
+                                    Modifier.pointerInput(page) {
+                                        detectTransformGestures { _, drag, gestureZoom, _ ->
+                                            scope.launch {
+                                                // 1:1 跟手：snapTo 逐帧跟随，不在手势中途 animateTo
+                                                zoom.snapTo((zoom.value * gestureZoom).coerceIn(1f, 5f))
+                                                pan = if (zoom.value > 1f) pan + drag else Offset.Zero
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .graphicsLayer {
+                                scaleX = zoom.value
+                                scaleY = zoom.value
+                                translationX = pan.x
+                                translationY = pan.y
+                            }
                     )
                 }
             }
@@ -88,11 +161,7 @@ fun ImageViewerDialog(
                 Box(
                     Modifier
                         .size(40.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onDismiss,
-                        ),
+                        .pressable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -131,9 +200,18 @@ fun ImageViewerDialog(
                 ) {
                     repeat(urls.size) { i ->
                         val on = i == pagerState.currentPage
+                        // 宽度用 spring 从当前值续接，不再 5dp↔16dp 瞬间跳变
+                        val dotWidth by animateDpAsState(
+                            targetValue = if (on) 16.dp else 5.dp,
+                            animationSpec = BgMotion.liquidSpring<Dp>(
+                                dampingRatio = 1f,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                            label = "page_dot_width",
+                        )
                         Box(
                             Modifier
-                                .size(width = if (on) 16.dp else 5.dp, height = 5.dp)
+                                .size(width = dotWidth, height = 5.dp)
                                 .clip(CircleShape)
                                 .background(if (on) Color.White else Color.White.copy(alpha = 0.3f))
                         )

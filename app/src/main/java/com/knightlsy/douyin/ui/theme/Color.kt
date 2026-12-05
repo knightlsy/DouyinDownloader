@@ -31,7 +31,8 @@ import androidx.compose.ui.unit.dp
  * | 失败 | 6.6:1 | 4.6:1 |
  * | 警告 | 11.1:1 | 4.9:1 |
  *
- * 旧版 ink3（#58575F）对深底只有 2.8:1，达不到 AA。这次提到 7.3:1。
+ * 旧版 ink3（#58575F）对深底只有 2.8:1。现行值按玻璃叠层的**最差底**实测：
+ * 深色 #A8A19A（光斑玻璃 4.92:1 / 普通玻璃 6.46:1）、浅色 #66615D（raise 底 4.93:1）。
  *
  * ## 旧名保留
  * [DouyinPink] / [DouyinCyan] 作为别名保留，迁移期代码不必一次改完。
@@ -148,23 +149,64 @@ val StatusRunningLight = Color(0xFF8A5F0D)
 
 
 /* ══════════ 液态玻璃 ══════════
- * 玻璃的三层构成。缺任何一层就不成立：
- *   1. 半透明底  —— alpha 必须低（0.04~0.10），高了立刻变灰膜
- *   2. 1dp 亮边  —— 模拟玻璃边缘的反光
- *   3. 顶部内高光 —— 光从上方来，玻璃上沿更亮
+ * 玻璃配方 = 半透明底 + 1dp 边线（浅色暗边 / 深色亮边）。
+ * 早期注释宣称的「顶部内高光」第三层已在实现中删除，不要按旧文档去补齐。
+ *
+ * ## 材质权重分级（apple-design §12：material weight encodes hierarchy）
+ * 全部面共用一个配方的老做法，让 56dp 的 TabBar 和 8.5sp 的小 chip 一样「薄」，
+ * 结构面没有托住内容的分量。按面的大小 / 职责分三档，厚度形成可感知的阶梯：
+ *
+ *   structural  结构面 —— TabBar、设置分组卡：最大最重，浅 56% / 深 14%
+ *   interactive 交互面 —— 输入框等跟随焦点的面：浅 44% / 深 8%（沿用原配方）
+ *   ephemeral   临时面 —— 图集网格容器、日志开关行：浅 32% / 深 5%
+ *
+ * 消费方按语义取档，不要跨档复用；迁移期的旧引用走 GlassTint* 别名（= 交互面）。
  */
-val GlassTintDark = Color(0x14FFFFFF)        // 8% 白：深色主题下的玻璃底
-val GlassEdgeDark = Color(0x24FFFFFF)        // 14% 白：玻璃边缘
-val GlassTopDark = Color(0x33FFFFFF)         // 20% 白：顶部内高光
+val BgGlassStructuralDark = Color(0x24FFFFFF)   // 14% 白：深色结构面
+val BgGlassStructuralLight = Color(0x8FFFFFFF)  // 56% 白：浅色结构面
+val BgGlassInteractiveDark = Color(0x14FFFFFF)  // 8% 白：深色交互面（原配方）
+val BgGlassInteractiveLight = Color(0x70FFFFFF) // 44% 白：浅色交互面（原配方）
+val BgGlassEphemeralDark = Color(0x0DFFFFFF)    // 5% 白：深色临时面
+val BgGlassEphemeralLight = Color(0x52FFFFFF)   // 32% 白：浅色临时面
 
-val GlassTintLight = Color(0x70FFFFFF)       // 44% 白：浅色主题下玻璃更实（浅底透色难）
+/**
+ * 壁纸 Mood 模式的玻璃底：壁纸开启 = busy 背景，光斑与壁纸纹理会透过玻璃
+ * 吃掉其上文字的对比度。§12「heavier materials over busy content」——
+ * 整体升到结构面档位；Theme 在 wallpaperMood 生效时用它替换 glass 槽位。
+ */
+val BgGlassMoodDark = BgGlassStructuralDark
+val BgGlassMoodLight = BgGlassStructuralLight
+
+val GlassEdgeDark = Color(0x24FFFFFF)        // 14% 白：玻璃边线（深）
+val GlassTopDark = Color(0x33FFFFFF)         // 20% 白：仅供 Haze tint 残留引用，不再作为「层」绘制
+
 /**
  * 浅色主题的玻璃描边用**极淡的暗边**，不是白边。
  * 浅色玻璃叠在米色底上，白描边只会变成一条白线（用户看到的「小白条」就是它）；
  * 而一点点暗边才能把玻璃从背景里分离出来 —— iOS 浅色毛玻璃就是这么做的。
  */
 val GlassEdgeLight = Color(0x14000000)       // 8% 黑
-val GlassTopLight = Color(0x33FFFFFF)        // 20% 白高光（纯白会在浅色顶栏上糊成一块白板）
+val GlassTopLight = Color(0x33FFFFFF)        // 20% 白（纯白会在浅色顶栏上糊成一块白板）
+
+/* 旧名别名（迁移期兼容；新代码请按 结构 / 交互 / 临时 三档取用）。 */
+@Deprecated("改用 BgGlassInteractiveDark", ReplaceWith("BgGlassInteractiveDark"))
+val GlassTintDark = BgGlassInteractiveDark
+
+@Deprecated("改用 BgGlassInteractiveLight", ReplaceWith("BgGlassInteractiveLight"))
+val GlassTintLight = BgGlassInteractiveLight
+
+/* ══════════ 玻璃叠层上的中性文字 alpha 档位 ══════════
+ * 未选中导航这类「低强调但必须可读」的文字不允许现场抄 alpha：
+ * 46% 在深色玻璃上混色后只有 4.12:1，浅色玻璃上 2.97:1，双双不达 AA。
+ * 以下档位按最差玻璃底实测达标后定死（深色含光斑 #432F25 / 浅色 #F8F6F4）。
+ * 优先消费 Theme.kt 的 BgColors.inkInactive（已按主题实现好），这里给
+ * 必须直接操作 alpha 的场景兜底。
+ */
+/** 深色：ink 提到 58% —— 混色后对光斑玻璃 4.79:1、对普通玻璃 5.72:1。 */
+const val BgInkAlphaInactiveDark = 0.58f
+
+/** 浅色：ink 提到 63% —— 混色后对浅玻璃 5.04:1。浅色首选 ink2 实色（5.11:1）。 */
+const val BgInkAlphaInactiveLight = 0.63f
 
 /** 页面背景的柔光斑颜色（深色主题）。极低不透明度，只给色温。 */
 val GlowWarmDark = Color(0x2EC4652B)         // 18% 暖橙

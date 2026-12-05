@@ -1,7 +1,7 @@
 package com.knightlsy.douyin.ui.components
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -10,7 +10,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
@@ -119,14 +118,29 @@ fun BgProgressLine(
    ═══════════════════════════════════════════════════════ */
 
 /**
+ * 勾选框的临界阻尼弹簧（apple-design §4：勾选是点击触发、没有动量，默认不过冲）。
+ * theme 层 checkSpring 默认 0.50 过冲档修正前，在调用处覆盖为 1f。
+ */
+private val CheckCornerSpec = BgMotion.liquidSpring<Dp>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = Spring.StiffnessMedium,
+)
+private val CheckScaleSpec = BgMotion.liquidSpring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = Spring.StiffnessMedium,
+)
+
+/**
  * 方角勾选框（选中时方→圆）。
  *
  * Material 的 Checkbox 是 18dp 圆角 + 40dp 触摸区。这里视觉 17dp 方角，
  * 但外层用 44dp 的透明触摸区包住 —— 视觉不变，可点面积达标。
  *
  * 动效（规范 ⑤）：圆角 9dp→50%（方形变圆）、背景 透明→强调绿、
- * 勾号 scale(0)→scale(1) 用最强过冲（dampingRatio 0.50）——
- * 面积小，弹得不够明显等于没有动效。
+ * 勾号 scale(0)→scale(1)，全部临界阻尼（apple-design §4：点击无动量，
+ * 过冲属于装饰性弹跳；theme 层修正 checkSpring 默认档前的调用处覆盖）。
+ *
+ * 按下反馈走 [Modifier.pressable]（pointer-down 即缩放，不裸 clickable）。
  *
  * @param overlay true 表示叠在图片上（需要半透明白边，否则深色图上会消失）
  */
@@ -143,13 +157,13 @@ fun BgCheckBox(
     // （即 50% 圆），所以选中目标取 9dp、非选中保持现行方角 r1，视觉即「方形变圆」
     val corner by animateDpAsState(
         targetValue = if (checked) BgMotion.CHECK_CORNER_ROUND else BgRadius.r1,
-        animationSpec = BgMotion.checkSpring(),
+        animationSpec = CheckCornerSpec,
         label = "bgCheckCorner",
     )
-    // 勾号 scale(0)→scale(1)，强过冲。remember 捕获初值：首帧已选中的不播「弹出」
+    // 勾号 scale(0)→scale(1)。remember 捕获初值：首帧已选中的不播「弹出」
     val checkScale = remember { Animatable(if (checked) 1f else 0f) }
     LaunchedEffect(checked) {
-        checkScale.animateTo(if (checked) 1f else 0f, BgMotion.checkSpring())
+        checkScale.animateTo(if (checked) 1f else 0f, CheckScaleSpec)
     }
     // 颜色补间走 CHECK_MS，和形变同步起落，避免「形状到了颜色还没到」的生硬切换。
     // 选中底色按色彩语义用强调绿（选中），不再借用主 CTA 的橙 —— 一色一义
@@ -175,15 +189,9 @@ fun BgCheckBox(
     Box(
         modifier
             .size(44.dp)
-            .then(
-                if (enabled) {
-                    Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onToggle,
-                    )
-                } else Modifier
-            )
+            // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现；
+            // disabled 由 pressable 的 enabled 直接关掉点击
+            .pressable(onClick = onToggle, enabled = enabled)
             .alpha(if (enabled) 1f else 0.45f),
         contentAlignment = Alignment.Center,
     ) {
@@ -223,28 +231,13 @@ fun BgCheckBox(
    按钮
    ═══════════════════════════════════════════════════════ */
 
-/**
- * 按压缩放的共享实现（规范 ④）。
- *
- * 按下 160ms tween 直压到 0.972（快、无迟滞），松手 spring 回弹带轻微过冲
- * —— 「按下快、松手慢」才有按进软胶的手感。
- *
- * 返回 Animatable 而不是 Float：缩放值留给 graphicsLayer 在 draw 阶段读，
- * 压按全程不触发每帧重组。
- */
-@Composable
-private fun rememberPressScale(interactionSource: InteractionSource): Animatable<Float, AnimationVector1D> {
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale = remember { Animatable(1f) }
-    LaunchedEffect(pressed) {
-        if (pressed) {
-            scale.animateTo(BgMotion.BUTTON_PRESS_SCALE, BgMotion.pressInSpec())
-        } else {
-            scale.animateTo(1f, BgMotion.pressOutSpec())
-        }
-    }
-    return scale
-}
+// 按压缩放走共享实现 BgInteraction.rememberPressScale（本文件原来的私有副本已删）：
+// 同一曲线、同一交互源消费方式，且自带 reduced-motion 直达终值的适配。
+// 按下 160ms tween 直压到 0.972（快、无迟滞），松手 spring 回弹
+// ——「按下快、松手慢」才有按进软胶的手感。
+//
+// 注意：返回 Animatable 而不是 Float —— 缩放值留给 graphicsLayer 在 draw
+// 阶段读，压按全程不触发每帧重组。
 
 /**
  * 内阴影：沿圆角边框向内描一圈半透明黑。
@@ -394,13 +387,15 @@ fun BgGhostButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    height: Dp = 42.dp,
+    // 触控目标下限（apple-design §10 / BgMotion.TOUCH_HEIGHT_MIN）：42dp 差 2dp 不达标
+    height: Dp = BgMotion.TOUCH_HEIGHT_MIN,
     color: Color = LocalBgColors.current.ink2,
 ) {
     val c = LocalBgColors.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val scale = rememberPressScale(interactionSource)
+    // 共享按压缩放实现（BgInteraction），自带 reduced-motion 适配
+    val scale = rememberPressScale(interactionSource, BgMotion.BUTTON_PRESS_SCALE)
     val shadowAlpha by animateFloatAsState(
         targetValue = if (pressed) BgMotion.BUTTON_SHADOW_PRESSED else BgMotion.BUTTON_SHADOW_REST,
         animationSpec = BgMotion.pressInSpec(),
@@ -468,11 +463,8 @@ fun BgWarn(
             .fillMaxWidth()
             .then(
                 if (onAction != null) {
-                    Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onAction,
-                    )
+                    // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现
+                    Modifier.pressable(onClick = onAction)
                 } else Modifier
             )
             .padding(vertical = 10.dp)
@@ -519,13 +511,17 @@ fun BgWarn(
 
 /**
  * 一切小标签的统一样式入口。调用方负责 .uppercase()。
+ *
+ * [size] 是 Float（sp），不做 Int 截断 —— 之前 `size: Int = 9.5f.toInt()`
+ * 把设计值 9.5sp 在编译期静默砍成 9sp，参数与实际渲染对不上（apple-design §16 Craft：
+ * 每个值都应是能自我辩护的刻意选择）。
  */
 @Composable
 fun BgMonoLabel(
     text: String,
     modifier: Modifier = Modifier,
     color: Color = LocalBgColors.current.ink3,
-    size: Int = 9.5f.toInt(),
+    size: Float = 9.5f,
     tracking: Float = 1.6f,
 ) {
     Text(
