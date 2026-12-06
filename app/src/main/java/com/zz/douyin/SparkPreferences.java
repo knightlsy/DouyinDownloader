@@ -75,6 +75,15 @@ public final class SparkPreferences {
      */
     public static final String KEY_DIAG = "diag";
 
+    /**
+     * 只刷新、不发送的请求时间戳。
+     *
+     * 「立即续一次」和「刷新状态」是两件事：前者会真的发私信，后者只想看看
+     * 现在能读到什么。如果两者共用一个标记，用户点「刷新状态」时会意外把消息
+     * 发出去 —— 那是最不能接受的一种 bug。
+     */
+    public static final String KEY_FORCE_REFRESH_AT = "force_refresh_at";
+
     /** 手动触发请求的有效期：超过这个时间的请求作废，避免上次没跑成的请求一直滞留。 */
     private static final long FORCE_RUN_TTL_MS = 5 * 60 * 1000L;
 
@@ -327,6 +336,29 @@ public final class SparkPreferences {
     /** 读诊断结果。没跑过时返回空串。 */
     public static String readDiag(SharedPreferences prefs) {
         return str(prefs, KEY_DIAG, "");
+    }
+
+    /** 是否有待处理的「只刷新」请求。时效同样是 5 分钟。 */
+    public static boolean hasPendingRefresh(SharedPreferences prefs) {
+        if (prefs == null) {
+            return false;
+        }
+        try {
+            long at = prefs.getLong(KEY_FORCE_REFRESH_AT, 0L);
+            return at > 0L && System.currentTimeMillis() - at < FORCE_RUN_TTL_MS;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static void consumeRefresh(SharedPreferences prefs) {
+        if (prefs == null) {
+            return;
+        }
+        try {
+            prefs.edit().remove(KEY_FORCE_REFRESH_AT).apply();
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 消费掉手动触发请求，避免同一请求被执行两次。 */

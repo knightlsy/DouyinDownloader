@@ -76,6 +76,34 @@ public final class SparkRunner {
 
     private static volatile long lastAutoCheckAt = 0L;
 
+    /** 诊断写入的节流时间。诊断本身要跑五层反射 + 拷一次会话列表，不宜每次切页都做。 */
+    private static final long DIAG_INTERVAL_MS = 30_000L;
+
+    private static volatile long lastDiagAt = 0L;
+
+    /** 立刻写一次诊断。 */
+    private static void writeDiagNow(ClassLoader loader) {
+        if (loader == null) {
+            return;
+        }
+        try {
+            SparkPreferences.writeDiag(modulePrefs, SparkImBridge.diagnose(loader));
+            lastDiagAt = System.currentTimeMillis();
+        } catch (Throwable t) {
+            Log.w(TAG, "写诊断失败: " + t);
+        }
+    }
+
+    /** 带节流的诊断写入。 */
+    private static void maybeWriteDiag() {
+        long now = System.currentTimeMillis();
+        if (now - lastDiagAt < DIAG_INTERVAL_MS) {
+            return;
+        }
+        lastDiagAt = now;
+        writeDiagNow(hostLoader);
+    }
+
     private SparkRunner() {
     }
 
@@ -94,6 +122,15 @@ public final class SparkRunner {
         hostLoader = loader;
         modulePrefs = prefs;
 
+        /* 装完立刻写一次诊断。
+         *
+         * 这是「hook 确实活过」的唯一证据。之前只在真正跑一轮时才写诊断，而那一轮
+         * 要同时满足总开关 + 「打开抖音时自动续」+ 允许时段 —— 条件不满足时
+         * App 那边只能看到一片空白，完全分不清「模块没生效」和「生效了但读不到数据」。
+         * 用户截图里那句「还没有读到会话」就是这么来的，等于什么都没告诉他。
+         */
+        writeDiagNow(loader);
+
         Method onResume = Activity.class.getDeclaredMethod("onResume");
         module.hook(onResume)
                 .setId("douyin-spark-on-resume")
@@ -104,6 +141,9 @@ public final class SparkRunner {
                         Activity activity = (Activity) chain.getThisObject();
                         if (activity != null) {
                             appContext = activity.getApplicationContext();
+                            // 每次页面恢复都顺手刷新诊断（带节流）：App 看到的应该是
+                            // 「此刻能读到什么」，而不是 install 那一刻的旧快照
+                            maybeWriteDiag();
                             maybeAutoRun();
                         }
                     } catch (Throwable t) {
@@ -132,6 +172,20 @@ public final class SparkRunner {
          * 也不受下面的 60 秒节流限制：手动触发是显式动作，每一次点击都该有回应。
          */
         boolean forced = SparkPreferences.hasPendingForceRun(modulePrefs);
+        boolean refreshOnly = SparkPreferences.hasPendingRefresh(modulePrefs);
+
+        /* 「只刷新」不受开关限制，也不节流。
+         *
+         * 它不发任何消息，只是让 hook 去读一遍会话再把快照交回来 —— 用户点
+         * 「刷新状态」就是想知道「现在能不能读到、读到什么」，如果这时候因为
+         * 某个开关没开就什么都不做，点了等于没点。
+         */
+        if (refreshOnly) {
+            SparkPreferences.consumeRefresh(modulePrefs);
+            dispatchRefresh();
+            return;
+        }
+
         if (!forced && now - lastAutoCheckAt < AUTO_CHECK_INTERVAL_MS) {
             return;
         }
@@ -201,7 +255,7 @@ public final class SparkRunner {
         }
         Thread worker = new Thread(() -> {
             try {
-                execute(ctx, loader, config, auto);
+                execute(ctx, loader, config, auto, false);
             } catch (Throwable t) {
                 Log.e(TAG, "执行失败: " + t, t);
             } finally {
@@ -213,12 +267,44 @@ public final class SparkRunner {
         return true;
     }
 
+    /**
+     * 只刷新：读一遍会话、发快照、回报命中数，不发任何消息。
+     *
+     * 和「立即续一次」走同一条读取链路（含重试与诊断），区别只在发送前返回。
+     * 这样「刷新状态」看到的会话列表和真正续的时候完全一致 —— 如果两条链路
+     * 各自读一遍，用户会遇到「刷新看到 5 个待续，点续却发了 3 条」这种差异。
+     */
+    private static void dispatchRefresh() {
+        final Context ctx = appContext;
+        final ClassLoader loader = hostLoader;
+        if (ctx == null || loader == null) {
+            Log.w(TAG, "上下文或 ClassLoader 还没就绪，无法刷新");
+            return;
+        }
+        if (!RUNNING.compareAndSet(false, true)) {
+            Log.i(TAG, "已有一轮在执行，本次刷新跳过");
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                execute(ctx, loader, SparkPreferences.read(modulePrefs), false, true);
+            } catch (Throwable t) {
+                Log.e(TAG, "刷新失败: " + t, t);
+            } finally {
+                RUNNING.set(false);
+            }
+        }, "douyin-spark-refresh");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     /** 真正的一轮执行。 */
     private static void execute(
             Context ctx,
             ClassLoader loader,
             SparkPreferences.Config config,
-            boolean auto) {
+            boolean auto,
+            boolean refreshOnly) {
 
         /* ── 1. 快照（带重试）──
          *
@@ -264,6 +350,18 @@ public final class SparkRunner {
         // ── 2. 选人 ──
         List<Session> candidates = pick(sessions, config);
         Log.i(TAG, "扫描 " + sessions.size() + "，命中 " + candidates.size());
+
+        if (refreshOnly) {
+            /* 只读不发。
+             *
+             * 快照已经发回去了，这里再回一个「扫到多少、命中多少」，让 App 上
+             * 能显示「读到 N 个会话、其中 M 个待续」。用户点「刷新状态」要的就是
+             * 这个信息 —— 顺便还验证了规则有没有按预期命中，而一条消息都不发。
+             */
+            SparkEvents.publishResult(ctx, sessions.size(), candidates.size(), 0, 0, false, "");
+            Log.i(TAG, "刷新完成：会话 " + sessions.size() + "，命中 " + candidates.size() + "（未发送）");
+            return;
+        }
 
         if (candidates.isEmpty()) {
             SparkEvents.publishResult(ctx, sessions.size(), 0, 0, 0, false, "");

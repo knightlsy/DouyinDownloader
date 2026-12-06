@@ -67,7 +67,18 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * 改那边记得同步这里。
  */
 private fun describeDiag(raw: String): Pair<String, String>? {
-    if (raw.isBlank()) return null
+    /* 诊断是空的 —— 这是最要紧的一种情况，必须说清楚。
+     *
+     * hook 装好的那一刻就会写一次诊断，所以只要模块真的跑起来了，这里就不可能
+     * 是空的。空只意味着一件事：模块根本没跑到抖音进程里。
+     *
+     * 之前这种情况显示的是「还没有读到会话」，用户看不出区别，只能反复试。
+     */
+    if (raw.isBlank()) {
+        return "还没收到抖音那边的回应" to
+            "说明模块这一侧没跑起来。检查 LSPosed 里本模块是否启用、作用域是否勾了抖音，" +
+            "然后从最近任务里把抖音划掉再打开一次。"
+    }
     return try {
         val o = org.json.JSONObject(raw)
         when {
@@ -90,6 +101,22 @@ private fun describeDiag(raw: String): Pair<String, String>? {
         null
     }
 }
+
+
+/**
+ * 把抖音拉到前台。
+ *
+ * hook 只在 Activity.onResume 里检查请求标记，所以光写标记不够，得真的把抖音
+ * 叫起来一次 —— 否则用户点完按钮什么都没发生，还以为功能坏了。
+ */
+private fun launchDouyin(context: android.content.Context): Boolean = runCatching {
+    context.packageManager
+        .getLaunchIntentForPackage(DOUYIN_PACKAGE)
+        ?.let { intent ->
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } ?: false
+}.getOrDefault(false)
 
 /** 抖音包名。拉起前台、判断是否安装都用它。 */
 private const val DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
@@ -236,16 +263,7 @@ fun SparkScreen() {
                                 Toast.LENGTH_SHORT,
                             ).show()
                         } else {
-                            val launched = runCatching {
-                                context.packageManager
-                                    .getLaunchIntentForPackage(DOUYIN_PACKAGE)
-                                    ?.let { intent ->
-                                        context.startActivity(
-                                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
-                                        true
-                                    } ?: false
-                            }.getOrDefault(false)
+                            val launched = launchDouyin(context)
                             Toast.makeText(
                                 context,
                                 if (launched) "已拉起抖音，几秒后点「刷新状态」看结果"
@@ -260,7 +278,30 @@ fun SparkScreen() {
                 )
                 BgGhostButton(
                     text = "刷新状态",
-                    onClick = { refreshed++ },
+                    onClick = {
+                        /* 只读不发。
+                         *
+                         * 原来这里只做 refreshed++（重读本地盘）—— 点了等于没点，
+                         * 因为盘上的快照本来就还是旧的那份。真正的刷新必须让抖音
+                         * 进程里的 hook 重新去读一遍会话。
+                         */
+                        if (!SparkConfigStore.forceRefresh()) {
+                            Toast.makeText(
+                                context,
+                                "LSPosed 未连接，刷新请求没写进去",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            val launched = launchDouyin(context)
+                            Toast.makeText(
+                                context,
+                                if (launched) "已通知抖音重新读取，几秒后再点一次看结果"
+                                else "没找到抖音，请先手动打开一次再刷新",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        refreshed++
+                    },
                 )
             }
         }

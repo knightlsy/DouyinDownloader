@@ -159,6 +159,23 @@ object SparkConfigStore {
         }
     }
 
+    /**
+     * 请求 hook 只读一遍、不发消息。
+     *
+     * 和 [forceRun] 是两件事：那个会真的发私信，这个只看。分两个标记是为了
+     * 避免「想刷新一下」变成「意外把消息发了」。
+     */
+    fun forceRefresh(): Boolean {
+        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return false
+        return try {
+            prefs.edit()
+                .putLong(SparkPreferences.KEY_FORCE_REFRESH_AT, System.currentTimeMillis())
+                .commit()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /** 最近一次自动执行日期。由 hook 侧写，UI 只读来显示「今天已跑过」。 */
     fun lastRunDay(): String {
         val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return ""
