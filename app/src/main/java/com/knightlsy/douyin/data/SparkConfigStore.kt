@@ -176,6 +176,27 @@ object SparkConfigStore {
         }
     }
 
+    /**
+     * 只续用户勾选的这些人。
+     *
+     * 写两个东西：一次性名单 + 立即执行标记。名单是一次性的（hook 取走即清空），
+     * 不会影响以后的自动执行。
+     *
+     * @return false 表示 LSPosed 未连接
+     */
+    fun requestRenewSelected(ids: Collection<String>): Boolean {
+        if (ids.isEmpty()) return false
+        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return false
+        return try {
+            prefs.edit()
+                .putString(SparkPreferences.KEY_SELECTED_IDS, ids.joinToString(","))
+                .putLong(SparkPreferences.KEY_FORCE_RUN_AT, System.currentTimeMillis())
+                .commit()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /** 最近一次自动执行日期。由 hook 侧写，UI 只读来显示「今天已跑过」。 */
     fun lastRunDay(): String {
         val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return ""

@@ -84,6 +84,18 @@ public final class SparkPreferences {
      */
     public static final String KEY_FORCE_REFRESH_AT = "force_refresh_at";
 
+    /**
+     * 用户手选的会话 ID 名单（逗号分隔）。
+     *
+     * 和 forced_renew 的区别：forced_renew 是**持久的**规则配置（「这个人以后每次都要续」），
+     * 这个是**一次性的**执行指令（「这次就续这些人」）。写完被 hook 消费掉即清空，
+     * 不会影响下一轮自动执行。
+     *
+     * 用户勾了谁就发谁：无视状态门槛、无视群聊限制、也无视 forced_skip ——
+     * 他已经在列表上明确点了这个人，那就是他的意图。
+     */
+    public static final String KEY_SELECTED_IDS = "selected_ids";
+
     /** 手动触发请求的有效期：超过这个时间的请求作废，避免上次没跑成的请求一直滞留。 */
     private static final long FORCE_RUN_TTL_MS = 5 * 60 * 1000L;
 
@@ -358,6 +370,25 @@ public final class SparkPreferences {
         try {
             prefs.edit().remove(KEY_FORCE_REFRESH_AT).apply();
         } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 取走并清空一次性选定名单。
+     *
+     * 「取走即清空」是必须的：如果留着，下一次自动执行也会只发这些人，
+     * 用户会以为自动续坏了。它是执行指令不是配置。
+     */
+    public static List<String> consumeSelectedIds(SharedPreferences prefs) {
+        if (prefs == null) {
+            return new ArrayList<>();
+        }
+        try {
+            String raw = prefs.getString(KEY_SELECTED_IDS, "");
+            prefs.edit().remove(KEY_SELECTED_IDS).apply();
+            return splitIds(raw);
+        } catch (Throwable t) {
+            return new ArrayList<>();
         }
     }
 

@@ -174,6 +174,11 @@ fun SparkScreen() {
     var results by remember { mutableStateOf<List<SparkRepository.RunResult>>(emptyList()) }
     var refreshed by remember { mutableIntStateOf(0) }
 
+    /* 本次勾选的会话。只存在内存里 —— 这是「这一次要续谁」的临时选择，
+     * 不是持久配置。重新进页面就该重新挑，不该记住上次勾了谁。
+     */
+    var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
     // 每次刷新都重读盘：hook 可能在上次进入页面后更新过快照
     androidx.compose.runtime.LaunchedEffect(refreshed) {
         sessions = SparkRepository.loadSessions(context)
@@ -247,33 +252,48 @@ fun SparkScreen() {
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 BgPrimaryButton(
-                    text = "立即续一次",
+                    // 勾了人就只发这些人；没勾才回落到规则
+                    text = if (pickedIds.isEmpty()) "按规则续全部"
+                    else "续选中的 ${pickedIds.size} 个",
                     onClick = {
-                        /* 手动触发的完整链路：
-                         *   写标记 → 拉起抖音 → 抖音 onResume → hook 看到标记 → 跑一轮
+                        /* 两条路：
+                         *   勾了人 → 只续勾选的（一次性名单，发完即清）
+                         *   没勾   → 按规则续全部（回到原来的自动逻辑）
                          *
-                         * 为什么要拉起抖音：hook 只在 Activity.onResume 里检查请求，
-                         * App 无法直接命令抖音进程执行（那需要 exported 广播，
-                         * 等于把「能触发发私信」暴露给所有应用）。
+                         * 勾选路径优先，因为「挑了人」是更明确的意图。
                          */
-                        if (!SparkConfigStore.forceRun()) {
+                        val picked = pickedIds
+                        val accepted = if (picked.isNotEmpty()) {
+                            SparkConfigStore.requestRenewSelected(picked)
+                        } else {
+                            SparkConfigStore.forceRun()
+                        }
+                        if (!accepted) {
                             Toast.makeText(
                                 context,
                                 "LSPosed 未连接，请求没写进去",
                                 Toast.LENGTH_SHORT,
                             ).show()
                         } else {
+                            if (picked.isNotEmpty()) {
+                                // 发完就清空：名单是一次性的，不清会一直挂着
+                                pickedIds = emptySet()
+                            }
                             val launched = launchDouyin(context)
                             Toast.makeText(
                                 context,
-                                if (launched) "已拉起抖音，几秒后点「刷新状态」看结果"
-                                else "没找到抖音，请手动打开一次",
+                                when {
+                                    !launched -> "没找到抖音，请手动打开一次"
+                                    picked.isNotEmpty() -> "已开始续你选的 ${picked.size} 个，完成后点「刷新状态」看结果"
+                                    else -> "已拉起抖音，几秒后点「刷新状态」看结果"
+                                },
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
                         refreshed++
                     },
-                    enabled = cfg?.enabled == true && available,
+                    // 勾了人就不看总开关 —— 那是一次性动作，不该被「自动续」的开关拦住
+                    enabled = available && (pickedIds.isNotEmpty() || cfg?.enabled == true),
                     modifier = Modifier.weight(1f),
                 )
                 BgGhostButton(
@@ -341,6 +361,10 @@ fun SparkScreen() {
                     val conf = cfg
                     SessionRow(
                         session = s,
+                        checked = s.id in pickedIds,
+                        onCheck = { want ->
+                            pickedIds = if (want) pickedIds + s.id else pickedIds - s.id
+                        },
                         forceState = state,
                         onCycle = if (conf == null) null else {
                             { persist(cycleForce(conf, s.id, renewIds, skipIds)) }
@@ -402,6 +426,8 @@ private fun StatCell(label: String, value: String, color: androidx.compose.ui.gr
 @Composable
 private fun SessionRow(
     session: SparkRepository.Session,
+    checked: Boolean,
+    onCheck: (Boolean) -> Unit,
     forceState: ForceState,
     onCycle: (() -> Unit)?,
 ) {
@@ -419,6 +445,11 @@ private fun SessionRow(
             .padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        /* 勾选框放行首：这才是这个页面的主交互 —— 用户要的是「挑人」，
+         * 而不是「配一批规则然后让它自己发」。
+         */
+        BgCheckBox(checked = checked, onToggle = { onCheck(!checked) })
+        Spacer(Modifier.width(4.dp))
         Text(
             session.name,
             fontSize = 13.sp,

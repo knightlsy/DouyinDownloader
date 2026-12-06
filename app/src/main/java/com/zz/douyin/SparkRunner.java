@@ -14,6 +14,8 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -186,6 +188,18 @@ public final class SparkRunner {
             return;
         }
 
+        /* 用户手选的名单优先级最高。
+         *
+         * 同样是「取走即清空」：留着的话下一轮自动执行也会只发这些人。
+         * 手选不受开关、时段、节流限制 —— 用户在列表上一个个勾完再点按钮，
+         * 那一刻的意思就是「现在，就这些人」。
+         */
+        List<String> selected = SparkPreferences.consumeSelectedIds(modulePrefs);
+        if (!selected.isEmpty()) {
+            dispatchSelected(SparkPreferences.read(modulePrefs), selected);
+            return;
+        }
+
         if (!forced && now - lastAutoCheckAt < AUTO_CHECK_INTERVAL_MS) {
             return;
         }
@@ -255,7 +269,7 @@ public final class SparkRunner {
         }
         Thread worker = new Thread(() -> {
             try {
-                execute(ctx, loader, config, auto, false);
+                execute(ctx, loader, config, auto, false, null);
             } catch (Throwable t) {
                 Log.e(TAG, "执行失败: " + t, t);
             } finally {
@@ -287,7 +301,7 @@ public final class SparkRunner {
         }
         Thread worker = new Thread(() -> {
             try {
-                execute(ctx, loader, SparkPreferences.read(modulePrefs), false, true);
+                execute(ctx, loader, SparkPreferences.read(modulePrefs), false, true, null);
             } catch (Throwable t) {
                 Log.e(TAG, "刷新失败: " + t, t);
             } finally {
@@ -298,13 +312,45 @@ public final class SparkRunner {
         worker.start();
     }
 
+    /**
+     * 按用户手选的名单执行一轮。
+     *
+     * 和自动轮的区别：不写「今日已跑」账本（用户手点的一次不该顶掉当天的自动续），
+     * 也不受开关和时段限制。
+     */
+    private static void dispatchSelected(final SparkPreferences.Config config,
+                                         final List<String> selected) {
+        final Context ctx = appContext;
+        final ClassLoader loader = hostLoader;
+        if (ctx == null || loader == null) {
+            Log.w(TAG, "上下文或 ClassLoader 还没就绪");
+            return;
+        }
+        if (!RUNNING.compareAndSet(false, true)) {
+            Log.i(TAG, "已有一轮在执行，本次手选跳过");
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                execute(ctx, loader, config, false, false, selected);
+            } catch (Throwable t) {
+                Log.e(TAG, "手选执行失败: " + t, t);
+            } finally {
+                RUNNING.set(false);
+            }
+        }, "douyin-spark-selected");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     /** 真正的一轮执行。 */
     private static void execute(
             Context ctx,
             ClassLoader loader,
             SparkPreferences.Config config,
             boolean auto,
-            boolean refreshOnly) {
+            boolean refreshOnly,
+            List<String> selected) {
 
         /* ── 1. 快照（带重试）──
          *
@@ -348,8 +394,13 @@ public final class SparkRunner {
         }
 
         // ── 2. 选人 ──
-        List<Session> candidates = pick(sessions, config);
-        Log.i(TAG, "扫描 " + sessions.size() + "，命中 " + candidates.size());
+        // 用户手选过就只发他勾的；没选过才按规则挑
+        boolean handPicked = selected != null && !selected.isEmpty();
+        List<Session> candidates = handPicked
+                ? pickSelected(sessions, selected)
+                : pick(sessions, config);
+        Log.i(TAG, "扫描 " + sessions.size() + "，命中 " + candidates.size()
+                + (handPicked ? "（手选）" : "（规则）"));
 
         if (refreshOnly) {
             /* 只读不发。
@@ -438,6 +489,26 @@ public final class SparkRunner {
      * 「固定发」是用户点名要续的，**无视状态和天数门槛** —— 用户既然点名了，
      * 说明他知道自己在做什么（比如某个会话火花已经断了但想重燃）。
      */
+    /**
+     * 按用户手选的名单挑人。
+     *
+     * 完全无视规则：不看状态门槛、不看群聊开关、也不看 forced_skip。
+     * 用户在列表上明确点了这个人，就是他要发 —— 再被规则拦回去等于点了没反应。
+     *
+     * 顺带解决了一个体验问题：跨天后会话的 state 会变（比如从「待发」变成
+     * 「无火花」），如果还按状态过滤，用户昨晚勾的人第二天可能一个都发不出去。
+     */
+    private static List<Session> pickSelected(List<Session> all, List<String> selected) {
+        Set<String> wanted = new HashSet<>(selected);
+        List<Session> out = new ArrayList<>();
+        for (Session s : all) {
+            if (wanted.contains(s.id)) {
+                out.add(s);
+            }
+        }
+        return out;
+    }
+
     private static List<Session> pick(List<Session> all, SparkPreferences.Config config) {
         List<Session> out = new ArrayList<>();
         for (Session s : all) {
