@@ -60,6 +60,17 @@ public final class SparkRunner {
     private static volatile ClassLoader hostLoader;
     private static volatile SharedPreferences modulePrefs;
 
+    /** 读不到会话时的最大重试次数。 */
+    private static final int MAX_READ_ATTEMPTS = 3;
+
+    /**
+     * 每次重试前等多久（毫秒）。
+     *
+     * 递增而不是固定间隔：IM 模块的初始化往往要几秒到几十秒（取决于用户
+     * 多快点到消息页），等太短等于白试，等太久用户以为功能卡死。
+     */
+    private static final long[] READ_RETRY_DELAYS_MS = {5_000L, 15_000L, 45_000L};
+
     /** 距上次自动检查的最小间隔（毫秒）。避免用户频繁切页时反复拉会话列表。 */
     private static final long AUTO_CHECK_INTERVAL_MS = 60_000L;
 
@@ -209,15 +220,44 @@ public final class SparkRunner {
             SparkPreferences.Config config,
             boolean auto) {
 
-        // ── 1. 快照 ──
-        String snapshotJson = SparkImBridge.buildSnapshot(loader);
+        /* ── 1. 快照（带重试）──
+         *
+         * 抖音的 IM 模块不是一打开 App 就就绪的：要等它拉起会话列表（用户进「消息」页
+         * 是最典型的触发）。而我在 onResume 就检查，那时候读到的往往是空。
+         *
+         * 所以读不到就等一会儿再读，而不是当场判定「没数据」。三次重试总计约 65 秒，
+         * 覆盖用户「打开抖音 → 划两下 → 点开消息」这段最常见的动作。
+         *
+         * 每一轮都把诊断写进远程偏好：万一三次都失败，App 那边能看到卡在第几环
+         * （未登录 / SDK 类找不到 / client 为空 / model 为空 / 列表为空），
+         * 而不是只看到一片空白。
+         */
+        String snapshotJson = "";
+        List<Session> sessions = new ArrayList<>();
+        for (int attempt = 0; attempt <= MAX_READ_ATTEMPTS; attempt++) {
+            SparkPreferences.writeDiag(modulePrefs, SparkImBridge.diagnose(loader));
+            snapshotJson = SparkImBridge.buildSnapshot(loader);
+            sessions = parseSnapshot(snapshotJson);
+            if (!sessions.isEmpty()) {
+                break;
+            }
+            if (attempt < MAX_READ_ATTEMPTS) {
+                Log.i(TAG, "第 " + (attempt + 1) + " 次读取为空，等待后重试");
+                try {
+                    Thread.sleep(READ_RETRY_DELAYS_MS[attempt]);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+
         SparkEvents.publishSnapshot(ctx, snapshotJson);
 
-        List<Session> sessions = parseSnapshot(snapshotJson);
         if (sessions.isEmpty()) {
-            // 读不到会话：可能是宿主还没登录、或者 SDK 结构变了。
-            // 不发结果广播，免得 App 上显示「扫描 0 个」让用户以为规则没生效
-            Log.w(TAG, "快照为空，本轮不执行");
+            // 三次都读不到：写诊断（上面已写），不发结果广播
+            // —— App 上显示「扫描 0 个」会让用户以为规则没生效，实际是没读到数据
+            Log.w(TAG, "重试 " + MAX_READ_ATTEMPTS + " 次后仍无会话，本轮不执行");
             return;
         }
 

@@ -144,6 +144,21 @@ object SparkConfigStore {
         }
     }
 
+    /**
+     * 最近一次读取诊断（hook 侧写的 JSON）。
+     *
+     * hook 跑在抖音进程，它的日志进 logcat，本应用的日志页看不到 ——
+     * 所以「为什么读不到会话」必须由它主动写到这里，UI 才能告诉用户卡在哪。
+     */
+    fun readDiag(): String {
+        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return ""
+        return try {
+            prefs.getString(SparkPreferences.KEY_DIAG, "") ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     /** 最近一次自动执行日期。由 hook 侧写，UI 只读来显示「今天已跑过」。 */
     fun lastRunDay(): String {
         val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return ""

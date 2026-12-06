@@ -59,6 +59,38 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * 因为 App 进程根本拿不到会话列表 —— 那些数据只存在于抖音进程里。
  * 用户点「刷新」时，实际上是把抖音拉起来让它重新读一遍。
  */
+
+/**
+ * 把 hook 写的诊断 JSON 翻译成用户能懂的一句话 + 该怎么办。
+ *
+ * 这些文案对着 [com.zz.douyin.SparkImBridge.diagnose] 的 step 取值，
+ * 改那边记得同步这里。
+ */
+private fun describeDiag(raw: String): Pair<String, String>? {
+    if (raw.isBlank()) return null
+    return try {
+        val o = org.json.JSONObject(raw)
+        when {
+            o.optBoolean("ok", false) && o.optInt("listSize", 0) == 0 ->
+                "连上了，但会话列表是空的" to "如果抖音里明明有私信，可能是当前账号刚登录还没同步，过一会儿再刷新。"
+            o.optBoolean("ok", false) -> null
+            !o.optString("uid", "").isNotEmpty() ->
+                "抖音还没有登录" to "IM 模块未登录时读不到任何会话，先在抖音里登好账号。"
+            o.optString("step") == "sdk_class" ->
+                "找不到 IM 模块入口" to "抖音版本可能变了，这条链路要按当前版本重新对一遍。"
+            o.optString("step") in listOf("sdk_instance", "im_client", "model_service", "conversation_model") ->
+                "IM 模块还没就绪" to "先打开抖音、点进「消息」页看一会儿，再回来点「刷新状态」。"
+            o.optString("step") == "conversation_list" ->
+                "会话列表读不出来" to "在抖音里下拉刷新一次消息列表，再回来刷新。"
+            o.has("error") ->
+                "读取出错" to (o.optString("error") + " —— 在抖音里打开消息页后重试。")
+            else -> "读不到会话" to "先打开抖音并进一次「消息」页，再回来刷新。"
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 /** 抖音包名。拉起前台、判断是否安装都用它。 */
 private const val DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
 
@@ -239,11 +271,18 @@ fun SparkScreen() {
             Spacer(Modifier.height(10.dp))
 
             if (sessions.isEmpty()) {
-                Text(
-                    "还没有读到会话。打开一次抖音，或在上面点「刷新状态」。",
-                    fontSize = 13.sp,
-                    color = c.ink3,
-                )
+                val diag = remember(refreshed) { describeDiag(SparkConfigStore.readDiag()) }
+                if (diag != null) {
+                    Text(diag.first, fontSize = 13.sp, color = c.ink)
+                    Spacer(Modifier.height(4.dp))
+                    Text(diag.second, fontSize = 12.sp, color = c.ink3, lineHeight = 17.sp)
+                } else {
+                    Text(
+                        "还没有读到会话。打开一次抖音、进一次「消息」页，再回来点「刷新状态」。",
+                        fontSize = 13.sp,
+                        color = c.ink3,
+                    )
+                }
             } else {
                 // 需要续的排前面，其余按最近消息时间倒序
                 val ordered = sessions.sortedWith(

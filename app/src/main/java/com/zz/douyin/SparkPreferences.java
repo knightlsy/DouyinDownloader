@@ -66,6 +66,15 @@ public final class SparkPreferences {
      */
     public static final String KEY_FORCE_RUN_AT = "force_run_at";
 
+    /**
+     * 最近一次的读取诊断（JSON）。
+     *
+     * hook 在抖音进程里，它打的日志进 logcat，App 的日志页看不到 ——
+     * 用户那边只剩「没有数据」四个字，什么线索都没有。把诊断写进远程偏好，
+     * App 就能直接显示「卡在第几环」，不用 root 抓 logcat。
+     */
+    public static final String KEY_DIAG = "diag";
+
     /** 手动触发请求的有效期：超过这个时间的请求作废，避免上次没跑成的请求一直滞留。 */
     private static final long FORCE_RUN_TTL_MS = 5 * 60 * 1000L;
 
@@ -302,6 +311,22 @@ public final class SparkPreferences {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /** 写入诊断结果（覆盖）。 */
+    public static void writeDiag(SharedPreferences prefs, String json) {
+        if (prefs == null || json == null) {
+            return;
+        }
+        try {
+            prefs.edit().putString(KEY_DIAG, json).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 读诊断结果。没跑过时返回空串。 */
+    public static String readDiag(SharedPreferences prefs) {
+        return str(prefs, KEY_DIAG, "");
     }
 
     /** 消费掉手动触发请求，避免同一请求被执行两次。 */

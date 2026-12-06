@@ -133,6 +133,119 @@ public final class SparkImBridge {
     }
 
     /**
+     * 逐步诊断：把读取链路每一环的结果都记下来。
+     *
+     * ## 为什么需要它
+     *
+     * 这条链路有五层反射（SDKManager → ImSdkClient → IIMSDkModelService →
+     * ConversationListModel → 会话 List），任何一层断了都只表现为「读不到会话」，
+     * 加上 hook 跑在抖音进程里、日志进的是 logcat 而不是 App 的日志页，
+     * 用户那边看到的是一片空白 —— 完全没法定位。
+     *
+     * 所以把每一环的成败写进远程偏好（App 能直接读），用户在设置页就能看到
+     * 「卡在第几层」，不用 root、不用抓 logcat。
+     *
+     * @return JSON：ok 表示整条链路通；step 是断掉的那一环；其余字段是明细
+     */
+    public static String diagnose(ClassLoader loader) {
+        JSONObject out = new JSONObject();
+        try {
+            // 第 0 环：登录状态。未登录时 IM 必然是空的，这不是 bug
+            String uid = currentUserId(loader);
+            out.put("uid", uid == null ? "" : uid);
+            if (uid == null || uid.isEmpty()) {
+                out.put("ok", false);
+                out.put("step", "login");
+                return out.toString();
+            }
+
+            Class<?> sdkClass = SparkReflect.findClass(CLS_SDK_MANAGER, loader);
+            out.put("sdkClass", sdkClass != null);
+            if (sdkClass == null) {
+                out.put("ok", false);
+                out.put("step", "sdk_class");
+                return out.toString();
+            }
+
+            Object sdk = SparkReflect.singleton(CLS_SDK_MANAGER, loader);
+            out.put("sdkInstance", sdk != null);
+            if (sdk == null) {
+                out.put("ok", false);
+                out.put("step", "sdk_instance");
+                return out.toString();
+            }
+
+            Object client = SparkReflect.call(sdk, "getImSdkClient");
+            out.put("client", client != null);
+            if (client == null) {
+                out.put("ok", false);
+                out.put("step", "im_client");
+                return out.toString();
+            }
+
+            Object service = SparkReflect.call(client, "getIIMSdkModelService");
+            out.put("service", service != null);
+            if (service == null) {
+                out.put("ok", false);
+                out.put("step", "model_service");
+                return out.toString();
+            }
+
+            Object model = SparkReflect.call(service, "getConversationListModel");
+            out.put("model", model != null);
+            if (model == null) {
+                out.put("ok", false);
+                out.put("step", "conversation_model");
+                return out.toString();
+            }
+
+            Object raw = SparkReflect.call(model, "getAllConversationSync");
+            out.put("listIsList", raw instanceof List);
+            out.put("listSize", raw instanceof List ? ((List<?>) raw).size() : -1);
+            if (!(raw instanceof List)) {
+                out.put("ok", false);
+                out.put("step", "conversation_list");
+                return out.toString();
+            }
+
+            out.put("ok", true);
+            out.put("step", "done");
+        } catch (Throwable t) {
+            try {
+                out.put("ok", false);
+                out.put("step", "exception");
+                out.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
+            } catch (Throwable ignored) {
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * 当前登录用户 ID。空串表示未登录。
+     *
+     * 抖音的 IM SDK 在未登录时所有读取都会返回 null —— 这种情况下不是链路坏了，
+     * 而是「还没有人可聊」，UI 应该提示用户先登录而不是报错。
+     */
+    public static String currentUserId(ClassLoader loader) {
+        try {
+            Class<?> proxy = SparkReflect.findClass(
+                    "com.ss.android.ugc.aweme.account.AccountProxyService", loader);
+            if (proxy == null) {
+                return "";
+            }
+            Object service = SparkReflect.callStatic(proxy, "userService", 0);
+            if (service == null) {
+                return "";
+            }
+            Object uid = SparkReflect.call(service, "getCurUserId");
+            return uid instanceof String ? (String) uid : "";
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
      * 构建精简快照，供跨进程广播传给 App。
      *
      * ## 为什么字段名都是缩写
@@ -147,9 +260,11 @@ public final class SparkImBridge {
         JSONArray array = new JSONArray();
         List<Object> conversations = allConversations(loader);
         long nowSec = System.currentTimeMillis() / 1000L;
+        // 自己的 uid：用来从 memberIds 里排除自己，找到「对方」是谁
+        String ownerUid = currentUserId(loader);
         for (Object conv : conversations) {
             try {
-                JSONObject item = snapshotOf(conv, nowSec);
+                JSONObject item = snapshotOf(conv, nowSec, loader, ownerUid);
                 if (item != null) {
                     array.put(item);
                 }
@@ -161,7 +276,28 @@ public final class SparkImBridge {
         return array.toString();
     }
 
-    private static JSONObject snapshotOf(Object conv, long nowSec) {
+    /**
+     * 从会话成员里挑出对方的 uid（个人会话就是「不是我的那个」）。
+     *
+     * 过滤掉空串和 "0"：抖音的 memberIds 里会出现占位值，直接拿去查昵称
+     * 会查到一个空用户或者报错。
+     */
+    private static String peerUidOf(Object conv, String ownerUid) {
+        Object raw = SparkReflect.call(conv, "getMemberIds");
+        if (!(raw instanceof List)) {
+            return "";
+        }
+        for (Object item : (List<?>) raw) {
+            String uid = item == null ? "" : item.toString();
+            if (!uid.isEmpty() && !"0".equals(uid)
+                    && (ownerUid == null || !uid.equals(ownerUid))) {
+                return uid;
+            }
+        }
+        return "";
+    }
+
+    private static JSONObject snapshotOf(Object conv, long nowSec, ClassLoader loader, String ownerUid) {
         String conversationId = str(SparkReflect.call(conv, "getConversationId"));
         if (conversationId.isEmpty()) {
             return null;
@@ -181,9 +317,26 @@ public final class SparkImBridge {
                 name = (String) n;
             }
         }
+        if (name.isEmpty() && !isGroup) {
+            /* 个人会话的昵称不在 coreInfo 里 —— 那个字段只有群聊才有名字。
+             *
+             * 所以要从 memberIds 里挑出「不是自己的那个」uid，再走 IMUserRepository
+             * 查昵称（带缓存，同一个人的第二次查是内存读）。
+             *
+             * 没有这一层的话，列表上只能显示会话 ID 的后六位，用户根本认不出是谁 ——
+             * 「选择给指定的人续」这个功能就无从谈起。
+             */
+            String peerUid = peerUidOf(conv, ownerUid);
+            if (!peerUid.isEmpty()) {
+                String nickname = SparkUserBridge.resolve(loader, peerUid);
+                if (nickname != null && !nickname.isEmpty()) {
+                    name = nickname;
+                }
+            }
+        }
         if (name.isEmpty()) {
-            // 个人会话的昵称不在 coreInfo 里，需要再走 IMUserRepository；
-            // 这里先给一个稳定可读的兜底，避免 UI 上出现一整列空白
+            // 昵称确实查不到（未缓存/对方注销/链路变了）时的兜底：
+            // 给个短 ID 让用户至少能把两个会话区分开，而不是一整列空白
             name = conversationId.length() > 6
                     ? conversationId.substring(conversationId.length() - 6)
                     : conversationId;
