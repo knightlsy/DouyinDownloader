@@ -1,8 +1,9 @@
 package com.knightlsy.douyin.data
 
+import android.content.Context
 import android.content.SharedPreferences
-import com.zz.douyin.FilterPreferences
 import com.zz.douyin.SparkPreferences
+import com.zz.douyin.SparkStore
 import com.zz.douyin.XposedServiceBridge
 
 /**
@@ -126,11 +127,15 @@ object SparkConfigStore {
     }
 
     /**
-     * 请求 hook 立刻跑一轮。
+     * 请求 hook 立刻跑一轮（按规则，不是手选名单）。
      *
      * 写的是一个带时效的标记（hook 侧 5 分钟内有效），不直接发广播 ——
      * 见 [SparkPreferences.KEY_FORCE_RUN_AT] 的注释，广播方案会把
      * 「能触发发私信」的能力暴露给所有应用。
+     *
+     * 同时**清掉上一次的手选名单**：hook 侧远程偏好只读，它消费不掉名单，
+     * 名单会一直留在里面。不清的话用户这次点「按规则续全部」，
+     * hook 看到「有名单 + 有新请求」会按上一次勾的人发 —— 用户会以为功能乱发。
      *
      * @return false 表示 LSPosed 未连接，请求没写进去
      */
@@ -138,6 +143,7 @@ object SparkConfigStore {
         val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return false
         return try {
             prefs.edit()
+                .remove(SparkPreferences.KEY_SELECTED_IDS)
                 .putLong(SparkPreferences.KEY_FORCE_RUN_AT, System.currentTimeMillis())
                 .commit()
         } catch (_: Throwable) {
@@ -149,16 +155,13 @@ object SparkConfigStore {
      * 最近一次读取诊断（hook 侧写的 JSON）。
      *
      * hook 跑在抖音进程，它的日志进 logcat，本应用的日志页看不到 ——
-     * 所以「为什么读不到会话」必须由它主动写到这里，UI 才能告诉用户卡在哪。
+     * 所以「为什么读不到会话」必须由它主动送过来，UI 才能告诉用户卡在哪。
+     *
+     * 通道是广播 → [SparkStore]：hook 侧的远程偏好是**只读**的
+     * （libxposed API 102 官方契约），hook 写不进远程偏好，只能靠广播把诊断
+     * 送到本应用私有目录。
      */
-    fun readDiag(): String {
-        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return ""
-        return try {
-            prefs.getString(SparkPreferences.KEY_DIAG, "") ?: ""
-        } catch (_: Throwable) {
-            ""
-        }
-    }
+    fun readDiag(context: Context): String = SparkStore.readDiag(context)
 
     /**
      * 请求 hook 只读一遍、不发消息。
@@ -180,8 +183,8 @@ object SparkConfigStore {
     /**
      * 只续用户勾选的这些人。
      *
-     * 写两个东西：一次性名单 + 立即执行标记。名单是一次性的（hook 取走即清空），
-     * 不会影响以后的自动执行。
+     * 写两个东西：手选名单 + 立即执行标记（同一个时间戳，hook 靠它去重 ——
+     * hook 侧远程偏好只读，名单它清不掉，只能按请求时间戳认一次）。
      *
      * @return false 表示 LSPosed 未连接
      */
@@ -199,30 +202,15 @@ object SparkConfigStore {
     }
 
     /**
-     * 模块侧的可视诊断（来自 content_filter 组，那一组已验证可用）。
+     * 模块侧的可视诊断。
      *
      * 返回两段：模块启动心跳 + 各子系统装载结果；以及续火花自己的读取诊断。
      * 这两段能回答「模块跑到没有」「哪个子系统失败」「续火花卡在哪」。
+     *
+     * 两段都从本应用私有目录读（[SparkStore]），由 hook 广播写入 ——
+     * 不依赖 LSPosed 服务是否连上。这一点很关键：服务没连上恰恰是最需要
+     * 看到诊断的时候。
      */
-    fun readHookDiag(): Pair<String, String> {
-        val prefs = XposedServiceBridge.prefs(FilterPreferences.NAME)
-            ?: return "" to ""
-        return try {
-            val boot = prefs.getString(FilterPreferences.KEY_HOOK_DIAG, "") ?: ""
-            val spark = prefs.getString(FilterPreferences.KEY_HOOK_DIAG + "_spark", "") ?: ""
-            boot to spark
-        } catch (_: Throwable) {
-            "" to ""
-        }
-    }
-
-    /** 最近一次自动执行日期。由 hook 侧写，UI 只读来显示「今天已跑过」。 */
-    fun lastRunDay(): String {
-        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return ""
-        return try {
-            prefs.getString(SparkPreferences.KEY_LAST_RUN_DAY, "") ?: ""
-        } catch (_: Throwable) {
-            ""
-        }
-    }
+    fun readHookDiag(context: Context): Pair<String, String> =
+        SparkStore.readBoot(context) to SparkStore.readDiag(context)
 }

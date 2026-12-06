@@ -16,6 +16,16 @@ import java.util.Set;
  * App 侧通过 {@link XposedServiceBridge#prefs(String)} 写同一份，
  * hook 侧每次执行前重读 —— 用户在 App 里改完规则，下一轮就生效，不用重启抖音。
  *
+ * ## hook 侧只能读，不能写
+ *
+ * libxposed API 102 的官方契约（XposedInterface#getRemotePreferences）：
+ * 「Gets remote preferences stored in Xposed framework.
+ *  **Note that those are read-only in hooked apps.**」
+ *
+ * 所以这个类里**一个 edit() 都不许有**：诊断、「今天跑过」的账本、请求的
+ * 消费（remove）全部写不进去，写了也不会报错 —— 只会让功能静默失效。
+ * hook → App 方向的数据一律走广播（{@link SparkEvents}）。
+ *
  * ## 为什么每个读取方法都要给默认值
  *
  * 用户可能从来没打开过设置页。这时远程偏好是一份空 XML，所有 get 都会返回
@@ -52,6 +62,13 @@ public final class SparkPreferences {
     public static final String KEY_TEMPLATE = "template";
     public static final String KEY_FORCED_RENEW = "forced_renew";
     public static final String KEY_FORCED_SKIP = "forced_skip";
+    /**
+     * 「今天自动跑过了」的账本。
+     *
+     * hook 侧写不进去（远程偏好只读），现在由 {@link SparkRunner} 记在进程内存里；
+     * App 侧改为从执行流水（{@link SparkStore#readResults}）判断今天跑没跑过。
+     * 这个键保留只为兼容旧版本。
+     */
     public static final String KEY_LAST_RUN_DAY = "last_run_day";
 
     /**
@@ -70,8 +87,11 @@ public final class SparkPreferences {
      * 最近一次的读取诊断（JSON）。
      *
      * hook 在抖音进程里，它打的日志进 logcat，App 的日志页看不到 ——
-     * 用户那边只剩「没有数据」四个字，什么线索都没有。把诊断写进远程偏好，
-     * App 就能直接显示「卡在第几环」，不用 root 抓 logcat。
+     * 用户那边只剩「没有数据」四个字，什么线索都没有。
+     *
+     * 诊断**不能**写在这里：hook 侧远程偏好只读。改由
+     * {@link SparkEvents#publishDiag} 广播到 App，落盘在 App 私有目录
+     * （{@link SparkStore#readDiag}）。这个键保留只为兼容旧版本写下的值。
      */
     public static final String KEY_DIAG = "diag";
 
@@ -88,11 +108,13 @@ public final class SparkPreferences {
      * 用户手选的会话 ID 名单（逗号分隔）。
      *
      * 和 forced_renew 的区别：forced_renew 是**持久的**规则配置（「这个人以后每次都要续」），
-     * 这个是**一次性的**执行指令（「这次就续这些人」）。写完被 hook 消费掉即清空，
-     * 不会影响下一轮自动执行。
+     * 这个是**一次性的**执行指令（「这次就续这些人」）。
      *
      * 用户勾了谁就发谁：无视状态门槛、无视群聊限制、也无视 forced_skip ——
      * 他已经在列表上明确点了这个人，那就是他的意图。
+     *
+     * 注意：hook 侧远程偏好只读，**消费不掉**这份名单。hook 靠「请求时间戳 +
+     * 内存里已处理的标记」去重，见 {@link #readSelectedIds}。
      */
     public static final String KEY_SELECTED_IDS = "selected_ids";
 
@@ -290,117 +312,42 @@ public final class SparkPreferences {
     }
 
     /**
-     * 今天是否已经跑过。
+     * 读「立即执行」请求的时间戳。0 表示没有。
      *
-     * 存在远程偏好里而不是 app 私有文件：hook 侧写不了对端进程的文件（沙盒），
-     * 但远程偏好是 LSPosed 托管的中立存储，两边都能写。
+     * 只读：libxposed API 102 的官方契约明确写着远程偏好
+     * 「those are read-only in hooked apps」，hook 侧 edit() 写不进去。
+     * 所以请求的「消费」不能靠 remove，只能由 {@link SparkRunner} 在进程内存里
+     * 记一个已处理的时间戳做去重。
      */
-    public static boolean ranToday(SharedPreferences prefs, String todayKey) {
-        if (prefs == null) {
-            return false;
-        }
-        return todayKey.equals(str(prefs, KEY_LAST_RUN_DAY, ""));
+    public static long readForceRunAt(SharedPreferences prefs) {
+        return longOf(prefs, KEY_FORCE_RUN_AT);
     }
 
-    public static void markRanToday(SharedPreferences prefs, String todayKey) {
-        if (prefs == null) {
-            return;
-        }
-        try {
-            prefs.edit().putString(KEY_LAST_RUN_DAY, todayKey).apply();
-        } catch (Throwable ignored) {
-        }
+    /** 「只刷新」请求的时间戳。0 表示没有。 */
+    public static long readRefreshAt(SharedPreferences prefs) {
+        return longOf(prefs, KEY_FORCE_REFRESH_AT);
     }
 
     /**
-     * 是否有待处理的手动触发请求。
+     * 读一次性选定名单（**只读，不消费**）。
+     *
+     * 原来这里是「读完就 remove」——hook 侧写不了远程偏好，remove 是空操作，
+     * 于是同一份名单会被反复执行。现在改成只读，去重交给
+     * {@link SparkRunner} 的内存标记（按请求时间戳）。
+     */
+    public static List<String> readSelectedIds(SharedPreferences prefs) {
+        return splitIds(str(prefs, KEY_SELECTED_IDS, ""));
+    }
+
+    /**
+     * 请求是否还在有效期内。
      *
      * 有效期 5 分钟：用户点了「立即续一次」，但抖音可能过很久才被拉到前台
      * （或者根本没拉起来）。过期的请求不该在半夜突然执行 —— 用户当时的意图
      * 是「现在这一下」。
      */
-    public static boolean hasPendingForceRun(SharedPreferences prefs) {
-        if (prefs == null) {
-            return false;
-        }
-        try {
-            long at = prefs.getLong(KEY_FORCE_RUN_AT, 0L);
-            if (at <= 0L) {
-                return false;
-            }
-            return System.currentTimeMillis() - at < FORCE_RUN_TTL_MS;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /** 写入诊断结果（覆盖）。 */
-    public static void writeDiag(SharedPreferences prefs, String json) {
-        if (prefs == null || json == null) {
-            return;
-        }
-        try {
-            prefs.edit().putString(KEY_DIAG, json).apply();
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /** 读诊断结果。没跑过时返回空串。 */
-    public static String readDiag(SharedPreferences prefs) {
-        return str(prefs, KEY_DIAG, "");
-    }
-
-    /** 是否有待处理的「只刷新」请求。时效同样是 5 分钟。 */
-    public static boolean hasPendingRefresh(SharedPreferences prefs) {
-        if (prefs == null) {
-            return false;
-        }
-        try {
-            long at = prefs.getLong(KEY_FORCE_REFRESH_AT, 0L);
-            return at > 0L && System.currentTimeMillis() - at < FORCE_RUN_TTL_MS;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    public static void consumeRefresh(SharedPreferences prefs) {
-        if (prefs == null) {
-            return;
-        }
-        try {
-            prefs.edit().remove(KEY_FORCE_REFRESH_AT).apply();
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /**
-     * 取走并清空一次性选定名单。
-     *
-     * 「取走即清空」是必须的：如果留着，下一次自动执行也会只发这些人，
-     * 用户会以为自动续坏了。它是执行指令不是配置。
-     */
-    public static List<String> consumeSelectedIds(SharedPreferences prefs) {
-        if (prefs == null) {
-            return new ArrayList<>();
-        }
-        try {
-            String raw = prefs.getString(KEY_SELECTED_IDS, "");
-            prefs.edit().remove(KEY_SELECTED_IDS).apply();
-            return splitIds(raw);
-        } catch (Throwable t) {
-            return new ArrayList<>();
-        }
-    }
-
-    /** 消费掉手动触发请求，避免同一请求被执行两次。 */
-    public static void consumeForceRun(SharedPreferences prefs) {
-        if (prefs == null) {
-            return;
-        }
-        try {
-            prefs.edit().remove(KEY_FORCE_RUN_AT).apply();
-        } catch (Throwable ignored) {
-        }
+    public static boolean isFreshRequest(long at) {
+        return at > 0L && System.currentTimeMillis() - at < FORCE_RUN_TTL_MS;
     }
 
     // ── 小工具 ──
@@ -432,6 +379,22 @@ public final class SparkPreferences {
             return v == null ? def : v;
         } catch (Throwable t) {
             return def;
+        }
+    }
+
+    /** 读 long。实现可能把值存成 String 或 Integer，退化时按字符串解析。 */
+    private static long longOf(SharedPreferences p, String key) {
+        if (p == null) {
+            return 0L;
+        }
+        try {
+            return p.getLong(key, 0L);
+        } catch (Throwable t) {
+            try {
+                return Long.parseLong(str(p, key, "0"));
+            } catch (Throwable ignored) {
+                return 0L;
+            }
         }
     }
 

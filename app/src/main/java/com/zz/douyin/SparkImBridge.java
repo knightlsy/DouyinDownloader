@@ -305,10 +305,18 @@ public final class SparkImBridge {
 
         Object coreInfo = SparkReflect.call(conv, "getCoreInfo");
 
-        Boolean groupFlag = SparkReflect.call(conv, "isGroupChat") instanceof Boolean
-                ? (Boolean) SparkReflect.call(conv, "isGroupChat")
-                : null;
-        boolean isGroup = groupFlag != null && groupFlag;
+        /* 群聊判定和原项目（已在抖音 41.x 实机验证）保持一致：
+         * 优先 isGroupChat()，拿不到就退到 conversationType == 2。
+         * 只认 isGroupChat() 的话，一旦这个 getter 在某版被混淆掉，
+         * 所有群聊都会被当成个人会话 —— 群聊默认不续的规则就形同虚设，
+         * 会在群里给所有人发私信。
+         */
+        Object typeRaw = SparkReflect.call(conv, "getConversationType");
+        int conversationType = typeRaw instanceof Number ? ((Number) typeRaw).intValue() : 0;
+        Object groupRaw = SparkReflect.call(conv, "isGroupChat");
+        boolean isGroup = groupRaw instanceof Boolean
+                ? (Boolean) groupRaw
+                : conversationType == 2;
 
         String name = "";
         if (coreInfo != null) {
@@ -455,31 +463,29 @@ public final class SparkImBridge {
     /**
      * 从分段数组里选当前生效的一段。
      *
-     * 规则：`start <= now < end` 的第一段。都不命中的话退化为「最后一段」——
-     * 抖音有时会把 end 写成 0 表示长期有效，那种情况按最后一段算。
+     * 规则和原项目（已在抖音 41.x 实机验证）严格一致：
+     * 只认 `start <= now < end` 的那一段，一段都不命中就返回 null（= 当前没有生效的火花）。
+     *
+     * 这里**不能**退化成「取最后一段」：`flame_infos` 是按时间段发的历史记录，
+     * 上一段的 state 往往还是「已燃」。取错了就会把一个已经断掉的火花显示成
+     * 正在燃烧 —— 列表上的徽章是用户做决策的唯一依据，绝不能编。
      */
     private static JSONObject pickSegment(JSONArray flames, long nowSec) {
         if (flames == null || flames.length() == 0) {
             return null;
         }
-        JSONObject last = null;
         for (int i = 0; i < flames.length(); i++) {
             JSONObject seg = flames.optJSONObject(i);
             if (seg == null) {
                 continue;
             }
-            last = seg;
             long start = seg.optLong("start", 0L);
             long end = seg.optLong("end", 0L);
-            if (start > 0 && nowSec < start) {
-                continue;
+            if (start <= nowSec && nowSec < end) {
+                return seg;
             }
-            if (end > 0 && nowSec >= end) {
-                continue;
-            }
-            return seg;
         }
-        return last;
+        return null;
     }
 
     /**

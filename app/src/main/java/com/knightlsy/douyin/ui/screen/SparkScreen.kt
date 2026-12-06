@@ -129,6 +129,13 @@ private enum class ForceState { AUTO, RENEW, SKIP }
 private fun String.splitIds(): Set<String> =
     split(",", "，", " ", "\n").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 
+/** 某个毫秒时间戳是不是落在给定的「yyyy-MM-dd」那一天。 */
+private fun isSameDay(epochMs: Long, day: String): Boolean {
+    if (epochMs <= 0L) return false
+    return java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)
+        .format(java.util.Date(epochMs)) == day
+}
+
 /**
  * 循环切换某会话的手动状态，返回新的配置。
  *
@@ -242,7 +249,9 @@ fun SparkScreen() {
             }
 
             val today = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).format(java.util.Date()) }
-            val ranToday = remember(refreshed) { SparkConfigStore.lastRunDay() == today }
+            // 「今天跑过没有」只能从执行流水判断：hook 侧远程偏好只读，
+            // 它写不回 last_run_day，App 读那个键永远是空。
+            val ranToday = results.any { isSameDay(it.at, today) }
             Spacer(Modifier.height(10.dp))
             BgMonoLabel(
                 text = if (ranToday) "TODAY · 已自动执行过" else "TODAY · 尚未执行",
@@ -333,7 +342,7 @@ fun SparkScreen() {
             Spacer(Modifier.height(10.dp))
 
             if (sessions.isEmpty()) {
-                val diag = remember(refreshed) { describeDiag(SparkConfigStore.readDiag()) }
+                val diag = remember(refreshed) { describeDiag(SparkConfigStore.readDiag(context)) }
                 if (diag != null) {
                     Text(diag.first, fontSize = 13.sp, color = c.ink)
                     Spacer(Modifier.height(4.dp))
@@ -380,7 +389,7 @@ fun SparkScreen() {
         }
 
         // ── 自检：让用户不用抓日志也能看到卡在哪 ──
-        SelfCheckCard()
+        SelfCheckCard(refreshed)
 
         // ── 规则 ──
         if (cfg != null) {
@@ -409,14 +418,17 @@ fun SparkScreen() {
  * App 的日志页只收 App 自己的日志。于是「续火花为什么没生效」这个问题，
  * 从用户视角永远是「一片空白」，只能反复试、反复发版。
  *
- * 现在模块在启动最开头就把心跳和每个子系统的装载结果写进远程偏好，
- * 这里直接摊开给人看：一眼就知道模块跑没跑、哪个子系统失败了、失败原因是什么。
+ * 现在模块在启动最开头就把心跳和每个子系统的装载结果广播过来（hook 侧远程偏好
+ * 只读，写不进去），这里直接摊开给人看：一眼就知道模块跑没跑、哪个子系统失败了、
+ * 失败原因是什么。
  */
 @Composable
-private fun SelfCheckCard() {
+private fun SelfCheckCard(refreshed: Int) {
     val c = LocalBgColors.current
+    val context = LocalContext.current
     var expanded by remember { mutableStateOf(false) }
-    val diagPair = remember { SparkConfigStore.readHookDiag() }
+    // 诊断从本应用私有目录读（hook 广播写入），刷新时重读一次
+    val diagPair = remember(refreshed) { SparkConfigStore.readHookDiag(context) }
     val boot = diagPair.first
     val sparkDiag = diagPair.second
 
@@ -432,13 +444,14 @@ private fun SelfCheckCard() {
         Spacer(Modifier.height(6.dp))
         if (boot.isBlank()) {
             Text(
-                "模块没有在抖音进程里留下任何记录 —— 说明它没跑到。",
+                "模块没有在抖音进程里留下任何记录。",
                 fontSize = 12.sp,
                 color = c.accent,
                 lineHeight = 17.sp,
             )
             Text(
-                "检查：LSPosed 里本模块是否启用、作用域是否勾了抖音，然后把抖音从最近任务划掉重开。",
+                "检查：LSPosed 里本模块是否启用、作用域是否勾了抖音，然后把抖音从最近任务划掉重开，" +
+                    "打开一次抖音再回到本页点「刷新状态」。",
                 fontSize = 12.sp,
                 color = c.ink3,
                 lineHeight = 17.sp,

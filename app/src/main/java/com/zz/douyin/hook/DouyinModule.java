@@ -52,7 +52,7 @@ public final class DouyinModule extends XposedModule {
          * 后者会在抖音进程里挂一堆空壳监听，白白吃回调。
          * 注意改这个开关要重启抖音才生效（hook 是进程启动时装的）。
          */
-        SharedPreferences modulePrefs = getRemotePreferences(
+        SharedPreferences modulePrefs = safeRemotePrefs(
                 com.zz.douyin.FilterPreferences.NAME);
         if (!com.zz.douyin.FilterPreferences.readModuleEnabled(modulePrefs)) {
             log(Log.INFO, TAG, "模块开关关闭，跳过全部 hook");
@@ -77,7 +77,7 @@ public final class DouyinModule extends XposedModule {
         installSubsystem(
                 "feed content tracker",
                 () -> {
-                    SharedPreferences preferences = getRemotePreferences(
+                    SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
                     );
                     ImmersiveUi.configurePreferences(preferences);
@@ -95,7 +95,7 @@ public final class DouyinModule extends XposedModule {
         installSubsystem(
                 "video quality guard",
                 () -> {
-                    SharedPreferences preferences = getRemotePreferences(
+                    SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
                     );
                     QualityHooks.install(this, param.getClassLoader(), preferences);
@@ -104,7 +104,7 @@ public final class DouyinModule extends XposedModule {
         installSubsystem(
                 "flux component removal",
                 () -> {
-                    SharedPreferences preferences = getRemotePreferences(
+                    SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
                     );
                     FluxComponentHook.install(this, param.getClassLoader(), preferences);
@@ -113,7 +113,7 @@ public final class DouyinModule extends XposedModule {
         installSubsystem(
                 "comment media download",
                 () -> {
-                    SharedPreferences preferences = getRemotePreferences(
+                    SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
                     );
                     CommentHook.install(this, param.getClassLoader(), preferences);
@@ -160,6 +160,30 @@ public final class DouyinModule extends XposedModule {
     /** 诊断缓冲。只在 onPackageReady 这段同步代码里用，不需要考虑并发。 */
     private final StringBuilder hookDiagBuffer = new StringBuilder();
 
+    /** 「有 Activity 恢复过」只往诊断里记一次。 */
+    private volatile boolean resumedLogged;
+
+    /**
+     * 取远程偏好，任何失败都只记录、不抛出。
+     *
+     * libxposed API 102 的官方契约是 @NonNull + 「框架内嵌时抛
+     * UnsupportedOperationException」。以前这里直接调 getRemotePreferences，
+     * 一旦框架抛异常，onPackageReady 整个中断，**一个 hook 都装不上**。
+     * 现在失败就退化成 null（各子系统按默认值跑），并把状态写进诊断，
+     * 让「配置通道到底通不通」能被看见。
+     */
+    private SharedPreferences safeRemotePrefs(String name) {
+        try {
+            SharedPreferences prefs = getRemotePreferences(name);
+            appendHookDiag("remotePrefs[" + name + "]", prefs == null ? "null" : "ok");
+            return prefs;
+        } catch (Throwable error) {
+            appendHookDiag("remotePrefs[" + name + "]", "throw: " + error);
+            log(Log.WARN, TAG, "远程偏好不可用: " + name, error);
+            return null;
+        }
+    }
+
     private void beginHookDiag() {
         hookDiagBuffer.setLength(0);
         String process = "?";
@@ -170,6 +194,15 @@ public final class DouyinModule extends XposedModule {
         }
         appendHookDiag("boot", "模块已加载 pid=" + android.os.Process.myPid()
                 + " 进程=" + process);
+        try {
+            long props = getFrameworkProperties();
+            appendHookDiag("framework", getFrameworkName() + " " + getFrameworkVersion()
+                    + " api=" + getApiVersion()
+                    + " props=" + props
+                    + " capRemote=" + ((props & io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE) != 0L));
+        } catch (Throwable error) {
+            appendHookDiag("framework", "读取失败: " + error);
+        }
         flushHookDiag();
     }
 
@@ -177,30 +210,47 @@ public final class DouyinModule extends XposedModule {
         hookDiagBuffer.append(name).append(" = ").append(value).append('\n');
     }
 
+    /**
+     * 把诊断广播给 App。
+     *
+     * hook 侧的远程偏好是**只读**的（libxposed API 102 官方契约：
+     * 「those are read-only in hooked apps」），诊断写不进远程偏好 ——
+     * 这正是前几版「模块自检永远空白」的直接原因。改走和会话快照同一条
+     * 广播通道（那条已验证可用）。
+     *
+     * onPackageReady 阶段可能还拿不到 Context，这时诊断留在 buffer 里，
+     * 下一次 flush（每个子系统结束、以及每次 Activity onResume）再试。
+     */
     private void flushHookDiag() {
         if (hookDiagBuffer.length() == 0) {
             return;
         }
+        android.content.Context context = currentContext();
+        if (context == null) {
+            log(Log.WARN, TAG, "还没有 Context，诊断暂存 "
+                    + hookDiagBuffer.length() + " 字符待补发");
+            return;
+        }
         try {
-            SharedPreferences prefs = getRemotePreferences(
-                    com.zz.douyin.FilterPreferences.NAME);
-            if (prefs == null) {
-                /* onPackageReady 阶段这个很可能返回 null —— 守护进程还没为这个进程
-                 * 建好偏好存储。以前这里是 `return` 直接丢掉，于是整份诊断永久
-                 * 消失，外面看到的永远是空白。
-                 *
-                 * 现在保留 buffer，下一次 flush 再试（每个子系统结束时都会 flush，
-                 * 而且 onResume 时还会补一次）。
-                 */
-                log(Log.WARN, TAG, "远程偏好此刻不可用，诊断暂存 "
-                        + hookDiagBuffer.length() + " 字符待补写");
-                return;
-            }
-            prefs.edit()
-                    .putString(com.zz.douyin.FilterPreferences.KEY_HOOK_DIAG,
-                            hookDiagBuffer.toString())
-                    .apply();
+            com.zz.douyin.SparkEvents.publishDiag(
+                    context, hookDiagBuffer.toString(), null);
         } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 当前进程里能拿到的 Context，拿不到返回 null。
+     *
+     * onPackageReady 发生在 Application 创建之前，ActivityThread.currentApplication()
+     * 往往是 null；等第一次 Activity onResume 时就有了。
+     */
+    private static android.content.Context currentContext() {
+        try {
+            Class<?> thread = Class.forName("android.app.ActivityThread");
+            Object app = thread.getMethod("currentApplication").invoke(null);
+            return app instanceof android.content.Context ? (android.content.Context) app : null;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -244,12 +294,23 @@ public final class DouyinModule extends XposedModule {
                     } catch (Throwable t) {
                         log(Log.WARN, TAG, "spark onResume failed", t);
                     }
-                    /* 补写诊断：onPackageReady 阶段 remote prefs 常常还不可用，
-                     * 那时候的诊断写不进去。等 Activity 恢复时进程已经完全起来，
-                     * 这里再试一次就能落地。
+                    /* 补发诊断：onPackageReady 阶段常常还拿不到 Context，
+                     * 那时候的诊断一直躺在 buffer 里。等 Activity 恢复时进程已经完全
+                     * 起来，这里用 Activity 自己的 Context 再发一次就能落地。
+                     *
+                     * 「恢复过」这一行只记一次：每次 onResume 都往 buffer 里追加的话，
+                     * 长时间使用会把诊断撑到几百行。
                      */
-                    hookDiagBuffer.append("resumed = 至少有一个 Activity 恢复过\n");
-                    flushHookDiag();
+                    if (!resumedLogged) {
+                        resumedLogged = true;
+                        hookDiagBuffer.append("resumed = 至少有一个 Activity 恢复过\n");
+                    }
+                    try {
+                        com.zz.douyin.SparkEvents.publishDiag(
+                                activity.getApplicationContext(),
+                                hookDiagBuffer.toString(), null);
+                    } catch (Throwable ignored) {
+                    }
                     return result;
                 });
 

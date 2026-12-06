@@ -65,12 +65,38 @@ public final class SparkRunner {
     private static volatile SharedPreferences modulePrefs;
 
     /**
-     * 模块主体那一组偏好（content_filter）。
+     * 远程偏好当前能不能拿到。
      *
-     * 这一组已被证明可用（模块开关就是从这里读的），所以诊断额外往这里写一份 ——
-     * 万一 spark 自己那组写不进去，至少还有一个地方能看到，不至于又变成「一片空白」。
+     * 写进诊断里 —— 「hook 侧到底有没有拿到远程偏好」这件事必须能被看见，
+     * 否则一旦拿不到就只剩一片空白，谁也说不清是链路断了还是没跑到。
      */
-    private static volatile SharedPreferences sharedModulePrefs;
+    private static volatile String prefsStatus = "unknown";
+
+    /**
+     * 已处理过的请求时间戳（内存）。
+     *
+     * hook 侧远程偏好是**只读**的（libxposed API 102 官方契约），App 写的请求
+     * 标记消费不掉（remove 是空操作），所以「同一个请求只执行一次」只能靠
+     * 进程内存去重。抖音进程重启后，5 分钟有效期内的旧请求可能再执行一次 ——
+     * 这个代价远小于「每次 onResume 都把同一批人重发一遍」。
+     */
+    private static volatile long handledForceRunAt = 0L;
+    private static volatile long handledRefreshAt = 0L;
+
+    /** 今天自动跑过了没有（内存账本，原因同上）。 */
+    private static volatile String lastAutoRunDay = "";
+
+    /**
+     * 这一轮消费掉的手动请求时间戳（0 = 不是手动触发）。
+     *
+     * 随结果广播回 App：App 侧只清「自己消费掉的那一个」请求标记，
+     * 不会把用户在这一轮执行期间新点的请求一起清掉。
+     * 同一时刻只有一轮在跑（RUNNING 守卫），所以一个静态字段够用。
+     */
+    private static volatile long lastConsumedForceAt = 0L;
+
+    /** 最近一次读取诊断，广播给 App 用。 */
+    private static volatile String lastSparkDiag = "";
 
     /** 读不到会话时的最大重试次数。 */
     private static final int MAX_READ_ATTEMPTS = 3;
@@ -99,12 +125,6 @@ public final class SparkRunner {
             Log.w(TAG, "ClassLoader 为空，无法诊断");
             return;
         }
-        /* 双写：spark 组（UI 正常路径）+ content_filter 组（已验证可用的通道）。
-         *
-         * 之前只写 spark 组，结果用户那边永远看不到任何东西，也分不清到底是
-         * 「没跑到」还是「跑到了但写不进去」。两个组各写一份，就能从 App 侧
-         * 对比出是哪一环的问题。
-         */
         String json;
         try {
             json = SparkImBridge.diagnose(loader);
@@ -112,29 +132,56 @@ public final class SparkRunner {
             json = "{\"ok\":false,\"step\":\"diagnose_threw\",\"error\":\"" + t + "\"}";
             Log.w(TAG, "诊断本身抛异常: " + t, t);
         }
-        SparkPreferences.writeDiag(sparkPrefs(), json);
-        writeSharedDiag(json);
+        json = withRuntimeInfo(json);
+        lastSparkDiag = json;
+        publishDiag();
         lastDiagAt = System.currentTimeMillis();
     }
 
     /**
-     * 把诊断写到模块主体那一组偏好里（content_filter）。
+     * 把运行时信息（框架名 / API / 能力位 / 远程偏好状态）拼进诊断 JSON。
      *
-     * 那一组已被证明可用 —— 模块开关就是从那里读的。诊断要是在自己那组写不进去，
-     * 至少还有一个地方能看到，否则就是「查不出问题的问题」。
+     * 这几项是「hook 侧到底能不能拿到配置」的直接答案。少了它们，
+     * 一旦远程偏好拿不到，外面看到的还是只有「读不到会话」，没法区分
+     * 是 IM 链路断了还是配置通道断了。
      */
-    private static void writeSharedDiag(String json) {
-        SharedPreferences shared = sharedPrefs();
-        if (shared == null) {
-            Log.w(TAG, "content_filter 组偏好为空，诊断无法双写");
+    private static String withRuntimeInfo(String json) {
+        try {
+            org.json.JSONObject out = new org.json.JSONObject(json);
+            io.github.libxposed.api.XposedModule m = xposedModule;
+            if (m != null) {
+                try {
+                    out.put("framework", m.getFrameworkName() + " " + m.getFrameworkVersion());
+                    out.put("api", m.getApiVersion());
+                    long props = m.getFrameworkProperties();
+                    out.put("props", props);
+                    // PROP_CAP_REMOTE = 1L << 1：框架是否提供远程偏好/远程文件
+                    out.put("capRemote", (props & io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE) != 0L);
+                } catch (Throwable t) {
+                    out.put("frameworkError", String.valueOf(t));
+                }
+            }
+            out.put("remotePrefs", prefsStatus);
+            return out.toString();
+        } catch (Throwable t) {
+            return json;
+        }
+    }
+
+    /**
+     * 把诊断广播给 App。
+     *
+     * hook 侧远程偏好只读，诊断写不进远程偏好 —— 这条广播是唯一能把它送到
+     * App 的路（和会话快照同一条通道，那条已验证可用）。
+     */
+    private static void publishDiag() {
+        Context ctx = appContext;
+        if (ctx == null) {
+            // onPackageReady 阶段还没有 Context；下一次 onResume 会补发
+            Log.w(TAG, "还没有 Context，诊断暂存待发");
             return;
         }
-        try {
-            shared.edit()
-                    .putString(com.zz.douyin.FilterPreferences.KEY_HOOK_DIAG + "_spark", json)
-                    .apply();
-        } catch (Throwable ignored) {
-        }
+        SparkEvents.publishDiag(ctx, null, lastSparkDiag);
     }
 
     /** 带节流的诊断写入。 */
@@ -166,19 +213,18 @@ public final class SparkRunner {
         }
         hostLoader = loader;
         xposedModule = module;
-        // 保留传入值只作参考；真正读之前一律走 sparkPrefs() 现取
-        modulePrefs = module.getRemotePreferences(SparkPreferences.NAME);
+        // 真正读之前一律走 sparkPrefs() 现取；这里只探一次，把状态记进诊断
+        sparkPrefs();
 
-        /* 装完立刻写一次诊断。
+        /* 装完立刻跑一次诊断。
          *
          * 这是「hook 确实活过」的唯一证据。之前只在真正跑一轮时才写诊断，而那一轮
          * 要同时满足总开关 + 「打开抖音时自动续」+ 允许时段 —— 条件不满足时
          * App 那边只能看到一片空白，完全分不清「模块没生效」和「生效了但读不到数据」。
-         * 用户截图里那句「还没有读到会话」就是这么来的，等于什么都没告诉他。
+         *
+         * 注意 onPackageReady 阶段还没有 Context，诊断只能暂存，
+         * 等第一次 onResume 时由 publishDiag() 广播出去。
          */
-        // 先落一条「install 走到了」，再跑诊断 —— 万一诊断本身抛异常，
-        // 也能从这一行看出 install 确实执行了
-        writeSharedDiag("{\"ok\":false,\"step\":\"installed\",\"note\":\"install 已执行\"}");
         writeDiagNow(loader);
 
         Log.i(TAG, "续火花子系统已就绪");
@@ -199,9 +245,9 @@ public final class SparkRunner {
     /**
      * 续火花自己那组偏好。每次现取，不缓存 null。
      *
-     * libxposed 的 getRemotePreferences 在 onPackageReady 阶段可能返回 null ——
-     * 那时守护进程还没为这个进程建立偏好存储。如果 install 时取到 null 就把它
-     * 缓存下来，后面永远读不到配置，而且**不会报任何错**（各处的读取都带默认值）。
+     * 官方 API 102 的契约是 @NonNull + 「框架内嵌时抛 UnsupportedOperationException」，
+     * 但实现未必守约：拿不到就是拿不到，而且**不会报任何错**（各处的读取都带默认值）。
+     * 所以这里把结果记进 {@link #prefsStatus}，让诊断能说出「到底拿到没有」。
      */
     private static SharedPreferences sparkPrefs() {
         SharedPreferences cached = modulePrefs;
@@ -210,37 +256,18 @@ public final class SparkRunner {
         }
         io.github.libxposed.api.XposedModule m = xposedModule;
         if (m == null) {
+            prefsStatus = "no-module";
             return null;
         }
         try {
             SharedPreferences fresh = m.getRemotePreferences(SparkPreferences.NAME);
+            prefsStatus = fresh == null ? "null" : "ok";
             if (fresh != null) {
                 modulePrefs = fresh;
             }
             return fresh;
         } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    /** 模块主体那组偏好，同样每次现取。 */
-    private static SharedPreferences sharedPrefs() {
-        SharedPreferences cached = sharedModulePrefs;
-        if (cached != null) {
-            return cached;
-        }
-        io.github.libxposed.api.XposedModule m = xposedModule;
-        if (m == null) {
-            return null;
-        }
-        try {
-            SharedPreferences fresh = m.getRemotePreferences(
-                    com.zz.douyin.FilterPreferences.NAME);
-            if (fresh != null) {
-                sharedModulePrefs = fresh;
-            }
-            return fresh;
-        } catch (Throwable t) {
+            prefsStatus = "throw: " + t;
             return null;
         }
     }
@@ -258,6 +285,8 @@ public final class SparkRunner {
         }
         try {
             appContext = activity.getApplicationContext();
+            // install 阶段还没有 Context，诊断是暂存的；这里第一次拿到 Context 就补发一次
+            publishDiag();
             maybeWriteDiag();
             maybeAutoRun();
         } catch (Throwable t) {
@@ -273,6 +302,7 @@ public final class SparkRunner {
      */
     private static void maybeAutoRun() {
         long now = System.currentTimeMillis();
+        SharedPreferences prefs = sparkPrefs();
 
         /* 手动触发优先于一切自动条件。
          *
@@ -281,9 +311,17 @@ public final class SparkRunner {
          * 「允许时段」—— 用户已经明确表达「就是现在」，不该再被规则挡回去。
          *
          * 也不受下面的 60 秒节流限制：手动触发是显式动作，每一次点击都该有回应。
+         *
+         * 去重靠内存：远程偏好只读，App 写的标记 hook 消费不掉（remove 是空操作），
+         * 所以同一个时间戳只认一次。
          */
-        boolean forced = SparkPreferences.hasPendingForceRun(sparkPrefs());
-        boolean refreshOnly = SparkPreferences.hasPendingRefresh(sparkPrefs());
+        long forceAt = SparkPreferences.readForceRunAt(prefs);
+        boolean forced = SparkPreferences.isFreshRequest(forceAt)
+                && forceAt > handledForceRunAt;
+
+        long refreshAt = SparkPreferences.readRefreshAt(prefs);
+        boolean refreshOnly = SparkPreferences.isFreshRequest(refreshAt)
+                && refreshAt > handledRefreshAt;
 
         /* 「只刷新」不受开关限制，也不节流。
          *
@@ -292,20 +330,25 @@ public final class SparkRunner {
          * 某个开关没开就什么都不做，点了等于没点。
          */
         if (refreshOnly) {
-            SparkPreferences.consumeRefresh(sparkPrefs());
+            handledRefreshAt = refreshAt;
+            lastConsumedForceAt = 0L;
             dispatchRefresh();
             return;
         }
 
         /* 用户手选的名单优先级最高。
          *
-         * 同样是「取走即清空」：留着的话下一轮自动执行也会只发这些人。
          * 手选不受开关、时段、节流限制 —— 用户在列表上一个个勾完再点按钮，
          * 那一刻的意思就是「现在，就这些人」。
+         *
+         * 名单本身消费不掉（只读），所以和手动触发共用同一个时间戳去重：
+         * App 写名单时同时写了 force_run_at。
          */
-        List<String> selected = SparkPreferences.consumeSelectedIds(sparkPrefs());
-        if (!selected.isEmpty()) {
-            dispatchSelected(SparkPreferences.read(sparkPrefs()), selected);
+        List<String> selected = SparkPreferences.readSelectedIds(prefs);
+        if (!selected.isEmpty() && forced) {
+            handledForceRunAt = forceAt;
+            lastConsumedForceAt = forceAt;
+            dispatchSelected(SparkPreferences.read(prefs), selected);
             return;
         }
 
@@ -314,17 +357,18 @@ public final class SparkRunner {
         }
         lastAutoCheckAt = now;
 
-        SparkPreferences.Config config = SparkPreferences.read(sparkPrefs());
+        SparkPreferences.Config config = SparkPreferences.read(prefs);
         if (!config.enabled) {
-            // 开关关着时把手动请求吃掉，否则它会一直滞留到过期
+            // 开关关着时把手动请求标记为已处理，否则它会一直滞留到过期
             if (forced) {
-                SparkPreferences.consumeForceRun(sparkPrefs());
+                handledForceRunAt = forceAt;
             }
             return;
         }
 
         if (forced) {
-            SparkPreferences.consumeForceRun(sparkPrefs());
+            handledForceRunAt = forceAt;
+            lastConsumedForceAt = forceAt;
             // auto=false：手动补一次之后，当天的自动触发仍然应该发生
             dispatch(config, false);
             return;
@@ -335,7 +379,7 @@ public final class SparkRunner {
             return;
         }
         String today = todayKey();
-        if (SparkPreferences.ranToday(sparkPrefs(), today)) {
+        if (today.equals(lastAutoRunDay)) {
             return;
         }
         Calendar cal = Calendar.getInstance();
@@ -343,6 +387,7 @@ public final class SparkRunner {
         if (!config.inSendWindow(minuteOfDay)) {
             return;
         }
+        lastConsumedForceAt = 0L;
         dispatch(config, true);
     }
 
@@ -356,6 +401,7 @@ public final class SparkRunner {
         if (!config.enabled) {
             return false;
         }
+        lastConsumedForceAt = 0L;
         return dispatch(config, false);
     }
 
@@ -461,6 +507,9 @@ public final class SparkRunner {
             boolean refreshOnly,
             List<String> selected) {
 
+        // 这一轮消费掉的手动请求时间戳，随结果广播回 App（见 lastConsumedForceAt）
+        final long consumedForceAt = lastConsumedForceAt;
+
         /* ── 1. 快照（带重试）──
          *
          * 抖音的 IM 模块不是一打开 App 就就绪的：要等它拉起会话列表（用户进「消息」页
@@ -469,15 +518,14 @@ public final class SparkRunner {
          * 所以读不到就等一会儿再读，而不是当场判定「没数据」。三次重试总计约 65 秒，
          * 覆盖用户「打开抖音 → 划两下 → 点开消息」这段最常见的动作。
          *
-         * 每一轮都把诊断写进远程偏好：万一三次都失败，App 那边能看到卡在第几环
+         * 每一轮都把诊断广播给 App：万一三次都失败，App 那边能看到卡在第几环
          * （未登录 / SDK 类找不到 / client 为空 / model 为空 / 列表为空），
-         * 而不是只看到一片空白。
+         * 而不是只看到一片空白。诊断不能写远程偏好（hook 侧只读），只能走广播。
          */
         String snapshotJson = "";
         List<Session> sessions = new ArrayList<>();
         for (int attempt = 0; attempt <= MAX_READ_ATTEMPTS; attempt++) {
-            SparkPreferences.writeDiag(sparkPrefs(), SparkImBridge.diagnose(loader));
-            writeSharedDiag(SparkImBridge.diagnose(loader));
+            writeDiagNow(loader);
             snapshotJson = SparkImBridge.buildSnapshot(loader);
             sessions = parseSnapshot(snapshotJson);
             if (!sessions.isEmpty()) {
@@ -518,16 +566,20 @@ public final class SparkRunner {
              * 快照已经发回去了，这里再回一个「扫到多少、命中多少」，让 App 上
              * 能显示「读到 N 个会话、其中 M 个待续」。用户点「刷新状态」要的就是
              * 这个信息 —— 顺便还验证了规则有没有按预期命中，而一条消息都不发。
+             *
+             * 用专门的 publishRefreshResult：结果里带 refresh 标记，
+             * App 收到后不会清掉用户刚写进去的一次性请求。
              */
-            SparkEvents.publishResult(ctx, sessions.size(), candidates.size(), 0, 0, false, "");
+            SparkEvents.publishRefreshResult(ctx, sessions.size(), candidates.size());
             Log.i(TAG, "刷新完成：会话 " + sessions.size() + "，命中 " + candidates.size() + "（未发送）");
             return;
         }
 
         if (candidates.isEmpty()) {
-            SparkEvents.publishResult(ctx, sessions.size(), 0, 0, 0, false, "");
+            SparkEvents.publishResult(
+                    ctx, sessions.size(), 0, 0, 0, false, "", consumedForceAt);
             if (auto) {
-                SparkPreferences.markRanToday(sparkPrefs(), todayKey());
+                lastAutoRunDay = todayKey();
             }
             return;
         }
@@ -580,12 +632,14 @@ public final class SparkRunner {
 
         // ── 4. 回报 ──
         SparkEvents.publishResult(
-                ctx, sessions.size(), candidates.size(), sent, failed, aborted, detail.toString());
+                ctx, sessions.size(), candidates.size(), sent, failed, aborted,
+                detail.toString(), consumedForceAt);
 
         if (auto) {
             // 只有自动轮才记「今天跑过」。手动跑不记账：用户手动补一次之后
-            // 当天的自动触发仍然应该发生
-            SparkPreferences.markRanToday(sparkPrefs(), todayKey());
+            // 当天的自动触发仍然应该发生。
+            // 账本只能记在进程内存里 —— 远程偏好在 hook 侧只读，写不进去。
+            lastAutoRunDay = todayKey();
         }
 
         Log.i(TAG, "本轮完成：成功 " + sent + "，失败 " + failed + (aborted ? "，已熔断" : ""));

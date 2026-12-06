@@ -88,7 +88,7 @@
             续火花数据通道。和 HistoryReceiver 同一套安全模型：
             exported 必须 true（hook 从抖音进程发跨应用广播），不挂 signature
             permission，发送方校验在 SparkReceiver.isTrustedSender 里做。
-            两条 action 分别是「会话快照」和「执行结果」。
+            三条 action 分别是「会话快照」「执行结果」「诊断」。
         -->
         <receiver
             android:name="com.zz.douyin.SparkReceiver"
@@ -96,20 +96,31 @@
             <intent-filter>
                 <action android:name="com.zz.douyin.SPARK_SNAPSHOT" />
                 <action android:name="com.zz.douyin.SPARK_RESULT" />
+                <action android:name="com.zz.douyin.SPARK_DIAG" />
             </intent-filter>
         </receiver>
 
 
         <!--
-          libxposed service 库的 AAR 里原本带这个声明，改成 libs/*.jar 之后
-          不会自动合并，必须手写。getRemotePreferences 就是通过它拿数据的，
-          少了它 hook 侧读不到任何偏好设置。authorities 用 ${applicationId}
-          前缀，跟 AAR 里一致。
+            XposedProvider 必须 exported="true"。
+
+            这是官方 libxposed service AAR（io.github.libxposed:service:102.0.0）里
+            AndroidManifest.xml 的原样声明：
+                <provider android:name="io.github.libxposed.service.XposedProvider"
+                    android:authorities="${applicationId}.XposedService"
+                    android:exported="true"
+                    tools:ignore="ExportedContentProvider" />
+
+            之前手写补声明时写成了 exported="false"，框架（另一个 UID 的守护进程）
+            调 call("SendBinder") 送 binder 时会被 AMS 以权限不足拒掉，
+            XposedServiceHelper.onBinderReceived 永远不触发 → App 侧
+            XposedServiceBridge.prefs() 恒为 null → 读不到 hook 写的任何东西，
+            设置也一条都写不进去。
         -->
         <provider
             android:name="io.github.libxposed.service.XposedProvider"
             android:authorities="${applicationId}.XposedService"
-            android:exported="false"
+            android:exported="true"
             tools:ignore="ExportedContentProvider" />
 
         <!-- 下载保活。dataSync 类型与「传输数据」的实际行为一致，

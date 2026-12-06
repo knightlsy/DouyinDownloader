@@ -16,6 +16,7 @@ import java.util.concurrent.Executors;
  *
  * - {@link SparkEvents#ACTION_SNAPSHOT} → 覆盖写快照
  * - {@link SparkEvents#ACTION_RESULT}   → 追加写执行流水
+ * - {@link SparkEvents#ACTION_DIAG}     → 覆盖写诊断（两段独立，缺哪段不写哪段）
  *
  * ## 安全模型与 HistoryReceiver 相同
  *
@@ -48,15 +49,22 @@ public final class SparkReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         boolean isSnapshot = SparkEvents.ACTION_SNAPSHOT.equals(action);
         boolean isResult = SparkEvents.ACTION_RESULT.equals(action);
-        if (!isSnapshot && !isResult) {
+        boolean isDiag = SparkEvents.ACTION_DIAG.equals(action);
+        if (!isSnapshot && !isResult && !isDiag) {
             return;
         }
         if (!isTrustedSender(context, intent)) {
             Log.w(TAG, "拒绝来自未知发送方的续火花广播: " + action);
             return;
         }
-        String json = intent.getStringExtra(SparkEvents.EXTRA_JSON);
-        if (json == null || json.trim().isEmpty()) {
+        final String json = intent.getStringExtra(SparkEvents.EXTRA_JSON);
+        final String boot = intent.getStringExtra(SparkEvents.EXTRA_BOOT);
+        if (isDiag) {
+            // 诊断两段独立，缺哪段就不写哪段（保留盘上已有内容）
+            if (json == null && boot == null) {
+                return;
+            }
+        } else if (json == null || json.trim().isEmpty()) {
             return;
         }
 
@@ -65,12 +73,19 @@ public final class SparkReceiver extends BroadcastReceiver {
         try {
             WRITER.execute(() -> {
                 try {
-                    if (isSnapshot) {
+                    if (isDiag) {
+                        if (SparkStore.writeDiag(appContext, boot, json)) {
+                            Log.i(TAG, "收到诊断");
+                        }
+                    } else if (isSnapshot) {
                         if (SparkStore.writeSnapshot(appContext, json)) {
                             Log.i(TAG, "收到会话快照");
                         }
                     } else {
                         SparkStore.appendResult(appContext, json);
+                        if (!isRefreshResult(json)) {
+                            clearOneShotRequests(json);
+                        }
                         Log.i(TAG, "收到执行结果");
                     }
                 } catch (Throwable error) {
@@ -82,6 +97,60 @@ public final class SparkReceiver extends BroadcastReceiver {
         } catch (Throwable error) {
             pending.finish();
             Log.w(TAG, "无法排入续火花写入队列", error);
+        }
+    }
+
+    /**
+     * 这条结果是不是「只刷新」那一轮发的。
+     *
+     * 解析不出来就当不是（宁可多清一次，也别让旧请求滞留成重复发送）。
+     */
+    private boolean isRefreshResult(String json) {
+        try {
+            return new org.json.JSONObject(json).optBoolean("refresh", false);
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
+    /**
+     * 一轮跑完后清掉一次性请求标记。
+     *
+     * hook 侧的远程偏好是**只读**的，它消费不掉 App 写的
+     * {@code force_run_at} / {@code selected_ids}，只能靠进程内存去重。
+     * 内存在抖音进程重启时就没了 —— 5 分钟有效期内的旧请求会被再执行一次，
+     * 也就是**给同一批人发两条私信**。这是这个功能最不能出的错。
+     *
+     * App 侧对远程偏好是有写权限的，所以由这里在收到执行结果后清掉。
+     * 只清「这一轮消费掉的那个时间戳」：如果用户在这一轮执行期间又点了一次，
+     * 偏好里已经是更新的时间戳，那就不动它。
+     */
+    private void clearOneShotRequests(String json) {
+        long consumed;
+        try {
+            consumed = new org.json.JSONObject(json).optLong("forceAt", 0L);
+        } catch (Throwable error) {
+            return;
+        }
+        if (consumed <= 0L) {
+            return;
+        }
+        try {
+            android.content.SharedPreferences prefs =
+                    XposedServiceBridge.prefs(SparkPreferences.NAME);
+            if (prefs == null) {
+                return;
+            }
+            if (prefs.getLong(SparkPreferences.KEY_FORCE_RUN_AT, 0L) != consumed) {
+                // 偏好里是更新的请求，别动
+                return;
+            }
+            prefs.edit()
+                    .remove(SparkPreferences.KEY_FORCE_RUN_AT)
+                    .remove(SparkPreferences.KEY_SELECTED_IDS)
+                    .commit();
+        } catch (Throwable error) {
+            Log.w(TAG, "清理一次性请求标记失败", error);
         }
     }
 
