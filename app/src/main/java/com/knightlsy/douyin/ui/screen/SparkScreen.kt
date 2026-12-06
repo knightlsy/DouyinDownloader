@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -378,6 +379,9 @@ fun SparkScreen() {
             }
         }
 
+        // ── 自检：让用户不用抓日志也能看到卡在哪 ──
+        SelfCheckCard()
+
         // ── 规则 ──
         if (cfg != null) {
             RulesCard(cfg) { persist(it) }
@@ -391,6 +395,87 @@ fun SparkScreen() {
             ExplainLine("· 群聊默认不续：在群里发消息的影响面比私聊大得多。")
             ExplainLine("· 连续失败会自动中止本轮，不硬撑 —— 避免把账号推进风控。")
             ExplainLine("· 状态徽章显示的是抖音真实状态，规则只决定「谁被续」。")
+        }
+    }
+}
+
+
+/**
+ * 模块自检卡。
+ *
+ * ## 为什么要有它
+ *
+ * hook 跑在抖音进程里，它打的日志进 logcat —— 那要走 adb 才能看到，手机上没有入口。
+ * App 的日志页只收 App 自己的日志。于是「续火花为什么没生效」这个问题，
+ * 从用户视角永远是「一片空白」，只能反复试、反复发版。
+ *
+ * 现在模块在启动最开头就把心跳和每个子系统的装载结果写进远程偏好，
+ * 这里直接摊开给人看：一眼就知道模块跑没跑、哪个子系统失败了、失败原因是什么。
+ */
+@Composable
+private fun SelfCheckCard() {
+    val c = LocalBgColors.current
+    var expanded by remember { mutableStateOf(false) }
+    val diagPair = remember { SparkConfigStore.readHookDiag() }
+    val boot = diagPair.first
+    val sparkDiag = diagPair.second
+
+    BgGlassCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BgSectionLabel("模块自检", accent = if (boot.isBlank()) "!" else "OK")
+            Spacer(Modifier.weight(1f))
+            BgGhostButton(
+                text = if (expanded) "收起" else "展开",
+                onClick = { expanded = !expanded },
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        if (boot.isBlank()) {
+            Text(
+                "模块没有在抖音进程里留下任何记录 —— 说明它没跑到。",
+                fontSize = 12.sp,
+                color = c.accent,
+                lineHeight = 17.sp,
+            )
+            Text(
+                "检查：LSPosed 里本模块是否启用、作用域是否勾了抖音，然后把抖音从最近任务划掉重开。",
+                fontSize = 12.sp,
+                color = c.ink3,
+                lineHeight = 17.sp,
+            )
+        } else {
+            Text("模块已加载，下面是各部分的装载结果", fontSize = 12.sp, color = c.ink2)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(8.dp))
+            if (boot.isNotBlank()) {
+                BgMonoLabel(text = "HOOK")
+                Text(
+                    boot.trim(),
+                    fontSize = 10.5.sp,
+                    color = c.ink3,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 15.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+            if (sparkDiag.isNotBlank()) {
+                BgMonoLabel(text = "续火花读取")
+                Text(
+                    sparkDiag.trim(),
+                    fontSize = 10.5.sp,
+                    color = c.ink3,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 15.sp,
+                )
+            } else if (boot.isNotBlank()) {
+                Text(
+                    "续火花还没写出读取诊断 —— 它那一段可能失败了，看上面 HOOK 里 spark renew 那行。",
+                    fontSize = 11.sp,
+                    color = c.accent,
+                    lineHeight = 16.sp,
+                )
+            }
         }
     }
 }

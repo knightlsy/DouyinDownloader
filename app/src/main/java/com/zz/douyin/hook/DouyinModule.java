@@ -39,6 +39,14 @@ public final class DouyinModule extends XposedModule {
             }
         }
 
+        /* 心跳写在最前面，在「模块开关检查」之前。
+         *
+         * 这是整条链路上唯一能证明「模块真的跑到了 onPackageReady」的证据。
+         * 放到后面写的话，一旦开关关着或者前面某步提前 return，外面看到的
+         * 就和「模块压根没加载」完全一样，没法区分。
+         */
+        beginHookDiag();
+
         /*
          * 用户开关。关着就一个 hook 都不装 —— 比「装上了但内部各自判断不干活」干净：
          * 后者会在抖音进程里挂一堆空壳监听，白白吃回调。
@@ -48,6 +56,8 @@ public final class DouyinModule extends XposedModule {
                 com.zz.douyin.FilterPreferences.NAME);
         if (!com.zz.douyin.FilterPreferences.readModuleEnabled(modulePrefs)) {
             log(Log.INFO, TAG, "模块开关关闭，跳过全部 hook");
+            appendHookDiag("module_enabled", "跳过了全部 hook（App 侧的总开关是关的）");
+            flushHookDiag();
             return;
         }
 
@@ -120,12 +130,15 @@ public final class DouyinModule extends XposedModule {
         installSubsystem(
                 "spark renew",
                 () -> {
-                    SharedPreferences sparkPreferences = getRemotePreferences(
-                            com.zz.douyin.SparkPreferences.NAME
+                    SparkRunner.install(
+                            param.getClassLoader(),
+                            getRemotePreferences(com.zz.douyin.SparkPreferences.NAME),
+                            // 模块主体那组（已验证可用）—— 诊断要往这里也写一份
+                            getRemotePreferences(com.zz.douyin.FilterPreferences.NAME)
                     );
-                    SparkRunner.install(param.getClassLoader(), sparkPreferences);
                 }
         );
+        flushHookDiag();
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
     }
 
@@ -133,8 +146,52 @@ public final class DouyinModule extends XposedModule {
         try {
             installer.install();
             log(Log.INFO, TAG, "hook subsystem installed: " + name);
+            appendHookDiag(name, "ok");
         } catch (Throwable error) {
             log(Log.ERROR, TAG, "hook subsystem failed: " + name, error);
+            /* 失败原因必须落到远程偏好，不能只进 logcat。
+             *
+             * 用户看不到 logcat（那要走 adb），而 hook 跑在抖音进程里、App 的日志页
+             * 也收不到它。所以之前「续火花没生效」这件事，从 App 侧看永远是空白 ——
+             * 连「哪个子系统失败、失败在哪一行」都拿不到。
+             */
+            appendHookDiag(name, "fail: " + error);
+        }
+        flushHookDiag();
+    }
+
+    /** 诊断缓冲。只在 onPackageReady 这段同步代码里用，不需要考虑并发。 */
+    private final StringBuilder hookDiagBuffer = new StringBuilder();
+
+    private void beginHookDiag() {
+        hookDiagBuffer.setLength(0);
+        String process = "?";
+        try {
+            // API 28+ 才有静态方法；抖音 minSdk 26，拿不到就算了
+            process = android.app.Application.getProcessName();
+        } catch (Throwable ignored) {
+        }
+        appendHookDiag("boot", "模块已加载 pid=" + android.os.Process.myPid()
+                + " 进程=" + process);
+        flushHookDiag();
+    }
+
+    private void appendHookDiag(String name, String value) {
+        hookDiagBuffer.append(name).append(" = ").append(value).append('\n');
+    }
+
+    private void flushHookDiag() {
+        try {
+            SharedPreferences prefs = getRemotePreferences(
+                    com.zz.douyin.FilterPreferences.NAME);
+            if (prefs == null) {
+                return;
+            }
+            prefs.edit()
+                    .putString(com.zz.douyin.FilterPreferences.KEY_HOOK_DIAG,
+                            hookDiagBuffer.toString())
+                    .apply();
+        } catch (Throwable ignored) {
         }
     }
 

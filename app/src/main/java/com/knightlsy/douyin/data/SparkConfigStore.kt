@@ -1,6 +1,7 @@
 package com.knightlsy.douyin.data
 
 import android.content.SharedPreferences
+import com.zz.douyin.FilterPreferences
 import com.zz.douyin.SparkPreferences
 import com.zz.douyin.XposedServiceBridge
 
@@ -194,6 +195,24 @@ object SparkConfigStore {
                 .commit()
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    /**
+     * 模块侧的可视诊断（来自 content_filter 组，那一组已验证可用）。
+     *
+     * 返回两段：模块启动心跳 + 各子系统装载结果；以及续火花自己的读取诊断。
+     * 这两段能回答「模块跑到没有」「哪个子系统失败」「续火花卡在哪」。
+     */
+    fun readHookDiag(): Pair<String, String> {
+        val prefs = XposedServiceBridge.prefs(FilterPreferences.NAME)
+            ?: return "" to ""
+        return try {
+            val boot = prefs.getString(FilterPreferences.KEY_HOOK_DIAG, "") ?: ""
+            val spark = prefs.getString(FilterPreferences.KEY_HOOK_DIAG + "_spark", "") ?: ""
+            boot to spark
+        } catch (_: Throwable) {
+            "" to ""
         }
     }
 

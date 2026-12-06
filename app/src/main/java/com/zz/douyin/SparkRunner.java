@@ -61,6 +61,14 @@ public final class SparkRunner {
     private static volatile ClassLoader hostLoader;
     private static volatile SharedPreferences modulePrefs;
 
+    /**
+     * 模块主体那一组偏好（content_filter）。
+     *
+     * 这一组已被证明可用（模块开关就是从这里读的），所以诊断额外往这里写一份 ——
+     * 万一 spark 自己那组写不进去，至少还有一个地方能看到，不至于又变成「一片空白」。
+     */
+    private static volatile SharedPreferences sharedModulePrefs;
+
     /** 读不到会话时的最大重试次数。 */
     private static final int MAX_READ_ATTEMPTS = 3;
 
@@ -85,13 +93,44 @@ public final class SparkRunner {
     /** 立刻写一次诊断。 */
     private static void writeDiagNow(ClassLoader loader) {
         if (loader == null) {
+            Log.w(TAG, "ClassLoader 为空，无法诊断");
+            return;
+        }
+        /* 双写：spark 组（UI 正常路径）+ content_filter 组（已验证可用的通道）。
+         *
+         * 之前只写 spark 组，结果用户那边永远看不到任何东西，也分不清到底是
+         * 「没跑到」还是「跑到了但写不进去」。两个组各写一份，就能从 App 侧
+         * 对比出是哪一环的问题。
+         */
+        String json;
+        try {
+            json = SparkImBridge.diagnose(loader);
+        } catch (Throwable t) {
+            json = "{\"ok\":false,\"step\":\"diagnose_threw\",\"error\":\"" + t + "\"}";
+            Log.w(TAG, "诊断本身抛异常: " + t, t);
+        }
+        SparkPreferences.writeDiag(modulePrefs, json);
+        writeSharedDiag(json);
+        lastDiagAt = System.currentTimeMillis();
+    }
+
+    /**
+     * 把诊断写到模块主体那一组偏好里（content_filter）。
+     *
+     * 那一组已被证明可用 —— 模块开关就是从那里读的。诊断要是在自己那组写不进去，
+     * 至少还有一个地方能看到，否则就是「查不出问题的问题」。
+     */
+    private static void writeSharedDiag(String json) {
+        SharedPreferences shared = sharedModulePrefs;
+        if (shared == null) {
+            Log.w(TAG, "content_filter 组偏好为空，诊断无法双写");
             return;
         }
         try {
-            SparkPreferences.writeDiag(modulePrefs, SparkImBridge.diagnose(loader));
-            lastDiagAt = System.currentTimeMillis();
-        } catch (Throwable t) {
-            Log.w(TAG, "写诊断失败: " + t);
+            shared.edit()
+                    .putString(com.zz.douyin.FilterPreferences.KEY_HOOK_DIAG + "_spark", json)
+                    .apply();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -117,12 +156,14 @@ public final class SparkRunner {
      * @param loader 宿主 ClassLoader
      * @param prefs  远程偏好（LSPosed 托管，App 侧写的是同一份）
      */
-    public static void install(ClassLoader loader, SharedPreferences prefs) {
+    public static void install(ClassLoader loader, SharedPreferences prefs,
+                                SharedPreferences sharedPrefs) {
         if (!INSTALLED.compareAndSet(false, true)) {
             return;
         }
         hostLoader = loader;
         modulePrefs = prefs;
+        sharedModulePrefs = sharedPrefs;
 
         /* 装完立刻写一次诊断。
          *
@@ -131,6 +172,9 @@ public final class SparkRunner {
          * App 那边只能看到一片空白，完全分不清「模块没生效」和「生效了但读不到数据」。
          * 用户截图里那句「还没有读到会话」就是这么来的，等于什么都没告诉他。
          */
+        // 先落一条「install 走到了」，再跑诊断 —— 万一诊断本身抛异常，
+        // 也能从这一行看出 install 确实执行了
+        writeSharedDiag("{\"ok\":false,\"step\":\"installed\",\"note\":\"install 已执行\"}");
         writeDiagNow(loader);
 
         Log.i(TAG, "续火花子系统已就绪");
