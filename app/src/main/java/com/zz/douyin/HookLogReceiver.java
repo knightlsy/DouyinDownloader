@@ -73,7 +73,15 @@ public final class HookLogReceiver extends BroadcastReceiver {
     }
 
     private static void ingest(String batch) {
-        JSONArray array = new JSONArray(batch);
+        JSONArray array;
+        try {
+            array = new JSONArray(batch);
+        } catch (Throwable error) {
+            // 批次格式不对（被截断、编码问题）就整批丢弃。
+            // 这是 hook 送来的数据，不能因为它坏了把 App 拖下水。
+            Log.w(TAG, "hook 日志批次解析失败: " + error);
+            return;
+        }
         for (int i = 0; i < array.length(); i++) {
             JSONObject object = array.optJSONObject(i);
             if (object == null) {
