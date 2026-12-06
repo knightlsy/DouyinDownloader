@@ -158,7 +158,9 @@ fun LogScreen() {
             Spacer(Modifier.height(10.dp))
 
             // 日志预览
-            val text = remember(enabled, lineCount) { LogStore.dump() }
+            // 日志预览只画最近 400 条：内存里最多 2000 条，全量塞进一个 Text 会明显卡。
+            // 「复制日志」仍然导出全部。按 tag 过滤/搜索/导出文件是第二批的事。
+            val text = remember(enabled, lineCount) { LogStore.dump(400) }
             Box(
                 Modifier
                     .fillMaxWidth()

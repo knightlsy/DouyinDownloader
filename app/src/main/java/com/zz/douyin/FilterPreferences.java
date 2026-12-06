@@ -13,17 +13,6 @@ public final class FilterPreferences {
     public static final String NAME = "content_filter";
     public static final String KEY_MODULE_ENABLED = "module_enabled";
 
-    /**
-     * 模块侧的启动心跳与子系统装载诊断。
-     *
-     * 为什么放在这一组而不是 spark 自己的组：这一组**已经证明可用**
-     * （模块开关就是从这里读的，下载功能正常说明读到了）。
-     * 诊断本身要是也写不进去，那就失去意义了 —— 所以用最可靠的那条通道。
-     *
-     * 格式：多行文本，每行 "子系统名 = ok" 或 "子系统名 = fail: <异常>"
-     * 第一行固定是 boot 心跳，用来区分「模块没跑到」和「跑到了但某段失败」。
-     */
-    public static final String KEY_HOOK_DIAG = "hook_diag";
     public static final String KEY_BLOCK_DOUBLE_TAP = "block_double_tap";
     public static final String KEY_IMMERSIVE_ENABLED = "immersive_enabled";
     public static final String KEY_SKIP_ADS = "skip_ads";

@@ -88,7 +88,7 @@
             续火花数据通道。和 HistoryReceiver 同一套安全模型：
             exported 必须 true（hook 从抖音进程发跨应用广播），不挂 signature
             permission，发送方校验在 SparkReceiver.isTrustedSender 里做。
-            三条 action 分别是「会话快照」「执行结果」「诊断」。
+            两条 action 分别是「会话快照」「执行结果」。
         -->
         <receiver
             android:name="com.zz.douyin.SparkReceiver"
@@ -96,7 +96,24 @@
             <intent-filter>
                 <action android:name="com.zz.douyin.SPARK_SNAPSHOT" />
                 <action android:name="com.zz.douyin.SPARK_RESULT" />
-                <action android:name="com.zz.douyin.SPARK_DIAG" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            hook 日志通道。hook 跑在抖音进程里，它打的日志以前只进 logcat
+            （要 adb 才看得到）；现在经这条广播送回本应用，写进统一的日志仓库
+            （来源标 HOOK），用户在「设置 → 日志」就能看到抖音那边发生的每件事。
+
+            安全模型与上面两个 receiver 完全一致：exported=true、不挂 signature
+            permission、发送方校验在 HookLogReceiver.isTrustedSender 里做。
+            内容可能含会话昵称/ID 片段，但接收方只有本应用、落盘在私有目录，
+            伪造这条广播最多往本机日志里灌垃圾，拿不到任何数据出去。
+        -->
+        <receiver
+            android:name="com.zz.douyin.HookLogReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.zz.douyin.HOOK_LOG" />
             </intent-filter>
         </receiver>
 

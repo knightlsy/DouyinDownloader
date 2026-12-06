@@ -16,7 +16,8 @@ import java.util.concurrent.Executors;
  *
  * - {@link SparkEvents#ACTION_SNAPSHOT} → 覆盖写快照
  * - {@link SparkEvents#ACTION_RESULT}   → 追加写执行流水
- * - {@link SparkEvents#ACTION_DIAG}     → 覆盖写诊断（两段独立，缺哪段不写哪段）
+ *
+ * hook 侧的日志走另一条通道（{@link HookLogReceiver}），不在这里处理。
  *
  * ## 安全模型与 HistoryReceiver 相同
  *
@@ -49,8 +50,7 @@ public final class SparkReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         boolean isSnapshot = SparkEvents.ACTION_SNAPSHOT.equals(action);
         boolean isResult = SparkEvents.ACTION_RESULT.equals(action);
-        boolean isDiag = SparkEvents.ACTION_DIAG.equals(action);
-        if (!isSnapshot && !isResult && !isDiag) {
+        if (!isSnapshot && !isResult) {
             return;
         }
         if (!isTrustedSender(context, intent)) {
@@ -58,13 +58,7 @@ public final class SparkReceiver extends BroadcastReceiver {
             return;
         }
         final String json = intent.getStringExtra(SparkEvents.EXTRA_JSON);
-        final String boot = intent.getStringExtra(SparkEvents.EXTRA_BOOT);
-        if (isDiag) {
-            // 诊断两段独立，缺哪段就不写哪段（保留盘上已有内容）
-            if (json == null && boot == null) {
-                return;
-            }
-        } else if (json == null || json.trim().isEmpty()) {
+        if (json == null || json.trim().isEmpty()) {
             return;
         }
 
@@ -73,11 +67,7 @@ public final class SparkReceiver extends BroadcastReceiver {
         try {
             WRITER.execute(() -> {
                 try {
-                    if (isDiag) {
-                        if (SparkStore.writeDiag(appContext, boot, json)) {
-                            Log.i(TAG, "收到诊断");
-                        }
-                    } else if (isSnapshot) {
+                    if (isSnapshot) {
                         if (SparkStore.writeSnapshot(appContext, json)) {
                             Log.i(TAG, "收到会话快照");
                         }

@@ -268,16 +268,21 @@ class MainViewModel @JvmOverloads constructor(
         if (url.isEmpty()) { _uiState.value = _uiState.value.copy(error = "请输入视频链接"); return }
         // 没网时直接说清楚，别让用户对着"解析中"干等 25 秒才发现是断网了
         if (!hasNetwork()) {
+            LogStore.w("parse", "解析未开始：当前没有网络连接")
             _uiState.value = _uiState.value.copy(isLoading = false, error = "当前没有网络连接，检查一下 WiFi 或流量再试")
             return
         }
+        LogStore.i("parse", "开始解析: ${url.take(120)}")
         // 上一次还没结束就先掐掉：否则两次解析并行跑，state 会互相覆盖
         parseJob?.cancel()
         parseJob = viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true, error = null, contentInfo = null, contentType = null)
             try {
                 val contentId = repository.extractVideoId(url)
-                if (contentId == null) { _uiState.value = _uiState.value.copy(isLoading = false, error = "无法识别链接"); return@launch }
+                if (contentId == null) {
+                    LogStore.w("parse", "解析失败：链接里识别不出作品 ID（${url.take(80)}）")
+                    _uiState.value = _uiState.value.copy(isLoading = false, error = "无法识别链接"); return@launch
+                }
                 // 这一步走网络。加超时是为了「卡死时自己会结束」，不至于永远停在"解析中"；
                 // 用户也可以随时点取消主动打断。
                 val contentInfo = withTimeout(PARSE_TIMEOUT_MS) {
@@ -286,6 +291,7 @@ class MainViewModel @JvmOverloads constructor(
                 if (contentInfo == null) {
                     // 失败时附带诊断信息（各环节耗时/结果），并自动复制到剪贴板，便于直接粘贴反馈
                     val diag = ParseDiag.dump()
+                    LogStore.e("parse", "解析失败：拿不到作品信息（$contentId），环节日志见上面 parse 各行")
                     // 主提示说人话，诊断信息折叠在后面（仍然可复制）
                     val head = "视频可能已被作者删除，或已设为私密"
                     val msg = if (diag != null) "$head\n\n$diag" else head
@@ -342,8 +348,9 @@ class MainViewModel @JvmOverloads constructor(
                 _uiState.value = _uiState.value.copy(isLoading = false)
                 throw e
             } catch (e: Exception) {
-                // 原始异常留给诊断日志，界面上只说人话
+                // 原始异常留给日志，界面上只说人话
                 ParseDiag.log("解析异常: ${e.message?.take(60)}")
+                LogStore.e("parse", "解析异常: ${e.message?.take(120)}")
                 _uiState.value = _uiState.value.copy(
                     isLoading = false,
                     error = humanizeParseError(e.message),
@@ -413,6 +420,11 @@ class MainViewModel @JvmOverloads constructor(
     fun downloadFromUrl(url: String) { _uiState.value = _uiState.value.copy(inputUrl = url); parseAndPreview() }
 
     private fun performDownload(taskId: String, contentInfo: ContentInfo, originalUrl: String = "") {
+        // 下载开始/失败原因是用户报「下不了」时唯一能看的线索，进统一日志
+        LogStore.i(
+            "dl",
+            "开始下载: ${contentInfo.title}（${contentInfo.id}）任务=$taskId",
+        )
         val job = viewModelScope.launch(Dispatchers.IO) {
             downloadSemaphore.withPermit {
                 try {
@@ -462,7 +474,7 @@ class MainViewModel @JvmOverloads constructor(
                         updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f)
                         _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, successDownloads = _stats.value.successDownloads + 1)
                         notificationHelper.showCompleted(taskId, contentInfo.title, result.filePaths.size)
-                        LogStore.log("dl", "成功: ${contentInfo.title} (${result.filePaths.size}个文件)")
+                        LogStore.i("dl", "成功: ${contentInfo.title} (${result.filePaths.size}个文件)")
                         val contentType = when (contentInfo) {
                             is ContentInfo.Video -> ContentType.VIDEO
                             is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
@@ -485,7 +497,7 @@ class MainViewModel @JvmOverloads constructor(
                         updateTaskStatus(taskId, DownloadStatus.FAILED, error = result.error)
                         _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, failedDownloads = _stats.value.failedDownloads + 1)
                         notificationHelper.showError(taskId, result.error ?: "下载失败")
-                        LogStore.log("dl", "失败: ${contentInfo.title} → ${result.error ?: "未知错误"}")
+                        LogStore.e("dl", "失败: ${contentInfo.title} → ${result.error ?: "未知错误"}")
                     }
                 } catch (e: CancellationException) {
                     // 用户主动取消不是失败：状态已由 cancelDownload 置为 CANCELLED，
@@ -496,7 +508,7 @@ class MainViewModel @JvmOverloads constructor(
                     updateTaskStatus(taskId, DownloadStatus.FAILED, error = e.message ?: "下载出错")
                     _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, failedDownloads = _stats.value.failedDownloads + 1)
                     notificationHelper.showError(taskId, e.message ?: "下载出错")
-                    LogStore.log("dl", "异常: ${contentInfo.title} → ${e.message ?: "未知异常"}")
+                    LogStore.e("dl", "异常: ${contentInfo.title} → ${e.message ?: "未知异常"}")
                 }
             }
         }

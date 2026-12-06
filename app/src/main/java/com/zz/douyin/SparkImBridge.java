@@ -1,7 +1,5 @@
 package com.zz.douyin;
 
-import android.util.Log;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -80,22 +78,22 @@ public final class SparkImBridge {
     private static Object conversationListModel(ClassLoader loader) {
         Object sdk = SparkReflect.singleton(CLS_SDK_MANAGER, loader);
         if (sdk == null) {
-            Log.w(TAG, "SDKManager 单例拿不到，宿主版本可能变了");
+            HookLog.w(TAG, "读取链路断在 SDKManager 单例（" + CLS_SDK_MANAGER + "），宿主版本可能变了");
             return null;
         }
         Object client = SparkReflect.call(sdk, "getImSdkClient");
         if (client == null) {
-            Log.w(TAG, "getImSdkClient 失败");
+            HookLog.w(TAG, "读取链路断在 getImSdkClient");
             return null;
         }
         Object service = SparkReflect.call(client, "getIIMSdkModelService");
         if (service == null) {
-            Log.w(TAG, "getIIMSdkModelService 失败");
+            HookLog.w(TAG, "读取链路断在 getIIMSdkModelService");
             return null;
         }
         Object model = SparkReflect.call(service, "getConversationListModel");
         if (model == null) {
-            Log.w(TAG, "getConversationListModel 失败");
+            HookLog.w(TAG, "读取链路断在 getConversationListModel");
         }
         return model;
     }
@@ -113,7 +111,8 @@ public final class SparkImBridge {
         }
         Object raw = SparkReflect.call(model, "getAllConversationSync");
         if (!(raw instanceof List)) {
-            Log.w(TAG, "getAllConversationSync 返回的不是 List");
+            HookLog.w(TAG, "getAllConversationSync 返回的不是 List（实际 "
+                    + (raw == null ? "null" : raw.getClass().getName()) + "）");
             return new ArrayList<>();
         }
         List<Object> out = new ArrayList<>();
@@ -133,92 +132,72 @@ public final class SparkImBridge {
     }
 
     /**
-     * 逐步诊断：把读取链路每一环的结果都记下来。
+     * 把读取链路每一环的成败写一遍日志。
      *
-     * ## 为什么需要它
+     * ## 为什么是日志而不是返回一个大 JSON
      *
      * 这条链路有五层反射（SDKManager → ImSdkClient → IIMSDkModelService →
-     * ConversationListModel → 会话 List），任何一层断了都只表现为「读不到会话」，
-     * 加上 hook 跑在抖音进程里、日志进的是 logcat 而不是 App 的日志页，
-     * 用户那边看到的是一片空白 —— 完全没法定位。
+     * ConversationListModel → 会话 List），任何一层断了都只表现为「读不到会话」。
+     * 以前是拼一个诊断 JSON 再想办法运回 App（远程偏好写不进去 → 只能走广播），
+     * 于是 App 侧多了一套诊断文件、多了一张自检卡，和日志页那套并列存在，
+     * 用户看到的是好几处半真半假的状态。
      *
-     * 所以把每一环的成败写进远程偏好（App 能直接读），用户在设置页就能看到
-     * 「卡在第几层」，不用 root、不用抓 logcat。
+     * 现在一律写日志：断在哪一环就是日志里的哪一行，和其它日志同一条时间线，
+     * 排查时不用在几个地方来回对。
      *
-     * @return JSON：ok 表示整条链路通；step 是断掉的那一环；其余字段是明细
+     * 调用方：{@link SparkRunner} 在安装时、以及每轮每次读取前各走一遍。
      */
-    public static String diagnose(ClassLoader loader) {
-        JSONObject out = new JSONObject();
+    public static void logChain(ClassLoader loader) {
         try {
             // 第 0 环：登录状态。未登录时 IM 必然是空的，这不是 bug
             String uid = currentUserId(loader);
-            out.put("uid", uid == null ? "" : uid);
             if (uid == null || uid.isEmpty()) {
-                out.put("ok", false);
-                out.put("step", "login");
-                return out.toString();
+                HookLog.w(TAG, "链路自检断在 login：抖音当前未登录，IM 必然读不到会话");
+                return;
             }
+            HookLog.i(TAG, "链路自检 · 已登录 uid=" + uid);
 
             Class<?> sdkClass = SparkReflect.findClass(CLS_SDK_MANAGER, loader);
-            out.put("sdkClass", sdkClass != null);
             if (sdkClass == null) {
-                out.put("ok", false);
-                out.put("step", "sdk_class");
-                return out.toString();
+                HookLog.w(TAG, "链路自检断在 sdk_class：找不到 " + CLS_SDK_MANAGER);
+                return;
             }
 
             Object sdk = SparkReflect.singleton(CLS_SDK_MANAGER, loader);
-            out.put("sdkInstance", sdk != null);
             if (sdk == null) {
-                out.put("ok", false);
-                out.put("step", "sdk_instance");
-                return out.toString();
+                HookLog.w(TAG, "链路自检断在 sdk_instance：INSTANCE 字段为空");
+                return;
             }
 
             Object client = SparkReflect.call(sdk, "getImSdkClient");
-            out.put("client", client != null);
             if (client == null) {
-                out.put("ok", false);
-                out.put("step", "im_client");
-                return out.toString();
+                HookLog.w(TAG, "链路自检断在 im_client：getImSdkClient 返回 null");
+                return;
             }
 
             Object service = SparkReflect.call(client, "getIIMSdkModelService");
-            out.put("service", service != null);
             if (service == null) {
-                out.put("ok", false);
-                out.put("step", "model_service");
-                return out.toString();
+                HookLog.w(TAG, "链路自检断在 model_service：getIIMSdkModelService 返回 null");
+                return;
             }
 
             Object model = SparkReflect.call(service, "getConversationListModel");
-            out.put("model", model != null);
             if (model == null) {
-                out.put("ok", false);
-                out.put("step", "conversation_model");
-                return out.toString();
+                HookLog.w(TAG, "链路自检断在 conversation_model：getConversationListModel 返回 null");
+                return;
             }
 
             Object raw = SparkReflect.call(model, "getAllConversationSync");
-            out.put("listIsList", raw instanceof List);
-            out.put("listSize", raw instanceof List ? ((List<?>) raw).size() : -1);
             if (!(raw instanceof List)) {
-                out.put("ok", false);
-                out.put("step", "conversation_list");
-                return out.toString();
+                HookLog.w(TAG, "链路自检断在 conversation_list：getAllConversationSync 返回 "
+                        + (raw == null ? "null" : raw.getClass().getName()));
+                return;
             }
 
-            out.put("ok", true);
-            out.put("step", "done");
+            HookLog.i(TAG, "链路自检全通，会话列表 " + ((List<?>) raw).size() + " 个");
         } catch (Throwable t) {
-            try {
-                out.put("ok", false);
-                out.put("step", "exception");
-                out.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
-            } catch (Throwable ignored) {
-            }
+            HookLog.e(TAG, "链路自检本身抛异常", t);
         }
-        return out.toString();
     }
 
     /**
@@ -262,17 +241,23 @@ public final class SparkImBridge {
         long nowSec = System.currentTimeMillis() / 1000L;
         // 自己的 uid：用来从 memberIds 里排除自己，找到「对方」是谁
         String ownerUid = currentUserId(loader);
+        int failed = 0;
         for (Object conv : conversations) {
             try {
                 JSONObject item = snapshotOf(conv, nowSec, loader, ownerUid);
                 if (item != null) {
                     array.put(item);
+                } else {
+                    failed++;
                 }
             } catch (Throwable t) {
                 // 单个会话解析失败不能拖垮整次刷新
-                Log.w(TAG, "单个会话解析失败: " + t);
+                failed++;
+                HookLog.w(TAG, "单个会话解析失败: " + t);
             }
         }
+        HookLog.i(TAG, "快照构建完成：会话 " + conversations.size() + " 个，成功 "
+                + array.length() + " 个，丢弃 " + failed + " 个");
         return array.toString();
     }
 
@@ -285,16 +270,39 @@ public final class SparkImBridge {
     private static String peerUidOf(Object conv, String ownerUid) {
         Object raw = SparkReflect.call(conv, "getMemberIds");
         if (!(raw instanceof List)) {
+            // 「memberIds 拿不到或返回空」是排查方向里的第一种，必须能一眼看出来：
+            // 是 getter 根本不存在（返回 null），还是返回了别的东西。
+            HookLog.w(TAG, "getMemberIds 拿不到：返回 "
+                    + (raw == null ? "null（getter 可能被混淆/改名）"
+                    : raw.getClass().getName() + "（不是 List）"));
             return "";
         }
-        for (Object item : (List<?>) raw) {
+        List<?> members = (List<?>) raw;
+        if (members.isEmpty()) {
+            HookLog.w(TAG, "getMemberIds 返回空列表，对方 uid 无从取起");
+            return "";
+        }
+        for (Object item : members) {
             String uid = item == null ? "" : item.toString();
             if (!uid.isEmpty() && !"0".equals(uid)
                     && (ownerUid == null || !uid.equals(ownerUid))) {
                 return uid;
             }
         }
+        // 走到这里说明成员里只有自己和占位值。把自己 uid 一起打出来，
+        // 才能区分「自己 uid 拿错了」和「真的只有自己」。
+        HookLog.w(TAG, "memberIds " + members.size() + " 个里没有对方（自己 uid="
+                + (ownerUid == null || ownerUid.isEmpty() ? "空！" : shortId(ownerUid))
+                + "），成员=" + members);
         return "";
+    }
+
+    /** uid 只留后四位，日志里能对上就行。 */
+    private static String shortId(String uid) {
+        if (uid == null) {
+            return "?";
+        }
+        return uid.length() <= 4 ? uid : uid.substring(uid.length() - 4);
     }
 
     private static JSONObject snapshotOf(Object conv, long nowSec, ClassLoader loader, String ownerUid) {
@@ -335,10 +343,17 @@ public final class SparkImBridge {
              * 「选择给指定的人续」这个功能就无从谈起。
              */
             String peerUid = peerUidOf(conv, ownerUid);
-            if (!peerUid.isEmpty()) {
+            if (peerUid.isEmpty()) {
+                HookLog.w(TAG, "会话 " + conversationId + " 取不到对方 uid"
+                        + "（memberIds 为空或只有自己），昵称无从查起");
+            } else {
                 String nickname = SparkUserBridge.resolve(loader, peerUid);
                 if (nickname != null && !nickname.isEmpty()) {
                     name = nickname;
+                } else {
+                    // 用户正在报「会话显示数字不是昵称」—— 这一行就是答案所在。
+                    HookLog.w(TAG, "会话 " + conversationId + " 对方 uid=" + peerUid
+                            + " 昵称查不到（链路断/未缓存/对方注销），退回显示会话 ID 后六位");
                 }
             }
         }
@@ -410,7 +425,7 @@ public final class SparkImBridge {
         try {
             root = new JSONObject(raw);
         } catch (Throwable t) {
-            Log.w(TAG, "火花 JSON 解析失败，协议可能变了");
+            HookLog.w(TAG, "火花 JSON 解析失败，协议可能变了: " + t);
             return null;
         }
 

@@ -1,7 +1,5 @@
 package com.zz.douyin;
 
-import android.util.Log;
-
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
@@ -100,25 +98,26 @@ public final class SparkSender {
 
     public static Result sendText(ClassLoader loader, String conversationId, String text, long timeoutSec) {
         if (loader == null) {
-            return Result.failure("没有宿主 ClassLoader");
+            return fail("没有宿主 ClassLoader");
         }
         if (conversationId == null || conversationId.isEmpty()) {
-            return Result.failure("会话 ID 为空");
+            return fail("会话 ID 为空");
         }
         if (text == null || text.trim().isEmpty()) {
-            return Result.failure("文案为空");
+            return fail("文案为空");
         }
 
         Object conversation = findConversation(loader, conversationId);
         if (conversation == null) {
-            return Result.failure("会话不存在或未加载");
+            return fail("会话不存在或未加载（会话列表里找不到 " + conversationId + "）");
         }
+        HookLog.i(TAG, "发送开始 会话=" + conversationId + " 超时=" + timeoutSec + "秒");
 
         try {
             // ── 1. TextContent ──
             Class<?> contentClass = SparkReflect.findClass(CLS_TEXT_CONTENT, loader);
             if (contentClass == null) {
-                return Result.failure("TextContent 类找不到");
+                return fail("TextContent 类找不到（" + CLS_TEXT_CONTENT + "）");
             }
             Object content = contentClass.getDeclaredConstructor().newInstance();
             Method setText = null;
@@ -129,14 +128,14 @@ public final class SparkSender {
                 }
             }
             if (setText == null) {
-                return Result.failure("TextContent.setText 找不到");
+                return fail("TextContent.setText 找不到");
             }
             setText.invoke(content, text);
 
             // ── 2. 序列化 ──
             Class<?> gsonClass = SparkReflect.findClass(CLS_GSON_UTIL, loader);
             if (gsonClass == null) {
-                return Result.failure("GsonUtil 类找不到");
+                return fail("GsonUtil 类找不到（" + CLS_GSON_UTIL + "）");
             }
             Object gson;
             try {
@@ -144,7 +143,7 @@ public final class SparkSender {
                 inst.setAccessible(true);
                 gson = inst.get(null);
             } catch (Throwable t) {
-                return Result.failure("GsonUtil.INSTANCE 找不到");
+                return fail("GsonUtil.INSTANCE 找不到: " + t);
             }
             Method toJson = null;
             for (Method m : gsonClass.getMethods()) {
@@ -154,22 +153,22 @@ public final class SparkSender {
                 }
             }
             if (toJson == null || gson == null) {
-                return Result.failure("GsonUtil.toJson 找不到");
+                return fail("GsonUtil.toJson 找不到");
             }
             Object contentJson;
             try {
                 contentJson = toJson.invoke(gson, content);
             } catch (Throwable t) {
-                return Result.failure("内容序列化失败: " + t);
+                return fail("内容序列化失败: " + t);
             }
             if (!(contentJson instanceof String)) {
-                return Result.failure("序列化结果不是字符串");
+                return fail("序列化结果不是字符串");
             }
 
             // ── 3. MessageBuilder ──
             Object builder = createMessageBuilder(loader);
             if (builder == null) {
-                return Result.failure("消息构造器拿不到");
+                return fail("消息构造器拿不到（getBeanCreateService/createMessageBuilder）");
             }
             Method conversationM = null, msgTypeM = null, contentM = null, buildM = null;
             for (Method m : builder.getClass().getMethods()) {
@@ -186,14 +185,14 @@ public final class SparkSender {
                 }
             }
             if (conversationM == null || msgTypeM == null || contentM == null || buildM == null) {
-                return Result.failure("MessageBuilder 契约变了");
+                return fail("MessageBuilder 契约变了（conversation/msgType/content/build 有缺失）");
             }
             conversationM.invoke(builder, conversation);
             msgTypeM.invoke(builder, MSG_TYPE_TEXT);
             contentM.invoke(builder, contentJson);
             Object message = buildM.invoke(builder);
             if (message == null) {
-                return Result.failure("消息构造失败");
+                return fail("消息构造失败（build 返回 null）");
             }
 
             // ── 4. 直写私有字段（宿主真正读这里）──
@@ -209,12 +208,15 @@ public final class SparkSender {
                 ext.put("old_client_message_id", now);
                 ext.put("im_client_send_msg_time", now);
                 ext.put("a:ntp_ready", "0");
+            } else {
+                HookLog.w(TAG, "消息 getExt 不是 Map（" + (extRaw == null ? "null" : extRaw.getClass().getName())
+                        + "），三个时间戳键没补上");
             }
 
             // ── 6. 发送 ──
             Object utils = messageUtils(loader);
             if (utils == null) {
-                return Result.failure("IMessageUtils 拿不到");
+                return fail("IMessageUtils 拿不到（" + CLS_MESSAGE_UTILS + "）");
             }
             Method sendMethod = null;
             for (Method m : utils.getClass().getMethods()) {
@@ -224,12 +226,12 @@ public final class SparkSender {
                 }
             }
             if (sendMethod == null) {
-                return Result.failure("sendMessage 找不到");
+                return fail("sendMessage 找不到（没有三参重载）");
             }
 
             Class<?> listenerClass = SparkReflect.findClass(CLS_REQUEST_LISTENER, loader);
             if (listenerClass == null) {
-                return Result.failure("IRequestListener 找不到");
+                return fail("IRequestListener 找不到（" + CLS_REQUEST_LISTENER + "）");
             }
 
             SendCallback callback = new SendCallback();
@@ -238,24 +240,31 @@ public final class SparkSender {
                     new Class<?>[]{listenerClass},
                     callback);
 
+            HookLog.i(TAG, "已调 sendMessage，等待回调");
             sendMethod.invoke(utils, message, new HashMap<String, String>(), proxy);
 
             boolean finished = callback.latch.await(
                     Math.max(3L, Math.min(timeoutSec, 120L)), TimeUnit.SECONDS);
             if (!finished) {
-                return Result.failure("发送超时（" + timeoutSec + " 秒无回调）");
+                return fail("发送超时（" + timeoutSec + " 秒无回调）");
             }
             if (callback.error != null) {
-                return Result.failure(callback.error);
+                return fail(callback.error);
             }
+            HookLog.i(TAG, "发送回调 onSuccess 会话=" + conversationId);
             return Result.success();
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            return Result.failure("发送被中断");
+            return fail("发送被中断");
         } catch (Throwable t) {
-            Log.w(TAG, "发送异常: " + t);
-            return Result.failure("发送异常: " + t);
+            return fail("发送异常: " + t);
         }
+    }
+
+    /** 失败一律写日志再返回：发送链路的每一步失败原因都必须在日志页看得见。 */
+    private static Result fail(String reason) {
+        HookLog.w(TAG, "发送失败: " + reason);
+        return Result.failure(reason);
     }
 
     /** 按 conversationId 从会话列表里找。
@@ -267,16 +276,19 @@ public final class SparkSender {
     private static Object findConversation(ClassLoader loader, String conversationId) {
         Object sdk = SparkReflect.singleton("com.bytedance.ies.im.core.sdk.SDKManager", loader);
         if (sdk == null) {
+            HookLog.w(TAG, "找会话失败：SDKManager 单例拿不到");
             return null;
         }
         Object client = SparkReflect.call(sdk, "getImSdkClient");
         Object service = SparkReflect.call(client, "getIIMSdkModelService");
         Object model = SparkReflect.call(service, "getConversationListModel");
         if (model == null) {
+            HookLog.w(TAG, "找会话失败：会话列表模型拿不到（client/service/model 有一层是 null）");
             return null;
         }
         Object raw = SparkReflect.call(model, "getAllConversationSync");
         if (!(raw instanceof List)) {
+            HookLog.w(TAG, "找会话失败：getAllConversationSync 返回的不是 List");
             return null;
         }
         for (Object conv : (List<Object>) raw) {
@@ -288,6 +300,8 @@ public final class SparkSender {
                 return conv;
             }
         }
+        HookLog.w(TAG, "找会话失败：列表里共 " + ((List<?>) raw).size()
+                + " 个会话，没有 " + conversationId);
         return null;
     }
 

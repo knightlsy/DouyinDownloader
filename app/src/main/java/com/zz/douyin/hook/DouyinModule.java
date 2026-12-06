@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedModule;
+import com.zz.douyin.HookLog;
 import com.zz.douyin.SparkRunner;
 
 public final class DouyinModule extends XposedModule {
@@ -25,6 +26,11 @@ public final class DouyinModule extends XposedModule {
         log(Log.INFO, TAG, "module 1.7.7 loaded in " + param.getProcessName()
                 + ", framework=" + getFrameworkName()
                 + ", api=" + getApiVersion());
+        // 这一条要进统一日志：它是「模块真的被框架加载了」的唯一证据。
+        // onModuleLoaded 阶段还没有 Context，HookLog 会先攒着，等第一次 onResume 补发。
+        HookLog.i(TAG, "模块已加载 进程=" + param.getProcessName()
+                + " framework=" + getFrameworkName()
+                + " api=" + getApiVersion());
     }
 
     @Override
@@ -35,6 +41,7 @@ public final class DouyinModule extends XposedModule {
         synchronized (INSTALLED_LOADERS) {
             if (!INSTALLED_LOADERS.add(param.getClassLoader())) {
                 log(Log.DEBUG, TAG, "hooks already installed for this class loader");
+                HookLog.d(TAG, "这个 ClassLoader 已经装过 hook，跳过");
                 return;
             }
         }
@@ -45,7 +52,7 @@ public final class DouyinModule extends XposedModule {
          * 放到后面写的话，一旦开关关着或者前面某步提前 return，外面看到的
          * 就和「模块压根没加载」完全一样，没法区分。
          */
-        beginHookDiag();
+        logBoot();
 
         /*
          * 用户开关。关着就一个 hook 都不装 —— 比「装上了但内部各自判断不干活」干净：
@@ -56,8 +63,7 @@ public final class DouyinModule extends XposedModule {
                 com.zz.douyin.FilterPreferences.NAME);
         if (!com.zz.douyin.FilterPreferences.readModuleEnabled(modulePrefs)) {
             log(Log.INFO, TAG, "模块开关关闭，跳过全部 hook");
-            appendHookDiag("module_enabled", "跳过了全部 hook（App 侧的总开关是关的）");
-            flushHookDiag();
+            HookLog.w(TAG, "模块总开关是关的，一个 hook 都没装（改了要重启抖音才生效）");
             return;
         }
 
@@ -135,33 +141,26 @@ public final class DouyinModule extends XposedModule {
                     SparkRunner.install(this, param.getClassLoader());
                 }
         );
-        flushHookDiag();
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
+        HookLog.i(TAG, "全部 hook 装载流程结束");
     }
 
     private void installSubsystem(String name, HookInstaller installer) {
         try {
             installer.install();
             log(Log.INFO, TAG, "hook subsystem installed: " + name);
-            appendHookDiag(name, "ok");
+            HookLog.i(TAG, "子系统装载成功: " + name);
         } catch (Throwable error) {
             log(Log.ERROR, TAG, "hook subsystem failed: " + name, error);
-            /* 失败原因必须落到远程偏好，不能只进 logcat。
+            /* 失败原因必须进统一日志，不能只进 logcat。
              *
-             * 用户看不到 logcat（那要走 adb），而 hook 跑在抖音进程里、App 的日志页
-             * 也收不到它。所以之前「续火花没生效」这件事，从 App 侧看永远是空白 ——
+             * 用户看不到 logcat（那要走 adb），而 hook 跑在抖音进程里。
+             * 所以「续火花没生效」这件事以前从 App 侧看永远是空白 ——
              * 连「哪个子系统失败、失败在哪一行」都拿不到。
              */
-            appendHookDiag(name, "fail: " + error);
+            HookLog.e(TAG, "子系统装载失败: " + name, error);
         }
-        flushHookDiag();
     }
-
-    /** 诊断缓冲。只在 onPackageReady 这段同步代码里用，不需要考虑并发。 */
-    private final StringBuilder hookDiagBuffer = new StringBuilder();
-
-    /** 「有 Activity 恢复过」只往诊断里记一次。 */
-    private volatile boolean resumedLogged;
 
     /**
      * 取远程偏好，任何失败都只记录、不抛出。
@@ -169,72 +168,41 @@ public final class DouyinModule extends XposedModule {
      * libxposed API 102 的官方契约是 @NonNull + 「框架内嵌时抛
      * UnsupportedOperationException」。以前这里直接调 getRemotePreferences，
      * 一旦框架抛异常，onPackageReady 整个中断，**一个 hook 都装不上**。
-     * 现在失败就退化成 null（各子系统按默认值跑），并把状态写进诊断，
+     * 现在失败就退化成 null（各子系统按默认值跑），并把状态写进日志，
      * 让「配置通道到底通不通」能被看见。
      */
     private SharedPreferences safeRemotePrefs(String name) {
         try {
             SharedPreferences prefs = getRemotePreferences(name);
-            appendHookDiag("remotePrefs[" + name + "]", prefs == null ? "null" : "ok");
+            HookLog.i(TAG, "远程偏好[" + name + "] = " + (prefs == null ? "null" : "ok"));
             return prefs;
         } catch (Throwable error) {
-            appendHookDiag("remotePrefs[" + name + "]", "throw: " + error);
+            HookLog.w(TAG, "远程偏好[" + name + "] 读取抛异常: " + error);
             log(Log.WARN, TAG, "远程偏好不可用: " + name, error);
             return null;
         }
     }
 
-    private void beginHookDiag() {
-        hookDiagBuffer.setLength(0);
+    /** 启动心跳：进程、框架版本、能力位。全部进统一日志。 */
+    private void logBoot() {
+        // 多数情况下这一步还拿不到 Context（onPackageReady 早于 Application 创建），
+        // 拿得到就立刻把日志通道接上；拿不到则由 HookLog 暂存，第一次 onResume 补发。
+        HookLog.init(currentContext());
         String process = "?";
         try {
             // API 28+ 才有静态方法；抖音 minSdk 26，拿不到就算了
             process = android.app.Application.getProcessName();
         } catch (Throwable ignored) {
         }
-        appendHookDiag("boot", "模块已加载 pid=" + android.os.Process.myPid()
-                + " 进程=" + process);
+        HookLog.i(TAG, "onPackageReady pid=" + android.os.Process.myPid() + " 进程=" + process);
         try {
             long props = getFrameworkProperties();
-            appendHookDiag("framework", getFrameworkName() + " " + getFrameworkVersion()
+            HookLog.i(TAG, "框架=" + getFrameworkName() + " " + getFrameworkVersion()
                     + " api=" + getApiVersion()
                     + " props=" + props
                     + " capRemote=" + ((props & io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE) != 0L));
         } catch (Throwable error) {
-            appendHookDiag("framework", "读取失败: " + error);
-        }
-        flushHookDiag();
-    }
-
-    private void appendHookDiag(String name, String value) {
-        hookDiagBuffer.append(name).append(" = ").append(value).append('\n');
-    }
-
-    /**
-     * 把诊断广播给 App。
-     *
-     * hook 侧的远程偏好是**只读**的（libxposed API 102 官方契约：
-     * 「those are read-only in hooked apps」），诊断写不进远程偏好 ——
-     * 这正是前几版「模块自检永远空白」的直接原因。改走和会话快照同一条
-     * 广播通道（那条已验证可用）。
-     *
-     * onPackageReady 阶段可能还拿不到 Context，这时诊断留在 buffer 里，
-     * 下一次 flush（每个子系统结束、以及每次 Activity onResume）再试。
-     */
-    private void flushHookDiag() {
-        if (hookDiagBuffer.length() == 0) {
-            return;
-        }
-        android.content.Context context = currentContext();
-        if (context == null) {
-            log(Log.WARN, TAG, "还没有 Context，诊断暂存 "
-                    + hookDiagBuffer.length() + " 字符待补发");
-            return;
-        }
-        try {
-            com.zz.douyin.SparkEvents.publishDiag(
-                    context, hookDiagBuffer.toString(), null);
-        } catch (Throwable ignored) {
+            HookLog.w(TAG, "框架信息读取失败: " + error);
         }
     }
 
@@ -253,6 +221,9 @@ public final class DouyinModule extends XposedModule {
             return null;
         }
     }
+
+    /** 「有 Activity 恢复过」只记一次：每次 onResume 都记会把日志刷爆。 */
+    private volatile boolean resumedLogged;
 
     @FunctionalInterface
     private interface HookInstaller {
@@ -284,6 +255,16 @@ public final class DouyinModule extends XposedModule {
                 .intercept(chain -> {
                     Object result = chain.proceed();
                     Activity activity = (Activity) chain.getThisObject();
+                    /* 日志通道在这里第一次拿到真正的 Context：
+                     * onPackageReady 阶段攒下的启动日志全靠这次补发。
+                     * 放在最前面 —— 后面任何一步失败都必须已经留下「Activity 恢复过」的证据。
+                     */
+                    HookLog.init(activity.getApplicationContext());
+                    if (!resumedLogged) {
+                        resumedLogged = true;
+                        HookLog.i(TAG, "首个 Activity 恢复: "
+                                + activity.getClass().getName() + "（此前暂存的启动日志已补发）");
+                    }
                     ImmersiveUi.onActivityResumed(activity);
                     /* 续火花借这条 hook 触发，不自己再 hook 一遍 onResume ——
                      * 同一方法重复 hook 会静默失效，整个子系统等于没装。
@@ -293,23 +274,7 @@ public final class DouyinModule extends XposedModule {
                         SparkRunner.onActivityResumed(activity);
                     } catch (Throwable t) {
                         log(Log.WARN, TAG, "spark onResume failed", t);
-                    }
-                    /* 补发诊断：onPackageReady 阶段常常还拿不到 Context，
-                     * 那时候的诊断一直躺在 buffer 里。等 Activity 恢复时进程已经完全
-                     * 起来，这里用 Activity 自己的 Context 再发一次就能落地。
-                     *
-                     * 「恢复过」这一行只记一次：每次 onResume 都往 buffer 里追加的话，
-                     * 长时间使用会把诊断撑到几百行。
-                     */
-                    if (!resumedLogged) {
-                        resumedLogged = true;
-                        hookDiagBuffer.append("resumed = 至少有一个 Activity 恢复过\n");
-                    }
-                    try {
-                        com.zz.douyin.SparkEvents.publishDiag(
-                                activity.getApplicationContext(),
-                                hookDiagBuffer.toString(), null);
-                    } catch (Throwable ignored) {
+                        HookLog.e(TAG, "续火花 onResume 回调抛异常", t);
                     }
                     return result;
                 });

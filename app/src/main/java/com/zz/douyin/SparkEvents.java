@@ -29,18 +29,24 @@ import org.json.JSONObject;
  * （见 {@code VideoDownloader.publishHistory}）：显式写模块自己的
  * applicationId，release 变体带 `.release` 后缀也不能写死。
  *
- * ## 三条广播
+ * ## 两条广播
  *
  * - {@link #ACTION_SNAPSHOT}：会话快照。**覆盖写**，代表「此刻的真实状态」。
  *   字段是单字母缩写，因为广播 extra 有 16KB 上限（几十个会话会长到临界）。
  * - {@link #ACTION_RESULT}：一轮执行的结果摘要。**追加写**，是流水账。
- * - {@link #ACTION_DIAG}：诊断。hook 侧的远程偏好是**只读**的（libxposed API 102
- *   官方契约：read-only in hooked apps），诊断写不进远程偏好，只能走这条广播。
+ *
+ * 诊断不再走广播：模块装载结果、读取链路每一环、发送每一步，全部改成
+ * {@link HookLog} 的日志，和 App 自己的日志进同一个仓库（来源 HOOK）。
  *
  * ## 为什么要带版本号
  *
  * App 侧可能同时收到多个进程（抖音主进程 + 可能的 push 进程）发来的广播。
  * 不带序号的话，旧快照可能后到并覆盖新快照。这里用时间戳当隐式版本。
+ *
+ * ## {@link #send} 的可见性
+ *
+ * 包内可见：{@link HookLog} 复用这一条已验证可用的发送路径，
+ * 不重新实现一遍 setPackage / 共享身份那套容易写错的东西。
  */
 public final class SparkEvents {
 
@@ -48,13 +54,10 @@ public final class SparkEvents {
 
     public static final String ACTION_SNAPSHOT = "com.zz.douyin.SPARK_SNAPSHOT";
     public static final String ACTION_RESULT = "com.zz.douyin.SPARK_RESULT";
-    public static final String ACTION_DIAG = "com.zz.douyin.SPARK_DIAG";
 
     /** 广播里携带数据的 key。 */
     public static final String EXTRA_JSON = "json";
     public static final String EXTRA_AT = "at";
-    /** 模块装载诊断（各子系统 ok/fail 的多行文本）。 */
-    public static final String EXTRA_BOOT = "boot";
 
     private SparkEvents() {
     }
@@ -156,37 +159,8 @@ public final class SparkEvents {
         });
     }
 
-    /**
-     * 发诊断。
-     *
-     * 两段互相独立，**传 null 表示「这一段不更新」** —— 模块装载诊断和续火花
-     * 读取诊断是两条不同的发送路径，谁也不该把对方刚写的文件清掉。
-     *
-     * @param boot 模块装载诊断（多行文本），null 表示本次不带
-     * @param json 续火花读取诊断（JSON），null 表示本次不带
-     */
-    public static void publishDiag(Context context, String boot, String json) {
-        if (context == null) {
-            return;
-        }
-        boolean hasBoot = boot != null && !boot.isEmpty();
-        boolean hasJson = json != null && !json.isEmpty();
-        if (!hasBoot && !hasJson) {
-            return;
-        }
-        send(context, ACTION_DIAG, intent -> {
-            if (hasBoot) {
-                intent.putExtra(EXTRA_BOOT, boot);
-            }
-            if (hasJson) {
-                intent.putExtra(EXTRA_JSON, json);
-            }
-            intent.putExtra(EXTRA_AT, System.currentTimeMillis());
-        });
-    }
-
     /** 统一的发送入口：显式指向模块自己的包，API 34+ 顺带共享发送方身份。 */
-    private static void send(Context context, String action, IntentFiller filler) {
+    static void send(Context context, String action, IntentFiller filler) {
         try {
             Intent intent = new Intent(action);
             // 关键：必须是模块自己的 applicationId，不能用 context.getPackageName()
@@ -231,7 +205,7 @@ public final class SparkEvents {
     }
 
     /** 给 Intent 填 extra 的小回调。 */
-    private interface IntentFiller {
+    interface IntentFiller {
         void fill(Intent intent);
     }
 }

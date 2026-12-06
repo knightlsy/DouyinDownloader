@@ -10,6 +10,8 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
 
+import com.knightlsy.douyin.data.LogStore;
+
 /**
  * App 进程与 LSPosed 服务之间的桥。
  *
@@ -125,6 +127,16 @@ public final class XposedServiceBridge implements XposedServiceHelper.OnServiceL
     public void onServiceBind(XposedService boundService) {
         service = boundService;
         Log.i(TAG, "LSPosed 服务已连接");
+        // 连接状态是「设置能不能存」的前置条件，必须进统一日志：
+        // 用户报「设置存不进去」时，第一条要看的就是这一行。
+        try {
+            LogStore.i(TAG, "LSPosed 服务已连接：" + describe()
+                    + "，远程偏好[" + FilterPreferences.NAME + "]="
+                    + (prefs(FilterPreferences.NAME) != null ? "ok" : "null")
+                    + "，远程偏好[" + SparkPreferences.NAME + "]="
+                    + (prefs(SparkPreferences.NAME) != null ? "ok" : "null"));
+        } catch (Throwable ignored) {
+        }
         notifyChanged();
     }
 
@@ -134,6 +146,10 @@ public final class XposedServiceBridge implements XposedServiceHelper.OnServiceL
             service = null;
         }
         Log.i(TAG, "LSPosed 服务已断开");
+        try {
+            LogStore.w(TAG, "LSPosed 服务已断开：之后所有设置都写不进去，hook 侧读到的仍是旧值");
+        } catch (Throwable ignored) {
+        }
         notifyChanged();
     }
 }

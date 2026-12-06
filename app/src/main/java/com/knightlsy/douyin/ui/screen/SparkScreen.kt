@@ -28,10 +28,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.SparkConfigStore
 import com.knightlsy.douyin.data.SparkRepository
 import com.knightlsy.douyin.ui.components.BgCheckBox
@@ -60,49 +60,6 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * 因为 App 进程根本拿不到会话列表 —— 那些数据只存在于抖音进程里。
  * 用户点「刷新」时，实际上是把抖音拉起来让它重新读一遍。
  */
-
-/**
- * 把 hook 写的诊断 JSON 翻译成用户能懂的一句话 + 该怎么办。
- *
- * 这些文案对着 [com.zz.douyin.SparkImBridge.diagnose] 的 step 取值，
- * 改那边记得同步这里。
- */
-private fun describeDiag(raw: String): Pair<String, String>? {
-    /* 诊断是空的 —— 这是最要紧的一种情况，必须说清楚。
-     *
-     * hook 装好的那一刻就会写一次诊断，所以只要模块真的跑起来了，这里就不可能
-     * 是空的。空只意味着一件事：模块根本没跑到抖音进程里。
-     *
-     * 之前这种情况显示的是「还没有读到会话」，用户看不出区别，只能反复试。
-     */
-    if (raw.isBlank()) {
-        return "还没收到抖音那边的回应" to
-            "说明模块这一侧没跑起来。检查 LSPosed 里本模块是否启用、作用域是否勾了抖音，" +
-            "然后从最近任务里把抖音划掉再打开一次。"
-    }
-    return try {
-        val o = org.json.JSONObject(raw)
-        when {
-            o.optBoolean("ok", false) && o.optInt("listSize", 0) == 0 ->
-                "连上了，但会话列表是空的" to "如果抖音里明明有私信，可能是当前账号刚登录还没同步，过一会儿再刷新。"
-            o.optBoolean("ok", false) -> null
-            !o.optString("uid", "").isNotEmpty() ->
-                "抖音还没有登录" to "IM 模块未登录时读不到任何会话，先在抖音里登好账号。"
-            o.optString("step") == "sdk_class" ->
-                "找不到 IM 模块入口" to "抖音版本可能变了，这条链路要按当前版本重新对一遍。"
-            o.optString("step") in listOf("sdk_instance", "im_client", "model_service", "conversation_model") ->
-                "IM 模块还没就绪" to "先打开抖音、点进「消息」页看一会儿，再回来点「刷新状态」。"
-            o.optString("step") == "conversation_list" ->
-                "会话列表读不出来" to "在抖音里下拉刷新一次消息列表，再回来刷新。"
-            o.has("error") ->
-                "读取出错" to (o.optString("error") + " —— 在抖音里打开消息页后重试。")
-            else -> "读不到会话" to "先打开抖音并进一次「消息」页，再回来刷新。"
-        }
-    } catch (_: Throwable) {
-        null
-    }
-}
-
 
 /**
  * 把抖音拉到前台。
@@ -197,7 +154,6 @@ fun SparkScreen() {
         config = next
         SparkConfigStore.save(next)
     }
-
     val cfg = config
     val pending = sessions.count { it.needsRenew }
     val lastRun = results.firstOrNull()
@@ -273,6 +229,11 @@ fun SparkScreen() {
                          * 勾选路径优先，因为「挑了人」是更明确的意图。
                          */
                         val picked = pickedIds
+                        LogStore.i(
+                            "spark",
+                            if (picked.isEmpty()) "点击「按规则续全部」"
+                            else "点击「续选中的 ${picked.size} 个」",
+                        )
                         val accepted = if (picked.isNotEmpty()) {
                             SparkConfigStore.requestRenewSelected(picked)
                         } else {
@@ -290,6 +251,12 @@ fun SparkScreen() {
                                 pickedIds = emptySet()
                             }
                             val launched = launchDouyin(context)
+                            // 「请求写进去了但抖音没拉起来」是静默失败的高发点，必须留痕
+                            LogStore.i(
+                                "spark",
+                                if (launched) "已拉起抖音，hook 会在 onResume 里读到请求"
+                                else "没能拉起抖音（getLaunchIntentForPackage 返回 null），请求会滞留到 5 分钟有效期结束",
+                            )
                             Toast.makeText(
                                 context,
                                 when {
@@ -315,6 +282,7 @@ fun SparkScreen() {
                          * 因为盘上的快照本来就还是旧的那份。真正的刷新必须让抖音
                          * 进程里的 hook 重新去读一遍会话。
                          */
+                        LogStore.i("spark", "点击「刷新状态」（只读不发消息）")
                         if (!SparkConfigStore.forceRefresh()) {
                             Toast.makeText(
                                 context,
@@ -323,6 +291,11 @@ fun SparkScreen() {
                             ).show()
                         } else {
                             val launched = launchDouyin(context)
+                            LogStore.i(
+                                "spark",
+                                if (launched) "已拉起抖音重新读取会话"
+                                else "没能拉起抖音，快照不会更新",
+                            )
                             Toast.makeText(
                                 context,
                                 if (launched) "已通知抖音重新读取，几秒后再点一次看结果"
@@ -342,18 +315,27 @@ fun SparkScreen() {
             Spacer(Modifier.height(10.dp))
 
             if (sessions.isEmpty()) {
-                val diag = remember(refreshed) { describeDiag(SparkConfigStore.readDiag(context)) }
-                if (diag != null) {
-                    Text(diag.first, fontSize = 13.sp, color = c.ink)
-                    Spacer(Modifier.height(4.dp))
-                    Text(diag.second, fontSize = 12.sp, color = c.ink3, lineHeight = 17.sp)
-                } else {
-                    Text(
-                        "还没有读到会话。打开一次抖音、进一次「消息」页，再回来点「刷新状态」。",
-                        fontSize = 13.sp,
-                        color = c.ink3,
-                    )
-                }
+                /* 这里不再放诊断卡、不再翻译诊断 JSON。
+                 *
+                 * 「为什么读不到会话」的答案（未登录 / SDK 类找不到 / client 为空 /
+                 * 列表为空 / 昵称查不到）现在全部在日志里，来源标 HOOK，
+                 * 和 App 自己的操作日志在同一条时间线上。用户在「设置 → 日志」
+                 * 一屏就能看全，不用在几个半真半假的状态卡之间来回猜。
+                 */
+                Text(
+                    "还没有读到会话。打开一次抖音、进一次「消息」页，再回来点「刷新状态」。",
+                    fontSize = 13.sp,
+                    color = c.ink3,
+                    lineHeight = 18.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "还是空的？去「设置 → 日志」看来源为 HOOK 的那几行，" +
+                        "它们会写明卡在哪一环（未登录 / IM 未就绪 / 昵称查不到）。",
+                    fontSize = 12.sp,
+                    color = c.ink4,
+                    lineHeight = 17.sp,
+                )
             } else {
                 // 需要续的排前面，其余按最近消息时间倒序
                 val ordered = sessions.sortedWith(
@@ -374,10 +356,28 @@ fun SparkScreen() {
                         checked = s.id in pickedIds,
                         onCheck = { want ->
                             pickedIds = if (want) pickedIds + s.id else pickedIds - s.id
+                            // 勾选决定「这一轮给谁发私信」，属于能定位故障的动作，留痕
+                            LogStore.i(
+                                "spark",
+                                (if (want) "勾选会话 " else "取消勾选会话 ") + s.name +
+                                    "（当前共选 " + pickedIds.size + " 个）",
+                            )
                         },
                         forceState = state,
                         onCycle = if (conf == null) null else {
-                            { persist(cycleForce(conf, s.id, renewIds, skipIds)) }
+                            {
+                                val next = cycleForce(conf, s.id, renewIds, skipIds)
+                                persist(next)
+                                LogStore.i(
+                                    "spark",
+                                    "手动指定 ${s.name} → " +
+                                        when {
+                                            next.forcedRenew.splitIds().contains(s.id) -> "必续"
+                                            next.forcedSkip.splitIds().contains(s.id) -> "不续"
+                                            else -> "按规则"
+                                        },
+                                )
+                            }
                         },
                     )
                 }
@@ -387,9 +387,6 @@ fun SparkScreen() {
                 }
             }
         }
-
-        // ── 自检：让用户不用抓日志也能看到卡在哪 ──
-        SelfCheckCard(refreshed)
 
         // ── 规则 ──
         if (cfg != null) {
@@ -408,90 +405,6 @@ fun SparkScreen() {
     }
 }
 
-
-/**
- * 模块自检卡。
- *
- * ## 为什么要有它
- *
- * hook 跑在抖音进程里，它打的日志进 logcat —— 那要走 adb 才能看到，手机上没有入口。
- * App 的日志页只收 App 自己的日志。于是「续火花为什么没生效」这个问题，
- * 从用户视角永远是「一片空白」，只能反复试、反复发版。
- *
- * 现在模块在启动最开头就把心跳和每个子系统的装载结果广播过来（hook 侧远程偏好
- * 只读，写不进去），这里直接摊开给人看：一眼就知道模块跑没跑、哪个子系统失败了、
- * 失败原因是什么。
- */
-@Composable
-private fun SelfCheckCard(refreshed: Int) {
-    val c = LocalBgColors.current
-    val context = LocalContext.current
-    var expanded by remember { mutableStateOf(false) }
-    // 诊断从本应用私有目录读（hook 广播写入），刷新时重读一次
-    val diagPair = remember(refreshed) { SparkConfigStore.readHookDiag(context) }
-    val boot = diagPair.first
-    val sparkDiag = diagPair.second
-
-    BgGlassCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            BgSectionLabel("模块自检", accent = if (boot.isBlank()) "!" else "OK")
-            Spacer(Modifier.weight(1f))
-            BgGhostButton(
-                text = if (expanded) "收起" else "展开",
-                onClick = { expanded = !expanded },
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        if (boot.isBlank()) {
-            Text(
-                "模块没有在抖音进程里留下任何记录。",
-                fontSize = 12.sp,
-                color = c.accent,
-                lineHeight = 17.sp,
-            )
-            Text(
-                "检查：LSPosed 里本模块是否启用、作用域是否勾了抖音，然后把抖音从最近任务划掉重开，" +
-                    "打开一次抖音再回到本页点「刷新状态」。",
-                fontSize = 12.sp,
-                color = c.ink3,
-                lineHeight = 17.sp,
-            )
-        } else {
-            Text("模块已加载，下面是各部分的装载结果", fontSize = 12.sp, color = c.ink2)
-        }
-        if (expanded) {
-            Spacer(Modifier.height(8.dp))
-            if (boot.isNotBlank()) {
-                BgMonoLabel(text = "HOOK")
-                Text(
-                    boot.trim(),
-                    fontSize = 10.5.sp,
-                    color = c.ink3,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 15.sp,
-                )
-                Spacer(Modifier.height(6.dp))
-            }
-            if (sparkDiag.isNotBlank()) {
-                BgMonoLabel(text = "续火花读取")
-                Text(
-                    sparkDiag.trim(),
-                    fontSize = 10.5.sp,
-                    color = c.ink3,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 15.sp,
-                )
-            } else if (boot.isNotBlank()) {
-                Text(
-                    "续火花还没写出读取诊断 —— 它那一段可能失败了，看上面 HOOK 里 spark renew 那行。",
-                    fontSize = 11.sp,
-                    color = c.accent,
-                    lineHeight = 16.sp,
-                )
-            }
-        }
-    }
-}
 
 @Composable
 private fun NotConnectedCard() {

@@ -3,7 +3,6 @@ package com.zz.douyin;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -67,7 +66,7 @@ public final class SparkRunner {
     /**
      * 远程偏好当前能不能拿到。
      *
-     * 写进诊断里 —— 「hook 侧到底有没有拿到远程偏好」这件事必须能被看见，
+     * 每次状态变化都写一条日志 —— 「hook 侧到底有没有拿到远程偏好」这件事必须能被看见，
      * 否则一旦拿不到就只剩一片空白，谁也说不清是链路断了还是没跑到。
      */
     private static volatile String prefsStatus = "unknown";
@@ -95,9 +94,6 @@ public final class SparkRunner {
      */
     private static volatile long lastConsumedForceAt = 0L;
 
-    /** 最近一次读取诊断，广播给 App 用。 */
-    private static volatile String lastSparkDiag = "";
-
     /** 读不到会话时的最大重试次数。 */
     private static final int MAX_READ_ATTEMPTS = 3;
 
@@ -114,84 +110,26 @@ public final class SparkRunner {
 
     private static volatile long lastAutoCheckAt = 0L;
 
-    /** 诊断写入的节流时间。诊断本身要跑五层反射 + 拷一次会话列表，不宜每次切页都做。 */
-    private static final long DIAG_INTERVAL_MS = 30_000L;
+    /** 读取链路自检的节流时间。它要跑五层反射 + 拷一次会话列表，不宜每次切页都做。 */
+    private static final long CHAIN_LOG_INTERVAL_MS = 30_000L;
 
-    private static volatile long lastDiagAt = 0L;
+    private static volatile long lastChainLogAt = 0L;
 
-    /** 立刻写一次诊断。 */
-    private static void writeDiagNow(ClassLoader loader) {
-        if (loader == null) {
-            Log.w(TAG, "ClassLoader 为空，无法诊断");
-            return;
-        }
-        String json;
-        try {
-            json = SparkImBridge.diagnose(loader);
-        } catch (Throwable t) {
-            json = "{\"ok\":false,\"step\":\"diagnose_threw\",\"error\":\"" + t + "\"}";
-            Log.w(TAG, "诊断本身抛异常: " + t, t);
-        }
-        json = withRuntimeInfo(json);
-        lastSparkDiag = json;
-        publishDiag();
-        lastDiagAt = System.currentTimeMillis();
-    }
-
-    /**
-     * 把运行时信息（框架名 / API / 能力位 / 远程偏好状态）拼进诊断 JSON。
-     *
-     * 这几项是「hook 侧到底能不能拿到配置」的直接答案。少了它们，
-     * 一旦远程偏好拿不到，外面看到的还是只有「读不到会话」，没法区分
-     * 是 IM 链路断了还是配置通道断了。
-     */
-    private static String withRuntimeInfo(String json) {
-        try {
-            org.json.JSONObject out = new org.json.JSONObject(json);
-            io.github.libxposed.api.XposedModule m = xposedModule;
-            if (m != null) {
-                try {
-                    out.put("framework", m.getFrameworkName() + " " + m.getFrameworkVersion());
-                    out.put("api", m.getApiVersion());
-                    long props = m.getFrameworkProperties();
-                    out.put("props", props);
-                    // PROP_CAP_REMOTE = 1L << 1：框架是否提供远程偏好/远程文件
-                    out.put("capRemote", (props & io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE) != 0L);
-                } catch (Throwable t) {
-                    out.put("frameworkError", String.valueOf(t));
-                }
-            }
-            out.put("remotePrefs", prefsStatus);
-            return out.toString();
-        } catch (Throwable t) {
-            return json;
-        }
-    }
-
-    /**
-     * 把诊断广播给 App。
-     *
-     * hook 侧远程偏好只读，诊断写不进远程偏好 —— 这条广播是唯一能把它送到
-     * App 的路（和会话快照同一条通道，那条已验证可用）。
-     */
-    private static void publishDiag() {
-        Context ctx = appContext;
-        if (ctx == null) {
-            // onPackageReady 阶段还没有 Context；下一次 onResume 会补发
-            Log.w(TAG, "还没有 Context，诊断暂存待发");
-            return;
-        }
-        SparkEvents.publishDiag(ctx, null, lastSparkDiag);
-    }
-
-    /** 带节流的诊断写入。 */
-    private static void maybeWriteDiag() {
+    /** 带节流地把读取链路每一环写一遍日志。 */
+    private static void maybeLogChain() {
         long now = System.currentTimeMillis();
-        if (now - lastDiagAt < DIAG_INTERVAL_MS) {
+        if (now - lastChainLogAt < CHAIN_LOG_INTERVAL_MS) {
             return;
         }
-        lastDiagAt = now;
-        writeDiagNow(hostLoader);
+        lastChainLogAt = now;
+        ClassLoader loader = hostLoader;
+        if (loader == null) {
+            HookLog.w(TAG, "读取链路自检跳过：ClassLoader 为空");
+            return;
+        }
+        SparkImBridge.logChain(loader);
+        // 昵称链路单独一条：它和会话读取是两回事，断了只表现为「名字变成数字」
+        SparkUserBridge.logChain(loader);
     }
 
     private SparkRunner() {
@@ -200,11 +138,10 @@ public final class SparkRunner {
     /**
      * 装子系统。由 DouyinModule 在 onPackageReady 里调用。
      *
-     * 只做「记住 ClassLoader 和偏好 + 写一次初始诊断」，不 hook 任何方法 ——
+     * 只做「记住 ClassLoader 和偏好 + 写一次初始日志」，不 hook 任何方法 ——
      * 触发点由模块主体的 onResume hook 回调（见 onActivityResumed 的说明）。
      *
      * @param loader 宿主 ClassLoader
-     * @param prefs  远程偏好（LSPosed 托管，App 侧写的是同一份）
      */
     public static void install(io.github.libxposed.api.XposedModule module,
                                ClassLoader loader) {
@@ -213,21 +150,22 @@ public final class SparkRunner {
         }
         hostLoader = loader;
         xposedModule = module;
-        // 真正读之前一律走 sparkPrefs() 现取；这里只探一次，把状态记进诊断
+        // 真正读之前一律走 sparkPrefs() 现取；这里只探一次，把状态记进日志
         sparkPrefs();
 
-        /* 装完立刻跑一次诊断。
+        /* 装完立刻把读取链路走一遍。
          *
-         * 这是「hook 确实活过」的唯一证据。之前只在真正跑一轮时才写诊断，而那一轮
+         * 这是「hook 确实活过」的唯一证据。之前只在真正跑一轮时才做，而那一轮
          * 要同时满足总开关 + 「打开抖音时自动续」+ 允许时段 —— 条件不满足时
          * App 那边只能看到一片空白，完全分不清「模块没生效」和「生效了但读不到数据」。
          *
-         * 注意 onPackageReady 阶段还没有 Context，诊断只能暂存，
-         * 等第一次 onResume 时由 publishDiag() 广播出去。
+         * 注意 onPackageReady 阶段还没有 Context，日志由 HookLog 暂存，
+         * 等第一次 onResume 时补发。
          */
-        writeDiagNow(loader);
+        SparkImBridge.logChain(loader);
+        lastChainLogAt = System.currentTimeMillis();
 
-        Log.i(TAG, "续火花子系统已就绪");
+        HookLog.i(TAG, "续火花子系统已就绪");
 
     /*
      * 触发点故意**不**在这里 hook Activity.onResume。
@@ -236,7 +174,7 @@ public final class SparkRunner {
      * （setId "douyin-immersive-activity-resume"）。libxposed 对同一方法重复 hook
      * 会静默失效 —— 不抛异常、不报错，那个子系统看起来装上了，interceptor 却
      * 永远不会被调用。表现就是「设置页什么都没有、日志一片空白」，因为
-     * 连 install 之后的诊断都跑不到。
+     * 连 install 之后的日志都跑不到。
      *
      * 所以改成由主体那条 onResume hook 回调进来：一条 hook、两处消费。
      */
@@ -247,7 +185,7 @@ public final class SparkRunner {
      *
      * 官方 API 102 的契约是 @NonNull + 「框架内嵌时抛 UnsupportedOperationException」，
      * 但实现未必守约：拿不到就是拿不到，而且**不会报任何错**（各处的读取都带默认值）。
-     * 所以这里把结果记进 {@link #prefsStatus}，让诊断能说出「到底拿到没有」。
+     * 所以这里把结果记进 {@link #prefsStatus} 并写日志，让「到底拿到没有」能被看见。
      */
     private static SharedPreferences sparkPrefs() {
         SharedPreferences cached = modulePrefs;
@@ -256,28 +194,38 @@ public final class SparkRunner {
         }
         io.github.libxposed.api.XposedModule m = xposedModule;
         if (m == null) {
-            prefsStatus = "no-module";
+            setPrefsStatus("no-module");
             return null;
         }
         try {
             SharedPreferences fresh = m.getRemotePreferences(SparkPreferences.NAME);
-            prefsStatus = fresh == null ? "null" : "ok";
+            setPrefsStatus(fresh == null ? "null" : "ok");
             if (fresh != null) {
                 modulePrefs = fresh;
             }
             return fresh;
         } catch (Throwable t) {
-            prefsStatus = "throw: " + t;
+            setPrefsStatus("throw: " + t);
             return null;
+        }
+    }
+
+    /** 状态变化才写日志，否则每次 onResume 都会刷一条没信息量的重复行。 */
+    private static void setPrefsStatus(String status) {
+        String previous = prefsStatus;
+        prefsStatus = status;
+        if (!status.equals(previous)) {
+            HookLog.i(TAG, "远程偏好[" + SparkPreferences.NAME + "] 状态: "
+                    + previous + " → " + status);
         }
     }
 
     /**
      * 由 DouyinModule 的 onResume hook 回调进来。
      *
-     * 每次 Activity 恢复都走这里：先刷新诊断（节流 30 秒），再看要不要执行。
-     * 诊断放在前面是刻意的 —— 即使开关全关、一次都不执行，App 那边也能看到
-     * 「此刻能不能读到会话」，而不是只剩一片空白。
+     * 每次 Activity 恢复都走这里：先接上日志通道并刷新读取链路（节流 30 秒），
+     * 再看要不要执行。链路日志放在前面是刻意的 —— 即使开关全关、一次都不执行，
+     * 用户在日志页也能看到「此刻能不能读到会话」，而不是只剩一片空白。
      */
     public static void onActivityResumed(Activity activity) {
         if (activity == null) {
@@ -285,12 +233,11 @@ public final class SparkRunner {
         }
         try {
             appContext = activity.getApplicationContext();
-            // install 阶段还没有 Context，诊断是暂存的；这里第一次拿到 Context 就补发一次
-            publishDiag();
-            maybeWriteDiag();
+            HookLog.init(appContext);
+            maybeLogChain();
             maybeAutoRun();
         } catch (Throwable t) {
-            Log.w(TAG, "onResume 检查失败: " + t);
+            HookLog.e(TAG, "onResume 检查失败", t);
         }
     }
 
@@ -332,6 +279,7 @@ public final class SparkRunner {
         if (refreshOnly) {
             handledRefreshAt = refreshAt;
             lastConsumedForceAt = 0L;
+            HookLog.i(TAG, "收到「只刷新」请求 at=" + refreshAt + "，开始读取会话（不发消息）");
             dispatchRefresh();
             return;
         }
@@ -348,6 +296,7 @@ public final class SparkRunner {
         if (!selected.isEmpty() && forced) {
             handledForceRunAt = forceAt;
             lastConsumedForceAt = forceAt;
+            HookLog.i(TAG, "收到手选名单请求 at=" + forceAt + "，共 " + selected.size() + " 个会话");
             dispatchSelected(SparkPreferences.read(prefs), selected);
             return;
         }
@@ -362,6 +311,7 @@ public final class SparkRunner {
             // 开关关着时把手动请求标记为已处理，否则它会一直滞留到过期
             if (forced) {
                 handledForceRunAt = forceAt;
+                HookLog.w(TAG, "收到手动请求但续火花总开关是关的，本次不执行（请求已作废）");
             }
             return;
         }
@@ -369,25 +319,33 @@ public final class SparkRunner {
         if (forced) {
             handledForceRunAt = forceAt;
             lastConsumedForceAt = forceAt;
+            HookLog.i(TAG, "收到「立即续一次」请求 at=" + forceAt);
             // auto=false：手动补一次之后，当天的自动触发仍然应该发生
             dispatch(config, false);
             return;
         }
 
-        // 以下都是自动触发的条件
+        // 以下都是自动触发的条件。每一条不满足都写日志：
+        // 「为什么今天没自动续」是用户最常问、而以前完全看不到答案的问题。
         if (!config.autoRun) {
+            HookLog.i(TAG, "自动续未开启，本次不执行");
             return;
         }
         String today = todayKey();
         if (today.equals(lastAutoRunDay)) {
+            HookLog.i(TAG, "今天（" + today + "）已经自动跑过，本次不执行");
             return;
         }
         Calendar cal = Calendar.getInstance();
         int minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE);
         if (!config.inSendWindow(minuteOfDay)) {
+            HookLog.i(TAG, "当前 " + (minuteOfDay / 60) + ":" + (minuteOfDay % 60)
+                    + " 不在允许时段 " + (config.windowStartMin / 60) + ":" + (config.windowStartMin % 60)
+                    + "-" + (config.windowEndMin / 60) + ":" + (config.windowEndMin % 60) + "，本次不执行");
             return;
         }
         lastConsumedForceAt = 0L;
+        HookLog.i(TAG, "满足自动触发条件（开关开 + 今天未跑 + 时段内），开始一轮");
         dispatch(config, true);
     }
 
@@ -399,6 +357,7 @@ public final class SparkRunner {
     public static boolean runNow() {
         SparkPreferences.Config config = SparkPreferences.read(sparkPrefs());
         if (!config.enabled) {
+            HookLog.w(TAG, "runNow 被调用但总开关是关的");
             return false;
         }
         lastConsumedForceAt = 0L;
@@ -415,18 +374,20 @@ public final class SparkRunner {
         final Context ctx = appContext;
         final ClassLoader loader = hostLoader;
         if (ctx == null || loader == null) {
-            Log.w(TAG, "上下文或 ClassLoader 还没就绪");
+            HookLog.w(TAG, "起不了这一轮：上下文或 ClassLoader 还没就绪"
+                    + "（ctx=" + (ctx != null) + " loader=" + (loader != null) + "）");
             return false;
         }
         if (!RUNNING.compareAndSet(false, true)) {
-            Log.i(TAG, "已有一轮在执行，本次跳过");
+            HookLog.i(TAG, "已有一轮在执行，本次跳过");
             return false;
         }
+        HookLog.i(TAG, "开始一轮（" + (auto ? "自动" : "手动") + "）");
         Thread worker = new Thread(() -> {
             try {
                 execute(ctx, loader, config, auto, false, null);
             } catch (Throwable t) {
-                Log.e(TAG, "执行失败: " + t, t);
+                HookLog.e(TAG, "执行失败", t);
             } finally {
                 RUNNING.set(false);
             }
@@ -447,18 +408,19 @@ public final class SparkRunner {
         final Context ctx = appContext;
         final ClassLoader loader = hostLoader;
         if (ctx == null || loader == null) {
-            Log.w(TAG, "上下文或 ClassLoader 还没就绪，无法刷新");
+            HookLog.w(TAG, "刷新起不来：上下文或 ClassLoader 还没就绪"
+                    + "（ctx=" + (ctx != null) + " loader=" + (loader != null) + "）");
             return;
         }
         if (!RUNNING.compareAndSet(false, true)) {
-            Log.i(TAG, "已有一轮在执行，本次刷新跳过");
+            HookLog.i(TAG, "已有一轮在执行，本次刷新跳过");
             return;
         }
         Thread worker = new Thread(() -> {
             try {
                 execute(ctx, loader, SparkPreferences.read(sparkPrefs()), false, true, null);
             } catch (Throwable t) {
-                Log.e(TAG, "刷新失败: " + t, t);
+                HookLog.e(TAG, "刷新失败", t);
             } finally {
                 RUNNING.set(false);
             }
@@ -478,18 +440,19 @@ public final class SparkRunner {
         final Context ctx = appContext;
         final ClassLoader loader = hostLoader;
         if (ctx == null || loader == null) {
-            Log.w(TAG, "上下文或 ClassLoader 还没就绪");
+            HookLog.w(TAG, "手选起不来：上下文或 ClassLoader 还没就绪"
+                    + "（ctx=" + (ctx != null) + " loader=" + (loader != null) + "）");
             return;
         }
         if (!RUNNING.compareAndSet(false, true)) {
-            Log.i(TAG, "已有一轮在执行，本次手选跳过");
+            HookLog.i(TAG, "已有一轮在执行，本次手选跳过");
             return;
         }
         Thread worker = new Thread(() -> {
             try {
                 execute(ctx, loader, config, false, false, selected);
             } catch (Throwable t) {
-                Log.e(TAG, "手选执行失败: " + t, t);
+                HookLog.e(TAG, "手选执行失败", t);
             } finally {
                 RUNNING.set(false);
             }
@@ -518,25 +481,28 @@ public final class SparkRunner {
          * 所以读不到就等一会儿再读，而不是当场判定「没数据」。三次重试总计约 65 秒，
          * 覆盖用户「打开抖音 → 划两下 → 点开消息」这段最常见的动作。
          *
-         * 每一轮都把诊断广播给 App：万一三次都失败，App 那边能看到卡在第几环
-         * （未登录 / SDK 类找不到 / client 为空 / model 为空 / 列表为空），
-         * 而不是只看到一片空白。诊断不能写远程偏好（hook 侧只读），只能走广播。
+         * 每次尝试前都把读取链路每一环写一遍日志：万一三次都失败，用户在日志页能看到
+         * 卡在第几环（未登录 / SDK 类找不到 / client 为空 / model 为空 / 列表为空），
+         * 而不是只看到一片空白。
          */
         String snapshotJson = "";
         List<Session> sessions = new ArrayList<>();
         for (int attempt = 0; attempt <= MAX_READ_ATTEMPTS; attempt++) {
-            writeDiagNow(loader);
+            HookLog.i(TAG, "第 " + (attempt + 1) + "/" + (MAX_READ_ATTEMPTS + 1) + " 次读取会话");
+            SparkImBridge.logChain(loader);
             snapshotJson = SparkImBridge.buildSnapshot(loader);
             sessions = parseSnapshot(snapshotJson);
+            HookLog.i(TAG, "本次读到会话 " + sessions.size() + " 个");
             if (!sessions.isEmpty()) {
                 break;
             }
             if (attempt < MAX_READ_ATTEMPTS) {
-                Log.i(TAG, "第 " + (attempt + 1) + " 次读取为空，等待后重试");
+                HookLog.i(TAG, "读取为空，等 " + (READ_RETRY_DELAYS_MS[attempt] / 1000) + " 秒后重试");
                 try {
                     Thread.sleep(READ_RETRY_DELAYS_MS[attempt]);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
+                    HookLog.w(TAG, "重试等待被中断，本轮终止");
                     break;
                 }
             }
@@ -545,9 +511,9 @@ public final class SparkRunner {
         SparkEvents.publishSnapshot(ctx, snapshotJson);
 
         if (sessions.isEmpty()) {
-            // 三次都读不到：写诊断（上面已写），不发结果广播
-            // —— App 上显示「扫描 0 个」会让用户以为规则没生效，实际是没读到数据
-            Log.w(TAG, "重试 " + MAX_READ_ATTEMPTS + " 次后仍无会话，本轮不执行");
+            // 三次都读不到：不发结果广播 —— App 上显示「扫描 0 个」会让用户以为
+            // 规则没生效，实际是没读到数据。原因看上面每一条链路日志。
+            HookLog.w(TAG, "重试 " + (MAX_READ_ATTEMPTS + 1) + " 次后仍无会话，本轮不执行（原因见上面的读取链路日志）");
             return;
         }
 
@@ -557,7 +523,7 @@ public final class SparkRunner {
         List<Session> candidates = handPicked
                 ? pickSelected(sessions, selected)
                 : pick(sessions, config);
-        Log.i(TAG, "扫描 " + sessions.size() + "，命中 " + candidates.size()
+        HookLog.i(TAG, "扫描 " + sessions.size() + "，命中 " + candidates.size()
                 + (handPicked ? "（手选）" : "（规则）"));
 
         if (refreshOnly) {
@@ -571,11 +537,12 @@ public final class SparkRunner {
              * App 收到后不会清掉用户刚写进去的一次性请求。
              */
             SparkEvents.publishRefreshResult(ctx, sessions.size(), candidates.size());
-            Log.i(TAG, "刷新完成：会话 " + sessions.size() + "，命中 " + candidates.size() + "（未发送）");
+            HookLog.i(TAG, "刷新完成：会话 " + sessions.size() + "，命中 " + candidates.size() + "（未发送）");
             return;
         }
 
         if (candidates.isEmpty()) {
+            HookLog.i(TAG, "没有命中任何会话，本轮不发消息");
             SparkEvents.publishResult(
                     ctx, sessions.size(), 0, 0, 0, false, "", consumedForceAt);
             if (auto) {
@@ -594,6 +561,8 @@ public final class SparkRunner {
         for (int i = 0; i < candidates.size(); i++) {
             Session session = candidates.get(i);
             String text = render(config.template, session);
+            HookLog.i(TAG, "发送 " + (i + 1) + "/" + candidates.size() + " → " + session.name
+                    + "（会话 " + session.id + "，文案 " + text.length() + " 字）");
 
             SparkSender.Result result = SparkSender.sendText(
                     loader, session.id, text, config.sendTimeoutSec);
@@ -613,13 +582,14 @@ public final class SparkRunner {
             if (result.ok) {
                 sent++;
                 consecutiveFailures = 0;
+                HookLog.i(TAG, "发送成功 → " + session.name);
             } else {
                 failed++;
                 consecutiveFailures++;
-                Log.w(TAG, "发送失败 " + session.name + ": " + result.error);
+                HookLog.w(TAG, "发送失败 " + session.name + ": " + result.error);
                 if (consecutiveFailures >= config.maxFailures) {
                     aborted = true;
-                    Log.w(TAG, "连续失败 " + consecutiveFailures + " 次，熔断中止本轮");
+                    HookLog.w(TAG, "连续失败 " + consecutiveFailures + " 次，熔断中止本轮");
                     break;
                 }
             }
@@ -642,7 +612,7 @@ public final class SparkRunner {
             lastAutoRunDay = todayKey();
         }
 
-        Log.i(TAG, "本轮完成：成功 " + sent + "，失败 " + failed + (aborted ? "，已熔断" : ""));
+        HookLog.i(TAG, "本轮完成：成功 " + sent + "，失败 " + failed + (aborted ? "，已熔断" : ""));
     }
 
     /**
@@ -761,7 +731,7 @@ public final class SparkRunner {
                 }
             }
         } catch (Throwable t) {
-            Log.w(TAG, "快照解析失败: " + t);
+            HookLog.w(TAG, "快照 JSON 解析失败: " + t);
         }
         return out;
     }

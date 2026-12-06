@@ -1,9 +1,7 @@
 package com.knightlsy.douyin.data
 
-import android.content.Context
 import android.content.SharedPreferences
 import com.zz.douyin.SparkPreferences
-import com.zz.douyin.SparkStore
 import com.zz.douyin.XposedServiceBridge
 
 /**
@@ -66,7 +64,12 @@ object SparkConfigStore {
      * @return null 表示 LSPosed 未连接，UI 应禁用而不是显示默认值
      */
     fun load(): Config? {
-        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return null
+        val prefs = XposedServiceBridge.prefs(PREF_NAME)
+        if (prefs == null) {
+            // 「设置页一片空白」和「设置存不进去」是同一个原因，这里必须留痕
+            LogStore.w("spark", "读取续火花配置失败：LSPosed 服务未连接或远程偏好拿不到")
+            return null
+        }
         return try {
             Config(
                 enabled = prefs.getBoolean(SparkPreferences.KEY_ENABLED, false),
@@ -89,7 +92,8 @@ object SparkConfigStore {
                 forcedRenew = prefs.getString(SparkPreferences.KEY_FORCED_RENEW, "") ?: "",
                 forcedSkip = prefs.getString(SparkPreferences.KEY_FORCED_SKIP, "") ?: "",
             )
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            LogStore.e("spark", "读取续火花配置抛异常: ${e.message}")
             null
         }
     }
@@ -101,9 +105,13 @@ object SparkConfigStore {
      *         不能当成保存成功
      */
     fun save(config: Config): Boolean {
-        val prefs: SharedPreferences = XposedServiceBridge.prefs(PREF_NAME) ?: return false
+        val prefs: SharedPreferences = XposedServiceBridge.prefs(PREF_NAME)
+        if (prefs == null) {
+            LogStore.w("spark", "保存续火花设置失败：LSPosed 未连接，一个字都没写进去")
+            return false
+        }
         return try {
-            prefs.edit()
+            val ok = prefs.edit()
                 .putBoolean(SparkPreferences.KEY_ENABLED, config.enabled)
                 .putBoolean(SparkPreferences.KEY_AUTO_RUN, config.autoRun)
                 .putBoolean(SparkPreferences.KEY_RENEW_STATE2, config.renewState2)
@@ -121,7 +129,20 @@ object SparkConfigStore {
                 .putString(SparkPreferences.KEY_FORCED_RENEW, config.forcedRenew)
                 .putString(SparkPreferences.KEY_FORCED_SKIP, config.forcedSkip)
                 .commit()
-        } catch (_: Throwable) {
+            // 这里是「用户拨了开关但功能没反应」最常见的静默失败点：
+            // commit() 返回 false 时界面上一点异常都看不出来。
+            if (ok) {
+                LogStore.i(
+                    "spark",
+                    "设置已保存：总开关=${config.enabled} 自动续=${config.autoRun} " +
+                        "必续=${config.forcedRenew.ifEmpty { "无" }} 不续=${config.forcedSkip.ifEmpty { "无" }}",
+                )
+            } else {
+                LogStore.e("spark", "设置写入远程偏好失败（commit 返回 false），hook 侧读到的还是旧值")
+            }
+            ok
+        } catch (e: Throwable) {
+            LogStore.e("spark", "保存续火花设置抛异常: ${e.message}")
             false
         }
     }
@@ -140,28 +161,27 @@ object SparkConfigStore {
      * @return false 表示 LSPosed 未连接，请求没写进去
      */
     fun forceRun(): Boolean {
-        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return false
+        val prefs = XposedServiceBridge.prefs(PREF_NAME)
+        if (prefs == null) {
+            LogStore.w("spark", "「按规则续全部」没写进去：LSPosed 未连接")
+            return false
+        }
         return try {
-            prefs.edit()
+            val ok = prefs.edit()
                 .remove(SparkPreferences.KEY_SELECTED_IDS)
                 .putLong(SparkPreferences.KEY_FORCE_RUN_AT, System.currentTimeMillis())
                 .commit()
-        } catch (_: Throwable) {
+            if (ok) {
+                LogStore.i("spark", "已写入「按规则续全部」请求，等待抖音被拉起后执行")
+            } else {
+                LogStore.e("spark", "「按规则续全部」写入远程偏好失败（commit 返回 false）")
+            }
+            ok
+        } catch (e: Throwable) {
+            LogStore.e("spark", "「按规则续全部」抛异常: ${e.message}")
             false
         }
     }
-
-    /**
-     * 最近一次读取诊断（hook 侧写的 JSON）。
-     *
-     * hook 跑在抖音进程，它的日志进 logcat，本应用的日志页看不到 ——
-     * 所以「为什么读不到会话」必须由它主动送过来，UI 才能告诉用户卡在哪。
-     *
-     * 通道是广播 → [SparkStore]：hook 侧的远程偏好是**只读**的
-     * （libxposed API 102 官方契约），hook 写不进远程偏好，只能靠广播把诊断
-     * 送到本应用私有目录。
-     */
-    fun readDiag(context: Context): String = SparkStore.readDiag(context)
 
     /**
      * 请求 hook 只读一遍、不发消息。
@@ -170,12 +190,23 @@ object SparkConfigStore {
      * 避免「想刷新一下」变成「意外把消息发了」。
      */
     fun forceRefresh(): Boolean {
-        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return false
+        val prefs = XposedServiceBridge.prefs(PREF_NAME)
+        if (prefs == null) {
+            LogStore.w("spark", "「刷新状态」没写进去：LSPosed 未连接")
+            return false
+        }
         return try {
-            prefs.edit()
+            val ok = prefs.edit()
                 .putLong(SparkPreferences.KEY_FORCE_REFRESH_AT, System.currentTimeMillis())
                 .commit()
-        } catch (_: Throwable) {
+            if (ok) {
+                LogStore.i("spark", "已写入「刷新状态」请求（只读不发消息）")
+            } else {
+                LogStore.e("spark", "「刷新状态」写入远程偏好失败（commit 返回 false）")
+            }
+            ok
+        } catch (e: Throwable) {
+            LogStore.e("spark", "「刷新状态」抛异常: ${e.message}")
             false
         }
     }
@@ -189,28 +220,29 @@ object SparkConfigStore {
      * @return false 表示 LSPosed 未连接
      */
     fun requestRenewSelected(ids: Collection<String>): Boolean {
-        if (ids.isEmpty()) return false
-        val prefs = XposedServiceBridge.prefs(PREF_NAME) ?: return false
+        if (ids.isEmpty()) {
+            LogStore.w("spark", "「续选中的」没有选中任何人，忽略")
+            return false
+        }
+        val prefs = XposedServiceBridge.prefs(PREF_NAME)
+        if (prefs == null) {
+            LogStore.w("spark", "「续选中的 ${ids.size} 个」没写进去：LSPosed 未连接")
+            return false
+        }
         return try {
-            prefs.edit()
+            val ok = prefs.edit()
                 .putString(SparkPreferences.KEY_SELECTED_IDS, ids.joinToString(","))
                 .putLong(SparkPreferences.KEY_FORCE_RUN_AT, System.currentTimeMillis())
                 .commit()
-        } catch (_: Throwable) {
+            if (ok) {
+                LogStore.i("spark", "已写入「续选中的 ${ids.size} 个」请求，等待抖音被拉起后执行")
+            } else {
+                LogStore.e("spark", "「续选中的」写入远程偏好失败（commit 返回 false）")
+            }
+            ok
+        } catch (e: Throwable) {
+            LogStore.e("spark", "「续选中的」抛异常: ${e.message}")
             false
         }
     }
-
-    /**
-     * 模块侧的可视诊断。
-     *
-     * 返回两段：模块启动心跳 + 各子系统装载结果；以及续火花自己的读取诊断。
-     * 这两段能回答「模块跑到没有」「哪个子系统失败」「续火花卡在哪」。
-     *
-     * 两段都从本应用私有目录读（[SparkStore]），由 hook 广播写入 ——
-     * 不依赖 LSPosed 服务是否连上。这一点很关键：服务没连上恰恰是最需要
-     * 看到诊断的时候。
-     */
-    fun readHookDiag(context: Context): Pair<String, String> =
-        SparkStore.readBoot(context) to SparkStore.readDiag(context)
 }

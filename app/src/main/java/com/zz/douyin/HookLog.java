@@ -1,0 +1,323 @@
+package com.zz.douyin;
+
+import android.content.Context;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * hook 侧唯一的日志入口。
+ *
+ * ## 为什么需要它
+ *
+ * hook 跑在抖音进程里，它打的日志进的是 logcat —— 那要走 adb 才能看到，手机上
+ * 没有入口。所以「抖音那边到底发生了什么」这件事，从用户视角永远是空白。
+ *
+ * 这里做一件事：每条日志同时写 logcat（保留原有排查手段）并通过广播送到 App，
+ * 由 {@link HookLogReceiver} 写进统一的日志仓库（来源标 HOOK）。
+ *
+ * ## 怎么保证不拖慢抖音主线程
+ *
+ * 调用方线程上只做四件纯内存的事：写一条 logcat、截断字符串、过一个限流计数、
+ * 往有界队列里 {@code offer} 一条记录。**没有任何 IPC、没有任何反射、没有任何
+ * 锁等待**。真正序列化 + 发广播全在一条守护线程上做。
+ *
+ * 具体约束：
+ *
+ * - **限流**：每 1 秒窗口最多转发 {@link #MAX_PER_WINDOW} 条。其中 I/D 最多占
+ *   {@link #LOW_PRIORITY_BUDGET} 条，剩下的名额只有 W/E 能用 —— 出错时不会被
+ *   一堆「正常」日志挤掉。超出的一律丢弃，并在下一个窗口开头补一条
+ *   「限流丢弃 N 条」的汇总（W 级，绕过限流，保证这条一定送到）。
+ * - **截断**：单条消息最多 {@link #MAX_MSG_CHARS} 字符，tag 最多
+ *   {@link #MAX_TAG_CHARS} 字符。
+ * - **有界队列**：队列满直接丢（并计入汇总），绝不阻塞调用方。
+ * - **合批**：一条广播最多带 {@link #BATCH_MAX} 条，最多等
+ *   {@link #BATCH_WAIT_MS} 毫秒 —— 广播次数比日志条数少一个数量级。
+ * - **没有 Context 时**：onPackageReady 阶段还没有 Context，这时的日志先攒在
+ *   有界的暂存区里（{@link #PENDING_CAPACITY} 条），{@link #init} 拿到 Context
+ *   后再灌进队列。
+ *
+ * 宁可丢日志，也绝不拖慢抖音 —— 用户在抖音里刷视频的手感比日志完整性重要得多。
+ */
+public final class HookLog {
+
+    /** 广播 action。App 侧 {@link HookLogReceiver} 接。 */
+    public static final String ACTION = "com.zz.douyin.HOOK_LOG";
+
+    /** 广播里携带数据的 key：JSON 数组，元素 {"l","t","m","at"}。 */
+    public static final String EXTRA_BATCH = "batch";
+
+    /** 每秒最多转发多少条。 */
+    private static final int MAX_PER_WINDOW = 20;
+
+    /** 其中 I/D 最多占多少条。剩下 {@code MAX_PER_WINDOW - LOW_PRIORITY_BUDGET}
+     *  个名额留给 W/E。 */
+    private static final int LOW_PRIORITY_BUDGET = 12;
+
+    private static final long WINDOW_MS = 1_000L;
+
+    private static final int MAX_MSG_CHARS = 500;
+    private static final int MAX_TAG_CHARS = 32;
+
+    private static final int QUEUE_CAPACITY = 64;
+    private static final int PENDING_CAPACITY = 100;
+    private static final int BATCH_MAX = 10;
+    private static final long BATCH_WAIT_MS = 200L;
+
+    private static final Object LOCK = new Object();
+    private static final ArrayBlockingQueue<Entry> QUEUE = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+    private static final Deque<Entry> PENDING = new ArrayDeque<>();
+
+    private static volatile Context appContext;
+    private static volatile boolean workerStarted;
+
+    // 限流账本，只在 LOCK 内读写
+    private static long windowStart = 0L;
+    private static int forwarded = 0;
+    private static int lowForwarded = 0;
+    private static int dropped = 0;
+
+    private HookLog() {
+    }
+
+    /**
+     * 告诉日志通道当前进程里的 Context。
+     *
+     * 由 {@link SparkRunner#onActivityResumed} 在第一次拿到 Context 时调用；
+     * 之前攒在暂存区里的日志这时才真正送得出去。
+     */
+    public static void init(Context context) {
+        if (context == null) {
+            return;
+        }
+        Context app = context.getApplicationContext();
+        if (app == null) {
+            app = context;
+        }
+        appContext = app;
+        startWorker();
+        List<Entry> stash;
+        synchronized (LOCK) {
+            if (PENDING.isEmpty()) {
+                return;
+            }
+            stash = new ArrayList<>(PENDING);
+            PENDING.clear();
+        }
+        for (Entry entry : stash) {
+            QUEUE.offer(entry);
+        }
+    }
+
+    public static void d(String tag, String msg) {
+        write('D', tag, msg);
+    }
+
+    public static void i(String tag, String msg) {
+        write('I', tag, msg);
+    }
+
+    public static void w(String tag, String msg) {
+        write('W', tag, msg);
+    }
+
+    public static void e(String tag, String msg) {
+        write('E', tag, msg);
+    }
+
+    /** 带异常：只取异常的 toString，堆栈留给 logcat（广播里带堆栈太占带宽）。 */
+    public static void e(String tag, String msg, Throwable error) {
+        write('E', tag, msg + " ← " + error);
+    }
+
+    private static void write(char level, String tag, String msg) {
+        if (tag == null) {
+            tag = "hook";
+        }
+        if (msg == null) {
+            msg = "";
+        }
+        // logcat 不限流：它是本地环形缓冲，代价极低，而且 adb 排查时需要完整
+        switch (level) {
+            case 'D':
+                Log.d(tag, msg);
+                break;
+            case 'W':
+                Log.w(tag, msg);
+                break;
+            case 'E':
+                Log.e(tag, msg);
+                break;
+            default:
+                Log.i(tag, msg);
+                break;
+        }
+
+        boolean high = level == 'W' || level == 'E';
+        Entry entry = null;
+        Entry summary = null;
+        synchronized (LOCK) {
+            long now = System.currentTimeMillis();
+            if (now - windowStart >= WINDOW_MS) {
+                windowStart = now;
+                forwarded = 0;
+                lowForwarded = 0;
+                if (dropped > 0) {
+                    // 汇总自己必须送到，所以它绕过限流，只占一个名额
+                    summary = new Entry('W', "hooklog",
+                            "限流丢弃 " + dropped + " 条（每秒上限 " + MAX_PER_WINDOW
+                                    + " 条，I/D 最多 " + LOW_PRIORITY_BUDGET + " 条）",
+                            now);
+                    dropped = 0;
+                    forwarded = 1;
+                }
+            }
+            if (forwarded < MAX_PER_WINDOW && (high || lowForwarded < LOW_PRIORITY_BUDGET)) {
+                forwarded++;
+                if (!high) {
+                    lowForwarded++;
+                }
+                entry = new Entry(level, clip(tag, MAX_TAG_CHARS),
+                        clip(msg, MAX_MSG_CHARS), now);
+            } else {
+                dropped++;
+            }
+        }
+
+        if (summary != null) {
+            enqueue(summary);
+        }
+        if (entry != null) {
+            enqueue(entry);
+        }
+    }
+
+    /** 非阻塞入队。队列满就丢，丢的条数算进下一个窗口的汇总。 */
+    private static void enqueue(Entry entry) {
+        if (appContext == null) {
+            synchronized (LOCK) {
+                if (PENDING.size() >= PENDING_CAPACITY) {
+                    PENDING.pollFirst();
+                    dropped++;
+                }
+                PENDING.addLast(entry);
+            }
+            return;
+        }
+        startWorker();
+        if (!QUEUE.offer(entry)) {
+            synchronized (LOCK) {
+                dropped++;
+            }
+        }
+    }
+
+    private static void startWorker() {
+        if (workerStarted) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (workerStarted) {
+                return;
+            }
+            workerStarted = true;
+        }
+        Thread worker = new Thread(HookLog::drainLoop, "douyin-hook-log");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private static void drainLoop() {
+        List<Entry> batch = new ArrayList<>(BATCH_MAX);
+        while (true) {
+            try {
+                Entry first = QUEUE.take();
+                batch.clear();
+                batch.add(first);
+                long deadline = System.currentTimeMillis() + BATCH_WAIT_MS;
+                while (batch.size() < BATCH_MAX) {
+                    long wait = deadline - System.currentTimeMillis();
+                    if (wait <= 0L) {
+                        break;
+                    }
+                    Entry next = QUEUE.poll(wait, TimeUnit.MILLISECONDS);
+                    if (next == null) {
+                        break;
+                    }
+                    batch.add(next);
+                }
+                flush(batch);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Throwable ignored) {
+                // 日志通道自己绝不能把宿主搞崩
+            }
+        }
+    }
+
+    private static void flush(List<Entry> batch) {
+        Context context = appContext;
+        if (context == null) {
+            // 理论上 init 之后才起 worker，这里只是防御
+            synchronized (LOCK) {
+                for (Entry entry : batch) {
+                    if (PENDING.size() >= PENDING_CAPACITY) {
+                        PENDING.pollFirst();
+                    }
+                    PENDING.addLast(entry);
+                }
+            }
+            return;
+        }
+        String json;
+        try {
+            JSONArray array = new JSONArray();
+            for (Entry entry : batch) {
+                JSONObject object = new JSONObject();
+                object.put("l", String.valueOf(entry.level));
+                object.put("t", entry.tag);
+                object.put("m", entry.msg);
+                object.put("at", entry.at);
+                array.put(object);
+            }
+            json = array.toString();
+        } catch (Throwable error) {
+            Log.w("hooklog", "hook 日志批次序列化失败", error);
+            return;
+        }
+        // 发送方式与已验证可用的会话快照通道完全一致（显式 setPackage 到模块自己的
+        // applicationId + API 34+ 共享发送方身份），不重新发明一套。
+        SparkEvents.send(context, ACTION, intent -> intent.putExtra(EXTRA_BATCH, json));
+    }
+
+    private static String clip(String value, int max) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= max ? value : value.substring(0, max);
+    }
+
+    /** 一条待转发的日志。字段都是已经截断过的。 */
+    private static final class Entry {
+        final char level;
+        final String tag;
+        final String msg;
+        final long at;
+
+        Entry(char level, String tag, String msg, long at) {
+            this.level = level;
+            this.tag = tag;
+            this.msg = msg;
+            this.at = at;
+        }
+    }
+}

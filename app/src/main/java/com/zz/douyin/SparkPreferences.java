@@ -84,18 +84,6 @@ public final class SparkPreferences {
     public static final String KEY_FORCE_RUN_AT = "force_run_at";
 
     /**
-     * 最近一次的读取诊断（JSON）。
-     *
-     * hook 在抖音进程里，它打的日志进 logcat，App 的日志页看不到 ——
-     * 用户那边只剩「没有数据」四个字，什么线索都没有。
-     *
-     * 诊断**不能**写在这里：hook 侧远程偏好只读。改由
-     * {@link SparkEvents#publishDiag} 广播到 App，落盘在 App 私有目录
-     * （{@link SparkStore#readDiag}）。这个键保留只为兼容旧版本写下的值。
-     */
-    public static final String KEY_DIAG = "diag";
-
-    /**
      * 只刷新、不发送的请求时间戳。
      *
      * 「立即续一次」和「刷新状态」是两件事：前者会真的发私信，后者只想看看
