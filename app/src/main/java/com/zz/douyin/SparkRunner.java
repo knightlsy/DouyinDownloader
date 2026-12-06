@@ -19,7 +19,6 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import io.github.libxposed.api.XposedModule;
 
 /**
  * 续火花的规则执行层。
@@ -112,12 +111,13 @@ public final class SparkRunner {
     /**
      * 装子系统。由 DouyinModule 在 onPackageReady 里调用。
      *
-     * @param module 用于 hook 的模块实例
+     * 只做「记住 ClassLoader 和偏好 + 写一次初始诊断」，不 hook 任何方法 ——
+     * 触发点由模块主体的 onResume hook 回调（见 onActivityResumed 的说明）。
+     *
      * @param loader 宿主 ClassLoader
      * @param prefs  远程偏好（LSPosed 托管，App 侧写的是同一份）
      */
-    public static void install(XposedModule module, ClassLoader loader, SharedPreferences prefs)
-            throws NoSuchMethodException {
+    public static void install(ClassLoader loader, SharedPreferences prefs) {
         if (!INSTALLED.compareAndSet(false, true)) {
             return;
         }
@@ -133,27 +133,39 @@ public final class SparkRunner {
          */
         writeDiagNow(loader);
 
-        Method onResume = Activity.class.getDeclaredMethod("onResume");
-        module.hook(onResume)
-                .setId("douyin-spark-on-resume")
-                .setExceptionMode(XposedModule.ExceptionMode.PROTECTIVE)
-                .intercept(chain -> {
-                    Object result = chain.proceed();
-                    try {
-                        Activity activity = (Activity) chain.getThisObject();
-                        if (activity != null) {
-                            appContext = activity.getApplicationContext();
-                            // 每次页面恢复都顺手刷新诊断（带节流）：App 看到的应该是
-                            // 「此刻能读到什么」，而不是 install 那一刻的旧快照
-                            maybeWriteDiag();
-                            maybeAutoRun();
-                        }
-                    } catch (Throwable t) {
-                        Log.w(TAG, "onResume 触发检查失败: " + t);
-                    }
-                    return result;
-                });
-        Log.i(TAG, "续火花子系统已安装");
+        Log.i(TAG, "续火花子系统已就绪");
+
+    /*
+     * 触发点故意**不**在这里 hook Activity.onResume。
+     *
+     * DouyinModule 的 hookActivityLifecycle 已经 hook 了同一个方法
+     * （setId "douyin-immersive-activity-resume"）。libxposed 对同一方法重复 hook
+     * 会静默失效 —— 不抛异常、不报错，那个子系统看起来装上了，interceptor 却
+     * 永远不会被调用。表现就是「设置页什么都没有、日志一片空白」，因为
+     * 连 install 之后的诊断都跑不到。
+     *
+     * 所以改成由主体那条 onResume hook 回调进来：一条 hook、两处消费。
+     */
+    }
+
+    /**
+     * 由 DouyinModule 的 onResume hook 回调进来。
+     *
+     * 每次 Activity 恢复都走这里：先刷新诊断（节流 30 秒），再看要不要执行。
+     * 诊断放在前面是刻意的 —— 即使开关全关、一次都不执行，App 那边也能看到
+     * 「此刻能不能读到会话」，而不是只剩一片空白。
+     */
+    public static void onActivityResumed(Activity activity) {
+        if (activity == null) {
+            return;
+        }
+        try {
+            appContext = activity.getApplicationContext();
+            maybeWriteDiag();
+            maybeAutoRun();
+        } catch (Throwable t) {
+            Log.w(TAG, "onResume 检查失败: " + t);
+        }
     }
 
     /**

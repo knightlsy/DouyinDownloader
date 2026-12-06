@@ -123,7 +123,7 @@ public final class DouyinModule extends XposedModule {
                     SharedPreferences sparkPreferences = getRemotePreferences(
                             com.zz.douyin.SparkPreferences.NAME
                     );
-                    SparkRunner.install(this, param.getClassLoader(), sparkPreferences);
+                    SparkRunner.install(param.getClassLoader(), sparkPreferences);
                 }
         );
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
@@ -167,7 +167,17 @@ public final class DouyinModule extends XposedModule {
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    ImmersiveUi.onActivityResumed((Activity) chain.getThisObject());
+                    Activity activity = (Activity) chain.getThisObject();
+                    ImmersiveUi.onActivityResumed(activity);
+                    /* 续火花借这条 hook 触发，不自己再 hook 一遍 onResume ——
+                     * 同一方法重复 hook 会静默失效，整个子系统等于没装。
+                     * 单独 try/catch：续火花出问题不能连累沉浸式 UI。
+                     */
+                    try {
+                        SparkRunner.onActivityResumed(activity);
+                    } catch (Throwable t) {
+                        log(Log.WARN, TAG, "spark onResume failed", t);
+                    }
                     return result;
                 });
 
