@@ -1,5 +1,6 @@
 package com.knightlsy.douyin.ui.screen
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
@@ -46,6 +47,7 @@ import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.data.ReleaseNotes
 import com.knightlsy.douyin.data.UpdateChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -58,6 +60,8 @@ private data class UpdateInfo(
     val version: String = "",
     val downloadUrl: String = "",
     val releaseNotes: String = "",
+    /** [releaseNotes] 里合并了几个版本的更新内容。>1 时界面上提示「含 N 个版本」。 */
+    val notesVersionCount: Int = 1,
     /** 最后一次完成打包的日期（yyyy-MM-dd），取自 Release 的发布时间 */
     val packagedAt: String = "",
     /**
@@ -78,16 +82,38 @@ private fun formatPackagedAt(iso: String): String = try {
 }
 
 /**
- * 检查更新并取「本版更新内容」。
+ * 检查更新并取更新内容。
  *
- * 先问自有服务器，失败才回退 GitHub。这个顺序很重要：
- * GitHub 的匿名 API 在国内会被限流（实测 60 次/小时/IP，超了直接 403），
- * 而 403 的响应体里根本没有 body 字段 —— 老实现用正则去抠 body，
- * 匹配不到就得到空串，界面上「本版更新内容」整块消失，而且看不出原因。
- * 自有服务器的 release_notes 字段稳定可用，所以让它当第一优先级。
+ * 主路径是 GitHub 的 Release **列表**接口：它能一次拿到多个版本的 tag_name + body，
+ * 跨版本升级时可以把「当前之后、最新之前（含）」的版本全部列出来。
+ * 只问 /releases/latest 的话，用户从 1.15.0 升到 1.15.7 只能看到 1.15.7 改了什么，
+ * 中间 1.15.1~1.15.6 全丢。
+ *
+ * 列表接口失败（国内匿名 API 常被限流 403、或直接不可达）时退回自有服务器那条路：
+ * 它只给最新一版的 release_notes，显示单版本内容，但不整块失败。
  */
-private suspend fun checkUpdate(): UpdateInfo = withContext(Dispatchers.IO) {
-    checkFromServer() ?: checkFromGithub()
+private suspend fun checkUpdate(context: Context): UpdateInfo = withContext(Dispatchers.IO) {
+    val current = BuildConfig.VERSION_NAME
+
+    val github = UpdateChecker(context).fetchGithubReleases(current)
+    if (github != null) {
+        return@withContext UpdateInfo(
+            hasUpdate = ReleaseNotes.compareVersions(github.latestVersion, current) > 0,
+            version = github.latestVersion,
+            downloadUrl = github.downloadUrl,
+            releaseNotes = github.notes.text,
+            notesVersionCount = github.notes.versionCount,
+            packagedAt = github.publishedAt.let {
+                if (it.isBlank()) "" else formatPackagedAt(it)
+            }
+        )
+    }
+
+    android.util.Log.w("AboutScreen", "GitHub releases list unavailable, fallback to server")
+    checkFromServer() ?: UpdateInfo(
+        hasUpdate = false,
+        error = "检查失败：网络不可用或更新服务暂时无法访问，请稍后重试",
+    )
 }
 
 /**
@@ -121,10 +147,12 @@ private fun checkFromServer(): UpdateInfo? = try {
             // 服务器说 has_update 也未必真的更新（缓存/回滚可能返回旧版号），
             // 再比一次版本号，避免把「装回旧版」当成更新推给用户。
             hasUpdate = obj.optBoolean("has_update") &&
-                compareVersions(version, BuildConfig.VERSION_NAME) > 0,
+                ReleaseNotes.compareVersions(version, BuildConfig.VERSION_NAME) > 0,
             version = version,
             downloadUrl = obj.optString("download_url"),
-            releaseNotes = obj.optString("release_notes"),
+            // 这条路只有最新一版的内容。仍然过一遍 markdown 清理，
+            // 保证和 GitHub 那条路显示出来的格式是同一套。
+            releaseNotes = ReleaseNotes.toPlainText(obj.optString("release_notes")),
             packagedAt = obj.optString("published_at").let {
                 if (it.isBlank()) "" else formatPackagedAt(it)
             }
@@ -133,63 +161,6 @@ private fun checkFromServer(): UpdateInfo? = try {
 } catch (e: Exception) {
     android.util.Log.w("AboutScreen", "server check failed: ${e.message?.take(60)}")
     null
-}
-
-/** 版本号逐段数值比较（1.14.10 > 1.14.9，字符串比较会反过来）。 */
-private fun compareVersions(a: String, b: String): Int {
-    val left = a.split('.').mapNotNull { it.toIntOrNull() }
-    val right = b.split('.').mapNotNull { it.toIntOrNull() }
-    for (i in 0 until maxOf(left.size, right.size)) {
-        val l = left.getOrElse(i) { 0 }
-        val r = right.getOrElse(i) { 0 }
-        if (l != r) return l.compareTo(r)
-    }
-    return 0
-}
-
-/** GitHub 兜底。匿名访问经常 403，所以只当备用。 */
-private suspend fun checkFromGithub(): UpdateInfo = withContext(Dispatchers.IO) {
-    try {
-        val url = URL("https://api.github.com/repos/knightlsy/DouyinDownloader/releases/latest")
-        val conn = url.openConnection()
-        conn.setRequestProperty("Accept", "application/vnd.github.v3+json")
-        conn.setRequestProperty("User-Agent", "DouyinDownloader-Android")
-        val json = conn.getInputStream().use { it.bufferedReader().readText() }
-
-        val tagMatch = Regex(""""tag_name"\s*:\s*"(v[^"]+)""""").find(json)
-        val version = tagMatch?.groupValues?.get(1)?.replace("v", "")
-            ?: return@withContext UpdateInfo(
-                hasUpdate = false,
-                error = "检查失败：更新服务返回了无法解析的数据",
-            )
-
-        val downloadMatch = Regex(""""browser_download_url"\s*:\s*"([^"]*\.apk)"""").find(json)
-        val downloadUrl = downloadMatch?.groupValues?.get(1) ?: ""
-
-        val bodyMatch = Regex(""""body"\s*:\s*"((?:[^"\\]|\\.)*)"\s*[,}]""").find(json)
-        val notes = bodyMatch?.groupValues?.get(1)?.replace("\\n", "\n")?.replace("\\\"", "\"") ?: ""
-
-        // 打包时间：Release 的发布时间即最后一次打包成功的时刻
-        val publishedMatch = Regex(""""published_at"\s*:\s*"([^"]+)"""").find(json)
-        val packagedAt = publishedMatch?.groupValues?.get(1)?.let { formatPackagedAt(it) } ?: ""
-
-        val currentVersion = BuildConfig.VERSION_NAME
-        UpdateInfo(
-            hasUpdate = version != currentVersion,
-            version = version,
-            downloadUrl = downloadUrl,
-            releaseNotes = notes,
-            packagedAt = packagedAt
-        )
-    } catch (e: Exception) {
-        // 不再把失败吞成「已是最新」：错误要作为错误呈现（§16 反馈四分），
-        // 由弹窗给出可重试的出口。
-        android.util.Log.w("AboutScreen", "github check failed: ${e.message?.take(60)}")
-        UpdateInfo(
-            hasUpdate = false,
-            error = "检查失败：网络不可用或更新服务暂时无法访问，请稍后重试",
-        )
-    }
 }
 
 /**
@@ -219,7 +190,7 @@ fun AboutScreen() {
     fun runCheck() {
         scope.launch {
             isChecking = true
-            val info = checkUpdate()
+            val info = checkUpdate(context)
             isChecking = false
             updateInfo = info
             showUpdateDialog = true
@@ -419,11 +390,18 @@ fun AboutScreen() {
                         }
                         // 已是最新版本时也要显示内容：用户点「检查更新」往往就是想确认
                         // 自己装的这版改了什么，或者核对是不是最新。
-                        // 这里 releaseNotes 来自 latest Release 的 body，无更新时它正是「本版内容」。
+                        // 有更新时内容是「当前之后、最新之前（含）」的全部版本，
+                        // 所以标题后面带上版本数，免得用户以为只有一版的改动。
                         if (info != null && info.releaseNotes.isNotBlank()) {
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = if (info.hasUpdate) "更新内容：" else "本版更新内容：",
+                                text = buildString {
+                                    append(if (info.hasUpdate) "更新内容" else "本版更新内容")
+                                    if (info.notesVersionCount > 1) {
+                                        append("（含 ${info.notesVersionCount} 个版本）")
+                                    }
+                                    append("：")
+                                },
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.ink

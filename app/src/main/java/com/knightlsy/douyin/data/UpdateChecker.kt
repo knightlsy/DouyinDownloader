@@ -23,11 +23,23 @@ class UpdateChecker(private val context: Context) {
         // 公开给 AboutScreen 复用 —— 那边原来直接问 GitHub 匿名 API，
         // 国内被限流（403）时更新日志整块变空，改为先问这里。
         const val API_URL = "https://douyinapi.knightlsy.cn"
-        // 备选：GitHub 最新 Release
-        private const val GITHUB_LATEST_API =
-            "https://api.github.com/repos/knightlsy/DouyinDownloader/releases/latest"
+        // 备选：GitHub Release 列表
+        //
+        // 用列表接口而不是 /releases/latest：跨版本升级时只看得到最新一版的 body，
+        // 中间版本的改动全丢。列表能一次拿到多个 tag_name + body，
+        // 交给 ReleaseNotes 按版本区间筛出「当前之后、最新之前（含）」的全部版本。
+        private const val GITHUB_RELEASES_API =
+            "https://api.github.com/repos/knightlsy/DouyinDownloader/releases?per_page=30"
         /** 整次检查的总超时（毫秒）。超过就当作「没有更新」，不阻塞界面。 */
         private const val CHECK_TIMEOUT_MS = 12_000L
+        /**
+         * 补更新日志的独立预算（毫秒）。
+         *
+         * 故意放在 CHECK_TIMEOUT_MS 之外：GitHub 列表接口在国内经常被限流或直接黑洞，
+         * 如果和「有没有更新」共用一个超时，日志拉不到会把「确实有新版本」这个结论
+         * 一起吞掉 —— 强制更新弹窗就不弹了。日志只是锦上添花，拿不到就退回服务器那一版。
+         */
+        private const val NOTES_TIMEOUT_MS = 6_000L
         /** 测速总预算（毫秒）。全部线路都没应答时，到点回退原始地址。 */
         private const val PROBE_BUDGET_MS = 5_000L
         /**
@@ -87,9 +99,26 @@ class UpdateChecker(private val context: Context) {
     private data class GithubRelease(
         @SerializedName("tag_name") val tagName: String = "",
         @SerializedName("html_url") val htmlUrl: String = "",
+        @SerializedName("published_at") val publishedAt: String = "",
         val body: String = "",
+        val draft: Boolean = false,
+        val prerelease: Boolean = false,
         val assets: List<GithubAsset> = emptyList()
-    )
+    ) {
+        fun toEntry(): ReleaseEntry {
+            val apk = assets.firstOrNull { it.name.endsWith(".apk") }
+            return ReleaseEntry(
+                tagName = tagName,
+                body = body,
+                draft = draft,
+                prerelease = prerelease,
+                // 没有 apk 包的版本用户根本装不上，不该出现在更新日志里
+                hasApk = apk != null,
+                publishedAt = publishedAt,
+                downloadUrl = apk?.browserDownloadUrl ?: ""
+            )
+        }
+    }
 
     private data class GithubAsset(
         val name: String = "",
@@ -124,11 +153,32 @@ class UpdateChecker(private val context: Context) {
     }
 
     /**
-     * 检查更新：自有服务器优先，不可达时才回退 GitHub 最新 Release。
+     * GitHub Release 列表接口的解析结果。
+     *
+     * [notes] 是按版本区间合并好的更新日志：当前已是最新时只有当前这一版，
+     * 跨版本时是「当前之后、最新之前（含）」的全部版本。列表接口失败时整个返回 null，
+     * 调用方退回自有服务器那条只给最新一版内容的路。
+     */
+    data class GithubReleaseInfo(
+        val latestVersion: String,
+        val downloadUrl: String = "",
+        val sha256: String = "",
+        val size: Long = 0L,
+        val publishedAt: String = "",
+        val notes: MergedNotes,
+    )
+
+    /**
+     * 检查更新：自有服务器优先，不可达时才回退 GitHub。
+     *
+     * 「有没有新版本 / 从哪下」始终以服务器为准；「更新内容」优先用 GitHub 列表接口
+     * 合并出的跨版本日志，拿不到就退回服务器给的最新一版内容 —— 日志拉不到
+     * 绝不能影响「确实有新版本」这个结论。
      */
     suspend fun checkForUpdate(currentVersion: String): UpdateResult = withContext(Dispatchers.IO) {
         // 总超时兜底：服务器段 10+15 秒，GitHub 段再来 10+15 秒，最坏 50 秒。
         // 强制更新弹窗里点「重新检查」时，用户看到的就是按钮文字卡住不动。
+        var fromGithub = false
         val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) {
             when (val server = checkServer(currentVersion)) {
                 is CheckOutcome.Found -> {
@@ -142,12 +192,78 @@ class UpdateChecker(private val context: Context) {
                 }
                 CheckOutcome.Unreachable -> {
                     Log.d(TAG, "Server unreachable, fallback to GitHub")
+                    // 这条路的日志已经是列表接口合并出来的，下面不用再补一次
+                    fromGithub = true
                     checkGithub(currentVersion)?.also { Log.d(TAG, "Update source: github") }
                 }
             }
         }
-        outcome ?: UpdateResult(hasUpdate = false)
+        val base = outcome ?: UpdateResult(hasUpdate = false)
+        if (!base.hasUpdate || fromGithub) return@withContext base
+
+        // 服务器已经确认有新版本了，这里只是把「只有最新一版」的日志换成跨版本的。
+        // 独立超时：GitHub 在国内被限流时不能把整次检查拖死。
+        val gh = withTimeoutOrNull(NOTES_TIMEOUT_MS) { fetchGithubReleases(currentVersion) }
+        if (gh == null || gh.notes.text.isBlank()) {
+            Log.d(TAG, "Cross-version notes unavailable, keep single-version notes")
+            return@withContext base
+        }
+        base.copy(
+            releaseNotes = gh.notes.text,
+            notesVersionCount = gh.notes.versionCount,
+        )
     }
+
+    /**
+     * 拉 GitHub Release 列表并合并出跨版本更新日志。失败（限流 / 断网 / 解析不了）返回 null。
+     *
+     * 公开给 AboutScreen 复用：那边原来自己用正则去抠 /releases/latest 的 body，
+     * 现在统一走这里，版本区间规则只有一份。
+     */
+    suspend fun fetchGithubReleases(currentVersion: String): GithubReleaseInfo? =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(GITHUB_RELEASES_API)
+                    .header("Accept", "application/vnd.github+json")
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        Log.w(TAG, "GitHub releases API failed: ${response.code}")
+                        return@withContext null
+                    }
+
+                    val json = response.body?.string() ?: return@withContext null
+                    // 403 的响应体是个对象而不是数组，fromJson 会抛异常，被下面的 catch 兜住
+                    val releases = gson.fromJson(json, Array<GithubRelease>::class.java)?.toList()
+                        ?: return@withContext null
+
+                    val entries = releases.map { it.toEntry() }
+                    val latest = ReleaseNotes.latestEntry(entries) ?: return@withContext null
+                    val latestVersion = ReleaseNotes.normalizeVersion(latest.tagName)
+
+                    // 取最新那一版的 apk 资源：下载地址 / SHA256 / 大小都来自它
+                    val latestRaw = releases.firstOrNull {
+                        ReleaseNotes.normalizeVersion(it.tagName) == latestVersion
+                    }
+                    val apk = latestRaw?.assets?.firstOrNull { it.name.endsWith(".apk") }
+
+                    GithubReleaseInfo(
+                        latestVersion = latestVersion,
+                        downloadUrl = apk?.browserDownloadUrl ?: latest.downloadUrl,
+                        sha256 = apk?.digest?.removePrefix("sha256:")
+                            ?.takeIf { it.length == 64 } ?: "",
+                        size = apk?.size ?: 0L,
+                        publishedAt = latest.publishedAt,
+                        notes = ReleaseNotes.build(entries, currentVersion, latestVersion),
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "GitHub releases error: ${e.message?.take(60)}")
+                null
+            }
+        }
 
     /** 服务器检查。返回三态，见 CheckOutcome。 */
     private suspend fun checkServer(currentVersion: String): CheckOutcome = withContext(Dispatchers.IO) {
@@ -181,7 +297,9 @@ class UpdateChecker(private val context: Context) {
                         version = apiResponse.version,
                         // 不在检查阶段探测线路：留给点击「立即更新」时并发测速
                         downloadUrl = apiResponse.downloadUrl,
-                        releaseNotes = apiResponse.releaseNotes,
+                        // 这条路只有最新一版的内容，过一遍 markdown 清理，
+                        // 和 GitHub 那条路显示出来的格式保持同一套
+                        releaseNotes = ReleaseNotes.toPlainText(apiResponse.releaseNotes),
                         sha256 = apiResponse.sha256,
                         size = apiResponse.size
                     )
@@ -193,54 +311,37 @@ class UpdateChecker(private val context: Context) {
         }
     }
 
-    /** GitHub 备选检查：返回 null 表示不可用或无更新 */
-    private suspend fun checkGithub(currentVersion: String): UpdateResult? = withContext(Dispatchers.IO) {
-        try {
-            val request = Request.Builder()
-                .url(GITHUB_LATEST_API)
-                .header("Accept", "application/vnd.github+json")
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Log.w(TAG, "GitHub latest API failed: ${response.code}")
-                    return@withContext null
-                }
-
-                val json = response.body?.string() ?: return@withContext null
-                val release = gson.fromJson(json, GithubRelease::class.java)
-                    ?: return@withContext null
-
-                val latestVersion = release.tagName.removePrefix("v")
-                // 过滤 pre-release（如 1.4.0-beta）并做数值比较，避免字符串比较误判
-                if (latestVersion.isEmpty() || latestVersion.contains('-') ||
-                    compareVersions(latestVersion, currentVersion) <= 0) {
-                    return@withContext null
-                }
-
-                val apkAsset = release.assets.firstOrNull { it.name.endsWith(".apk") }
-                    ?: return@withContext null
-
-                val downloadUrl = apkAsset.browserDownloadUrl
-                Log.d(TAG, "Update v$latestVersion, download via: $downloadUrl")
-
-                UpdateResult(
-                    hasUpdate = true,
-                    version = latestVersion,
-                    downloadUrl = downloadUrl,
-                    // 原来这里塞的是 htmlUrl（一串网址），界面上「更新内容」
-                    // 显示出来就是一条链接。改用 Release 正文。
-                    releaseNotes = release.body.take(1200),
-                    // GitHub asset 的 digest 形如 "sha256:abc..."，去掉前缀
-                    sha256 = apkAsset.digest.removePrefix("sha256:").takeIf { it.length == 64 } ?: "",
-                    size = apkAsset.size
-                )
+    /**
+     * GitHub 备选检查：返回 null 表示不可用或无更新。
+     *
+     * 走列表接口（[fetchGithubReleases]），日志已经是跨版本合并好的；
+     * 列表接口失败时这里返回 null，整条链路退回「没有更新」，不会把「拉不到日志」
+     * 误报成「有更新」。
+     */
+    private suspend fun checkGithub(currentVersion: String): UpdateResult? =
+        withContext(Dispatchers.IO) {
+            val info = fetchGithubReleases(currentVersion) ?: return@withContext null
+            // 过滤 pre-release 已在 ReleaseNotes.isUsable 里做完，这里只比版本号
+            if (info.downloadUrl.isBlank() ||
+                ReleaseNotes.compareVersions(info.latestVersion, currentVersion) <= 0
+            ) {
+                return@withContext null
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Check update error", e)
-            null
+
+            Log.d(TAG, "Update v${info.latestVersion}, download via: ${info.downloadUrl}")
+            UpdateResult(
+                hasUpdate = true,
+                version = info.latestVersion,
+                downloadUrl = info.downloadUrl,
+                // 原来这里塞的是 htmlUrl（一串网址），界面上「更新内容」
+                // 显示出来就是一条链接。改用 Release 正文，现在是跨版本合并后的。
+                releaseNotes = info.notes.text,
+                notesVersionCount = info.notes.versionCount,
+                // GitHub asset 的 digest 形如 "sha256:abc..."，前缀已在解析时去掉
+                sha256 = info.sha256,
+                size = info.size
+            )
         }
-    }
 
     /**
      * 下载端点：名字 + 地址 + 实测速度。给界面显示"从哪条线路下"用。
@@ -428,18 +529,12 @@ class UpdateChecker(private val context: Context) {
 
     /**
      * 语义化版本数值比较：逐段比较主/次/修订号，缺段按 0 处理。
-     * 返回负数/0/正数 表示 latest 对 current 的相对大小。
+     *
+     * 实现已收敛到 [ReleaseNotes.compareVersions] —— 版本区间的筛选和这里判断
+     * 「有没有新版本」必须用同一套比较，否则会出现「弹窗说这是新版、日志区间却把它排除」。
      */
-    private fun compareVersions(latest: String, current: String): Int {
-        val l = latest.split('.').map { it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
-        val c = current.split('.').map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(l.size, c.size)) {
-            val li = l.getOrElse(i) { 0 }
-            val ci = c.getOrElse(i) { 0 }
-            if (li != ci) return li - ci
-        }
-        return 0
-    }
+    private fun compareVersions(latest: String, current: String): Int =
+        ReleaseNotes.compareVersions(latest, current)
 
 }
 
@@ -448,6 +543,13 @@ data class UpdateResult(
     val version: String = "",
     val downloadUrl: String = "",
     val releaseNotes: String = "",
+    /**
+     * [releaseNotes] 里包含几个版本的更新内容。
+     *
+     * 1 = 只有一版（当前已是最新，或退回服务器那条只给最新一版的路）；
+     * >1 = 跨版本升级，界面上可以据此提示「含 N 个版本」。
+     */
+    val notesVersionCount: Int = 1,
     /** APK 的 SHA256（十六进制，小写，无前缀）。为空表示服务端没提供，此时不校验。 */
     val sha256: String = "",
     /** APK 字节数，仅用于进度显示的初值。 */
