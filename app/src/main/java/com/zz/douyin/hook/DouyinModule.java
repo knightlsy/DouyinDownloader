@@ -130,12 +130,9 @@ public final class DouyinModule extends XposedModule {
         installSubsystem(
                 "spark renew",
                 () -> {
-                    SparkRunner.install(
-                            param.getClassLoader(),
-                            getRemotePreferences(com.zz.douyin.SparkPreferences.NAME),
-                            // 模块主体那组（已验证可用）—— 诊断要往这里也写一份
-                            getRemotePreferences(com.zz.douyin.FilterPreferences.NAME)
-                    );
+                    // 只传 module：远程偏好在 onPackageReady 阶段可能是 null，
+                    // 交给 SparkRunner 在真正要用的时候现取
+                    SparkRunner.install(this, param.getClassLoader());
                 }
         );
         flushHookDiag();
@@ -181,10 +178,22 @@ public final class DouyinModule extends XposedModule {
     }
 
     private void flushHookDiag() {
+        if (hookDiagBuffer.length() == 0) {
+            return;
+        }
         try {
             SharedPreferences prefs = getRemotePreferences(
                     com.zz.douyin.FilterPreferences.NAME);
             if (prefs == null) {
+                /* onPackageReady 阶段这个很可能返回 null —— 守护进程还没为这个进程
+                 * 建好偏好存储。以前这里是 `return` 直接丢掉，于是整份诊断永久
+                 * 消失，外面看到的永远是空白。
+                 *
+                 * 现在保留 buffer，下一次 flush 再试（每个子系统结束时都会 flush，
+                 * 而且 onResume 时还会补一次）。
+                 */
+                log(Log.WARN, TAG, "远程偏好此刻不可用，诊断暂存 "
+                        + hookDiagBuffer.length() + " 字符待补写");
                 return;
             }
             prefs.edit()
@@ -235,6 +244,12 @@ public final class DouyinModule extends XposedModule {
                     } catch (Throwable t) {
                         log(Log.WARN, TAG, "spark onResume failed", t);
                     }
+                    /* 补写诊断：onPackageReady 阶段 remote prefs 常常还不可用，
+                     * 那时候的诊断写不进去。等 Activity 恢复时进程已经完全起来，
+                     * 这里再试一次就能落地。
+                     */
+                    hookDiagBuffer.append("resumed = 至少有一个 Activity 恢复过\n");
+                    flushHookDiag();
                     return result;
                 });
 

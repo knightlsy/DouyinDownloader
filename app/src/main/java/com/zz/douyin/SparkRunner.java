@@ -59,6 +59,9 @@ public final class SparkRunner {
 
     private static volatile Context appContext;
     private static volatile ClassLoader hostLoader;
+    /** 模块实例。用来随时重新取远程偏好 —— 不能只在 install 那一刻取一次。 */
+    private static volatile io.github.libxposed.api.XposedModule xposedModule;
+
     private static volatile SharedPreferences modulePrefs;
 
     /**
@@ -109,7 +112,7 @@ public final class SparkRunner {
             json = "{\"ok\":false,\"step\":\"diagnose_threw\",\"error\":\"" + t + "\"}";
             Log.w(TAG, "诊断本身抛异常: " + t, t);
         }
-        SparkPreferences.writeDiag(modulePrefs, json);
+        SparkPreferences.writeDiag(sparkPrefs(), json);
         writeSharedDiag(json);
         lastDiagAt = System.currentTimeMillis();
     }
@@ -121,7 +124,7 @@ public final class SparkRunner {
      * 至少还有一个地方能看到，否则就是「查不出问题的问题」。
      */
     private static void writeSharedDiag(String json) {
-        SharedPreferences shared = sharedModulePrefs;
+        SharedPreferences shared = sharedPrefs();
         if (shared == null) {
             Log.w(TAG, "content_filter 组偏好为空，诊断无法双写");
             return;
@@ -156,14 +159,15 @@ public final class SparkRunner {
      * @param loader 宿主 ClassLoader
      * @param prefs  远程偏好（LSPosed 托管，App 侧写的是同一份）
      */
-    public static void install(ClassLoader loader, SharedPreferences prefs,
-                                SharedPreferences sharedPrefs) {
+    public static void install(io.github.libxposed.api.XposedModule module,
+                               ClassLoader loader) {
         if (!INSTALLED.compareAndSet(false, true)) {
             return;
         }
         hostLoader = loader;
-        modulePrefs = prefs;
-        sharedModulePrefs = sharedPrefs;
+        xposedModule = module;
+        // 保留传入值只作参考；真正读之前一律走 sparkPrefs() 现取
+        modulePrefs = module.getRemotePreferences(SparkPreferences.NAME);
 
         /* 装完立刻写一次诊断。
          *
@@ -190,6 +194,55 @@ public final class SparkRunner {
      *
      * 所以改成由主体那条 onResume hook 回调进来：一条 hook、两处消费。
      */
+    }
+
+    /**
+     * 续火花自己那组偏好。每次现取，不缓存 null。
+     *
+     * libxposed 的 getRemotePreferences 在 onPackageReady 阶段可能返回 null ——
+     * 那时守护进程还没为这个进程建立偏好存储。如果 install 时取到 null 就把它
+     * 缓存下来，后面永远读不到配置，而且**不会报任何错**（各处的读取都带默认值）。
+     */
+    private static SharedPreferences sparkPrefs() {
+        SharedPreferences cached = modulePrefs;
+        if (cached != null) {
+            return cached;
+        }
+        io.github.libxposed.api.XposedModule m = xposedModule;
+        if (m == null) {
+            return null;
+        }
+        try {
+            SharedPreferences fresh = m.getRemotePreferences(SparkPreferences.NAME);
+            if (fresh != null) {
+                modulePrefs = fresh;
+            }
+            return fresh;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 模块主体那组偏好，同样每次现取。 */
+    private static SharedPreferences sharedPrefs() {
+        SharedPreferences cached = sharedModulePrefs;
+        if (cached != null) {
+            return cached;
+        }
+        io.github.libxposed.api.XposedModule m = xposedModule;
+        if (m == null) {
+            return null;
+        }
+        try {
+            SharedPreferences fresh = m.getRemotePreferences(
+                    com.zz.douyin.FilterPreferences.NAME);
+            if (fresh != null) {
+                sharedModulePrefs = fresh;
+            }
+            return fresh;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /**
@@ -229,8 +282,8 @@ public final class SparkRunner {
          *
          * 也不受下面的 60 秒节流限制：手动触发是显式动作，每一次点击都该有回应。
          */
-        boolean forced = SparkPreferences.hasPendingForceRun(modulePrefs);
-        boolean refreshOnly = SparkPreferences.hasPendingRefresh(modulePrefs);
+        boolean forced = SparkPreferences.hasPendingForceRun(sparkPrefs());
+        boolean refreshOnly = SparkPreferences.hasPendingRefresh(sparkPrefs());
 
         /* 「只刷新」不受开关限制，也不节流。
          *
@@ -239,7 +292,7 @@ public final class SparkRunner {
          * 某个开关没开就什么都不做，点了等于没点。
          */
         if (refreshOnly) {
-            SparkPreferences.consumeRefresh(modulePrefs);
+            SparkPreferences.consumeRefresh(sparkPrefs());
             dispatchRefresh();
             return;
         }
@@ -250,9 +303,9 @@ public final class SparkRunner {
          * 手选不受开关、时段、节流限制 —— 用户在列表上一个个勾完再点按钮，
          * 那一刻的意思就是「现在，就这些人」。
          */
-        List<String> selected = SparkPreferences.consumeSelectedIds(modulePrefs);
+        List<String> selected = SparkPreferences.consumeSelectedIds(sparkPrefs());
         if (!selected.isEmpty()) {
-            dispatchSelected(SparkPreferences.read(modulePrefs), selected);
+            dispatchSelected(SparkPreferences.read(sparkPrefs()), selected);
             return;
         }
 
@@ -261,17 +314,17 @@ public final class SparkRunner {
         }
         lastAutoCheckAt = now;
 
-        SparkPreferences.Config config = SparkPreferences.read(modulePrefs);
+        SparkPreferences.Config config = SparkPreferences.read(sparkPrefs());
         if (!config.enabled) {
             // 开关关着时把手动请求吃掉，否则它会一直滞留到过期
             if (forced) {
-                SparkPreferences.consumeForceRun(modulePrefs);
+                SparkPreferences.consumeForceRun(sparkPrefs());
             }
             return;
         }
 
         if (forced) {
-            SparkPreferences.consumeForceRun(modulePrefs);
+            SparkPreferences.consumeForceRun(sparkPrefs());
             // auto=false：手动补一次之后，当天的自动触发仍然应该发生
             dispatch(config, false);
             return;
@@ -282,7 +335,7 @@ public final class SparkRunner {
             return;
         }
         String today = todayKey();
-        if (SparkPreferences.ranToday(modulePrefs, today)) {
+        if (SparkPreferences.ranToday(sparkPrefs(), today)) {
             return;
         }
         Calendar cal = Calendar.getInstance();
@@ -299,7 +352,7 @@ public final class SparkRunner {
      * @return 是否成功启动（正在跑或条件不满足时返回 false）
      */
     public static boolean runNow() {
-        SparkPreferences.Config config = SparkPreferences.read(modulePrefs);
+        SparkPreferences.Config config = SparkPreferences.read(sparkPrefs());
         if (!config.enabled) {
             return false;
         }
@@ -357,7 +410,7 @@ public final class SparkRunner {
         }
         Thread worker = new Thread(() -> {
             try {
-                execute(ctx, loader, SparkPreferences.read(modulePrefs), false, true, null);
+                execute(ctx, loader, SparkPreferences.read(sparkPrefs()), false, true, null);
             } catch (Throwable t) {
                 Log.e(TAG, "刷新失败: " + t, t);
             } finally {
@@ -423,7 +476,8 @@ public final class SparkRunner {
         String snapshotJson = "";
         List<Session> sessions = new ArrayList<>();
         for (int attempt = 0; attempt <= MAX_READ_ATTEMPTS; attempt++) {
-            SparkPreferences.writeDiag(modulePrefs, SparkImBridge.diagnose(loader));
+            SparkPreferences.writeDiag(sparkPrefs(), SparkImBridge.diagnose(loader));
+            writeSharedDiag(SparkImBridge.diagnose(loader));
             snapshotJson = SparkImBridge.buildSnapshot(loader);
             sessions = parseSnapshot(snapshotJson);
             if (!sessions.isEmpty()) {
@@ -473,7 +527,7 @@ public final class SparkRunner {
         if (candidates.isEmpty()) {
             SparkEvents.publishResult(ctx, sessions.size(), 0, 0, 0, false, "");
             if (auto) {
-                SparkPreferences.markRanToday(modulePrefs, todayKey());
+                SparkPreferences.markRanToday(sparkPrefs(), todayKey());
             }
             return;
         }
@@ -531,7 +585,7 @@ public final class SparkRunner {
         if (auto) {
             // 只有自动轮才记「今天跑过」。手动跑不记账：用户手动补一次之后
             // 当天的自动触发仍然应该发生
-            SparkPreferences.markRanToday(modulePrefs, todayKey());
+            SparkPreferences.markRanToday(sparkPrefs(), todayKey());
         }
 
         Log.i(TAG, "本轮完成：成功 " + sent + "，失败 " + failed + (aborted ? "，已熔断" : ""));
