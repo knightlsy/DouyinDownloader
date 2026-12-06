@@ -1008,7 +1008,7 @@ private fun SettingsNavRow(
             .fillMaxWidth()
             .heightIn(min = 56.dp)
             .pressable(onClick = onClick)
-            .padding(start = if (nested) BgSpace.rowY else 0.dp, vertical = 10.dp),
+            .padding(start = if (nested) BgSpace.rowY else 0.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -1074,7 +1074,7 @@ private fun SettingsSwitchRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
-            .padding(start = if (nested) BgSpace.rowY else 0.dp, vertical = 10.dp)
+            .padding(start = if (nested) BgSpace.rowY else 0.dp, top = 10.dp, bottom = 10.dp)
             // 不可用时整行置灰。不是「点了没反应」，而是看起来就不能点 ——
             // 远程偏好拿不到时拨开关只会写进一份没人读的数据。
             .alpha(if (enabled) 1f else 0.55f)
