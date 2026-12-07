@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.knightlsy.douyin.data.DailyUpdateGate
 
 /** 系统下载器多久没有任何进展就判定它在这台机器上不工作。 */
 private const val STALL_LIMIT_MS = 30_000L
@@ -157,11 +158,17 @@ fun ForceUpdateFlow(context: Context) {
     }
 
 
+    /* 不再在启动那一刻查更新。
+     *
+     * 原来这里是 LaunchedEffect(Unit) { checkForUpdate(...) }，每次冷启动都发一次
+     * 请求，而绝大多数启动用户根本不会解析视频。现在改成「每天第一次解析时」查：
+     * MainViewModel 查完把结果 publish 到 DailyUpdateGate，这边只负责接住并弹窗。
+     *
+     * 查不到、超时、已是最新 —— 那边都不会 publish，所以这里不弹，用户照常解析。
+     */
     LaunchedEffect(Unit) {
-        val currentVersion = BuildConfig.VERSION_NAME
-        val result = updateChecker.checkForUpdate(currentVersion)
-
-        if (result.hasUpdate) {
+        DailyUpdateGate.pending.collect { result ->
+            if (result == null) return@collect
             updateResult = result
             // 强制更新：检测到新版本就挡住整个应用，不更新不能使用。
             // 不提供「稍后」入口 —— 有它就等于可选更新。
@@ -180,6 +187,7 @@ fun ForceUpdateFlow(context: Context) {
                     Toast.LENGTH_LONG
                 ).show()
             }
+            DailyUpdateGate.consume()
         }
     }
 
