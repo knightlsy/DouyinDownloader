@@ -653,6 +653,20 @@ final class HostMenuInjector {
         // 不居中的话两项文字会贴在容器左边
         row.setGravity(Gravity.CENTER_HORIZONTAL);
 
+        /* 自己带一层底色。
+         *
+         * 原来完全没有背景，文字直接叠在宿主内容上 —— 真机上落在联系人头像那块，
+         * 浅色头像托着半透明浅色文字，根本看不清（用户截图里就是这个）。
+         * 不指望宿主的配色，这里固定用半透明深底 + 白字，深浅面板上都清晰。
+         */
+        GradientDrawable rowBackground = new GradientDrawable();
+        rowBackground.setColor(0xE61A1A1A);
+        rowBackground.setCornerRadius(dp(context, 12));
+        row.setBackground(rowBackground);
+        row.setPadding(dp(context, 4), dp(context, 4), dp(context, 4), dp(context, 4));
+        // 背景是我们自己的深色，文字就用白色，不再抄宿主
+        textColor = 0xFFFFFFFF;
+
         View divider = new View(context);
         divider.setBackgroundColor(withAlpha(textColor, 0.12f));
         row.addView(divider, new LinearLayout.LayoutParams(
