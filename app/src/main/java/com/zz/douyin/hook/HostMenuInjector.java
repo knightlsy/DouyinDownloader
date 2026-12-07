@@ -489,8 +489,10 @@ final class HostMenuInjector {
                 return colorDrawable.getColor();
             }
             if (background instanceof GradientDrawable gradientDrawable) {
-                Integer color = gradientDrawable.getColor();
-                return color == null ? 0 : color;
+                // GradientDrawable.getColor() 返回的是 ColorStateList，不是 int。
+                // 取默认色即可 —— 这里只是拿它判断底色深浅来决定文字用黑还是用白。
+                android.content.res.ColorStateList stateList = gradientDrawable.getColor();
+                return stateList == null ? 0 : stateList.getDefaultColor();
             }
         } catch (Throwable ignored) {
             // 拿不到背景色就当没有
