@@ -51,6 +51,7 @@ import java.util.concurrent.ConcurrentHashMap
 import com.knightlsy.douyin.data.DailyUpdateGate
 import com.knightlsy.douyin.data.UpdateChecker
 import kotlinx.coroutines.withTimeoutOrNull
+import com.knightlsy.douyin.BuildConfig
 
 class MainViewModel @JvmOverloads constructor(
     application: Application,
