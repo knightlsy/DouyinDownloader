@@ -788,6 +788,63 @@ final class HostMenuInjector {
 
     /** 扫描时顺手记下的坐标。 */
     private static int[] screenRect(View view) {
+    /**
+     * 把整棵 View 树打进日志（限深度和条数），一次看清面板结构。
+     *
+     * 前面十几版都在猜底部操作行的类名和结构，一直没猜对。与其继续猜，
+     * 不如让模块自己把结构报出来：类名 + 尺寸 + 真实屏幕 y + 可见性 + 文字。
+     */
+    static void dumpTree(View root, String label) {
+        if (root == null) {
+            return;
+        }
+        StringBuilder out = new StringBuilder();
+        int[] count = {0};
+        dumpNode(root, 0, out, count);
+        log("视图树[" + label + "] " + count[0] + " 个节点：" + out);
+    }
+
+    private static void dumpNode(View view, int depth, StringBuilder out, int[] count) {
+        if (view == null || depth > 4 || count[0] >= 70) {
+            return;
+        }
+        count[0]++;
+        int[] rect = screenRect(view);
+        if (out.length() < 430) {
+            for (int i = 0; i < depth; i++) {
+                out.append('.');
+            }
+            out.append(view.getClass().getSimpleName());
+            if (rect != null) {
+                out.append('[').append(rect[2] - rect[0]).append('x')
+                        .append(rect[3] - rect[1]).append('@').append(rect[1]).append(']');
+            }
+            if (view.getVisibility() != View.VISIBLE) {
+                out.append("(隐)");
+            }
+            if (view instanceof TextView textView) {
+                CharSequence text = textView.getText();
+                if (text != null && text.length() > 0) {
+                    out.append('"')
+                            .append(text.length() > 8 ? text.subSequence(0, 8) : text)
+                            .append('"');
+                }
+            }
+            CharSequence desc = view.getContentDescription();
+            if (desc != null && desc.length() > 0) {
+                out.append('{')
+                        .append(desc.length() > 6 ? desc.subSequence(0, 6) : desc)
+                        .append('}');
+            }
+            out.append(" | ");
+        }
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                dumpNode(group.getChildAt(i), depth + 1, out, count);
+            }
+        }
+    }
+
         try {
             if (!view.isAttachedToWindow()) {
                 return null;

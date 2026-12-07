@@ -301,6 +301,8 @@ final class SharePanelInjector {
          * 也绝不能让宿主的分享面板崩掉。
          */
         logOnce("分享面板：没找到底部操作行，本次不注入（避免崩溃）");
+        // 把容器整棵树报出来，下次照真实结构写，不再猜
+        HostMenuInjector.dumpTree(container, "分享面板");
     }
 
     /** 每个容器已经重扫过几次（面板生命周期方法会反复回调，不能无限挂监听）。 */
