@@ -702,7 +702,26 @@ final class HostMenuInjector {
              * 正解：让容器自己生成默认 LayoutParams —— ConstraintLayout 会返回
              * ConstraintLayout.LayoutParams，类型天然正确，不需要加载任何类。
              */
-            ViewGroup.LayoutParams params = container.generateDefaultLayoutParams();
+            /* generateDefaultLayoutParams() 在 ViewGroup 里是 protected，
+             * 外部类不能直接调，只能反射。它会按容器自己的类型生成参数
+             * （ConstraintLayout 就返回 ConstraintLayout.LayoutParams）。
+             */
+            ViewGroup.LayoutParams params = null;
+            for (Class<?> type = container.getClass();
+                    type != null && type != Object.class; type = type.getSuperclass()) {
+                try {
+                    java.lang.reflect.Method creator =
+                            type.getDeclaredMethod("generateDefaultLayoutParams");
+                    creator.setAccessible(true);
+                    Object created = creator.invoke(container);
+                    if (created instanceof ViewGroup.LayoutParams createdParams) {
+                        params = createdParams;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                    // 继续往父类找
+                }
+            }
             if (params == null) {
                 log("注入：容器没有默认 LayoutParams，放弃约束方案");
                 return null;
