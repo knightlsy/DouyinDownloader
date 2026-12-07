@@ -788,6 +788,23 @@ final class HostMenuInjector {
 
     /** 扫描时顺手记下的坐标。 */
     private static int[] screenRect(View view) {
+        try {
+            if (!view.isAttachedToWindow()) {
+                return null;
+            }
+            int[] location = new int[2];
+            view.getLocationOnScreen(location);
+            int width = view.getWidth();
+            int height = view.getHeight();
+            if (width <= 0 || height <= 0) {
+                return null;
+            }
+            return new int[]{location[0], location[1], location[0] + width, location[1] + height};
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /**
      * 把整棵 View 树打进日志（限深度和条数），一次看清面板结构。
      *
@@ -842,23 +859,6 @@ final class HostMenuInjector {
             for (int i = 0; i < group.getChildCount(); i++) {
                 dumpNode(group.getChildAt(i), depth + 1, out, count);
             }
-        }
-    }
-
-        try {
-            if (!view.isAttachedToWindow()) {
-                return null;
-            }
-            int[] location = new int[2];
-            view.getLocationOnScreen(location);
-            int width = view.getWidth();
-            int height = view.getHeight();
-            if (width <= 0 || height <= 0) {
-                return null;
-            }
-            return new int[]{location[0], location[1], location[0] + width, location[1] + height};
-        } catch (Throwable ignored) {
-            return null;
         }
     }
 
