@@ -122,21 +122,33 @@ object LogStore {
     private var dir: File? = null
     private var prefs: SharedPreferences? = null
 
+    /** 只在 setEnabled 里用来写 content_filter 那组（hook 侧要读），别处不要用。 */
+    @Volatile
+    private var appContext: Context? = null
+
     /** 以下三个只允许在 [io] 线程上读写（writer 的生命周期归它管）。 */
     private var out: BufferedWriter? = null
     private var writtenBytes = 0L
 
     @Volatile
-    var enabled: Boolean = true
+    var enabled: Boolean = false
         private set
 
     /** 在 Application.onCreate 里调用一次，之后 log() 才真正落日志。 */
     fun init(context: Context) {
         if (prefs != null) return
         val app = context.applicationContext
+        appContext = app
         val p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
-        enabled = p.getBoolean(KEY_ENABLED, true)
+        // 首次启动时把落盘的开关同步给 hook 侧，避免两边不一致
+        runCatching {
+            app.getSharedPreferences(com.zz.douyin.FilterPreferences.NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(com.zz.douyin.FilterPreferences.KEY_LOG_ENABLED, enabled)
+                .apply()
+        }
+        enabled = p.getBoolean(KEY_ENABLED, false)
         val d = File(app.filesDir, DIR)
         if (!d.isDirectory() && !d.mkdirs()) {
             // 目录建不出来就只留内存日志：功能降级成「本次运行内可见」，不能因此崩
@@ -149,6 +161,20 @@ object LogStore {
     fun setEnabled(value: Boolean) {
         enabled = value
         prefs?.edit()?.putBoolean(KEY_ENABLED, value)?.apply()
+        /*
+         * 同步一份到 content_filter 组。
+         *
+         * hook 跑在抖音进程，读不到本应用的私有 prefs（log_enabled 在上面的
+         * log_store_prefs 里）。不同步的话，用户关掉日志后抖音那边还在往外发
+         * 广播 —— 白耗电、白唤醒。content_filter 是 hook 唯一能读到的那组。
+         */
+        runCatching {
+            appContext?.getSharedPreferences(
+                com.zz.douyin.FilterPreferences.NAME, Context.MODE_PRIVATE
+            )?.edit()?.putBoolean(
+                com.zz.douyin.FilterPreferences.KEY_LOG_ENABLED, value
+            )?.apply()
+        }
         if (value) {
             log("log", "日志开关已开启")
         } else {

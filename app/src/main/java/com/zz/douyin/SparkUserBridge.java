@@ -401,6 +401,31 @@ final class SparkUserBridge {
             StringBuilder why3 = new StringBuilder();
             StringBuilder why4 = new StringBuilder();
 
+            /* ── L0 明文方法名：getUser ──
+             *
+             * 真机 dump 出来抖音这一版把 53 个方法里绝大部分混淆成了 LIZ/LIZJ/LJII 这种
+             * 短名，但 getUser(UserRequestParam, Function1) → IMUser 和 deleteUserByUid
+             * 这两个是**明文**。既然它大方地留了名字，就直接认名字 —— 比靠签名形状去猜
+             * 稳得多，也不会因为别的类也符合形状而误命中。
+             *
+             * 排在所有级别前面：命中就一步到位，不用走后面那三级。
+             */
+            List<Plan> l0 = new ArrayList<>();
+            for (Method m : all) {
+                if (!"getUser".equals(m.getName())) {
+                    continue;
+                }
+                Plan plan = planOf(m, 0, function1, new StringBuilder());
+                if (plan != null) {
+                    l0.add(plan);
+                    taken.add(m);
+                }
+            }
+            if (!l0.isEmpty()) {
+                HookLog.i(TAG, "昵称链路 · 明文方法 getUser 直接命中 " + l0.size() + " 个，跳过四级匹配");
+                return new Handles(repositories, l0, null, null, null, "", "", "", "");
+            }
+
             // ── L1 严格：返回 IMUser + 第二参数 Function1（原来的规则） ──
             List<Plan> l1 = new ArrayList<>();
             for (Method m : all) {

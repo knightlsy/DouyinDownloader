@@ -61,6 +61,9 @@ public final class DouyinModule extends XposedModule {
          */
         SharedPreferences modulePrefs = safeRemotePrefs(
                 com.zz.douyin.FilterPreferences.NAME);
+        // 把这份偏好交给 HookLog：日志开关（log_enabled）就存在这一组里。
+        // 不交的话 forwardEnabled 恒为 false（默认关），一条日志都不会转发。
+        com.zz.douyin.HookLog.setPrefs(modulePrefs);
         if (!com.zz.douyin.FilterPreferences.readModuleEnabled(modulePrefs)) {
             log(Log.INFO, TAG, "模块开关关闭，跳过全部 hook");
             HookLog.w(TAG, "模块总开关是关的，一个 hook 都没装（改了要重启抖音才生效）");

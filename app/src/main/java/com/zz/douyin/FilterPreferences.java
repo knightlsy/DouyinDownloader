@@ -13,6 +13,17 @@ public final class FilterPreferences {
     public static final String NAME = "content_filter";
     public static final String KEY_MODULE_ENABLED = "module_enabled";
 
+    /**
+     * 日志开关（App 与 hook 共用）。
+     *
+     * App 自己的日志开关存在私有 prefs 里，hook 跑在抖音进程读不到 ——
+     * 所以关掉日志后 hook 还在往外发广播，白耗电、白唤醒。这个键放在
+     * content_filter 组（hook 唯一能读的那组），App 改开关时同步写一份。
+     *
+     * 默认 false：普通用户不需要日志，开着只会持续产生无用数据。
+     */
+    public static final String KEY_LOG_ENABLED = "log_enabled";
+
     public static final String KEY_BLOCK_DOUBLE_TAP = "block_double_tap";
     public static final String KEY_IMMERSIVE_ENABLED = "immersive_enabled";
     public static final String KEY_SKIP_ADS = "skip_ads";

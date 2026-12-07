@@ -54,6 +54,15 @@ public final class HookLogReceiver extends BroadcastReceiver {
         if (batch == null || batch.isEmpty()) {
             return;
         }
+        /* 双保险：App 侧日志已关就直接丢。
+         *
+         * hook 侧正常会在开关关闭时停发（HookLog.enqueue 拦掉了），但那个开关是
+         * 从远程偏好读的、有 30 秒刷新延迟。这里再判一次，避免关掉日志后还有
+         * 一小段时间的广播被写进盘 —— 用户关了就是不想再产生数据。
+         */
+        if (!LogStore.INSTANCE.isEnabled()) {
+            return;
+        }
 
         final PendingResult pending = goAsync();
         try {

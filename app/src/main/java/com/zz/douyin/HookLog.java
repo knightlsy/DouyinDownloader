@@ -1,6 +1,7 @@
 package com.zz.douyin;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -73,10 +74,26 @@ public final class HookLog {
     private static final long BATCH_WAIT_MS = 200L;
 
     private static final Object LOCK = new Object();
+    /** 开关复查间隔。用户改了开关最多 30 秒生效，不用它实时性。 */
+    private static final long SWITCH_CHECK_MS = 30_000L;
+
     private static final ArrayBlockingQueue<Entry> QUEUE = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
     private static final Deque<Entry> PENDING = new ArrayDeque<>();
 
     private static volatile Context appContext;
+
+    /**
+     * 是否转发日志到 App。默认 false —— 普通用户不需要，开着只会持续产生无用数据。
+     *
+     * 这个值在调用方线程上被读（enqueue 第一行），所以必须是 volatile 且读取零成本：
+     * 关了就连队都不入，不占队列、不占广播、不占 CPU。
+     */
+    private static volatile boolean forwardEnabled;
+
+    /** content_filter 那组偏好 —— hook 唯一能读到的、App 也能写的那份。 */
+    private static volatile SharedPreferences modulePrefs;
+
+    private static volatile long lastSwitchCheckAt;
     private static volatile boolean workerStarted;
 
     // 限流账本，只在 LOCK 内读写
@@ -94,6 +111,41 @@ public final class HookLog {
      * 由 {@link SparkRunner#onActivityResumed} 在第一次拿到 Context 时调用；
      * 之前攒在暂存区里的日志这时才真正送得出去。
      */
+    /**
+     * 把 App 那组远程偏好交进来，用于读日志开关。
+     *
+     * 不传 prefs 的话 forwardEnabled 永远是 false（默认关），日志一条都不会转发 ——
+     * 这是有意的 fail-closed：宁可没日志，也不要在用户不知情时持续产生数据。
+     */
+    public static void setPrefs(SharedPreferences prefs) {
+        modulePrefs = prefs;
+        refreshSwitch(true);
+    }
+
+    /**
+     * 重新读开关。调用方线程不用它，只在 enqueue 前的低频路径和 init 时调。
+     *
+     * @param force true 表示忽略 30 秒节流立即读
+     */
+    private static void refreshSwitch(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && now - lastSwitchCheckAt < SWITCH_CHECK_MS) {
+            return;
+        }
+        lastSwitchCheckAt = now;
+        SharedPreferences prefs = modulePrefs;
+        if (prefs == null) {
+            forwardEnabled = false;
+            return;
+        }
+        try {
+            forwardEnabled = prefs.getBoolean(
+                    com.zz.douyin.FilterPreferences.KEY_LOG_ENABLED, false);
+        } catch (Throwable t) {
+            forwardEnabled = false;
+        }
+    }
+
     public static void init(Context context) {
         if (context == null) {
             return;
@@ -103,6 +155,7 @@ public final class HookLog {
             app = context;
         }
         appContext = app;
+        refreshSwitch(false);
         startWorker();
         List<Entry> stash;
         synchronized (LOCK) {
@@ -202,6 +255,10 @@ public final class HookLog {
 
     /** 非阻塞入队。队列满就丢，丢的条数算进下一个窗口的汇总。 */
     private static void enqueue(Entry entry) {
+        // 开关关着就连队都不入 —— 这里是调用方线程，只读一个 volatile，零成本
+        if (!forwardEnabled) {
+            return;
+        }
         if (appContext == null) {
             synchronized (LOCK) {
                 if (PENDING.size() >= PENDING_CAPACITY) {
