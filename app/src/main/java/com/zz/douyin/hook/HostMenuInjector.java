@@ -263,6 +263,90 @@ final class HostMenuInjector {
     }
 
     /**
+     * 从整个窗口的 DecorView 里往下钻，找到**面板自己的内容容器**。
+     *
+     * 为什么不能直接往 DecorView 里塞：DecorView 是全屏的 FrameLayout，往它里面
+     * addView 的结果就是那一行出现在屏幕最边缘（真机上看到的是左上角一小条），
+     * 和面板本身毫无关系。用户要的是「跟面板里的其它操作并列」，所以必须钻到
+     * 真正承载面板内容的那个容器里。
+     *
+     * 判据（从 android.R.id.content 往下做 BFS）：
+     * - 是垂直 LinearLayout（面板基本都是竖向罗列：标题 / 联系人 / 操作按钮）
+     * - 至少 3 个子 View（标题、列表、按钮区之类）
+     * - 高度不超过屏幕的 85%（排除全屏的根容器）
+     * - 不是列表类容器
+     *
+     * 找不到就返回 content 本身（至少是内容层，不会跑到屏幕边缘去）。
+     */
+    static ViewGroup findPanelContainer(View decor) {
+        if (!(decor instanceof ViewGroup)) {
+            return null;
+        }
+        View contentView = null;
+        try {
+            contentView = decor.findViewById(android.R.id.content);
+        } catch (Throwable ignored) {
+            // 拿不到就退回 decor 自己
+        }
+        ViewGroup start = contentView instanceof ViewGroup group ? group : (ViewGroup) decor;
+
+        java.util.ArrayDeque<ViewGroup> queue = new java.util.ArrayDeque<>();
+        java.util.Set<ViewGroup> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        queue.add(start);
+        seen.add(start);
+        int visited = 0;
+        while (!queue.isEmpty() && visited < 200) {
+            ViewGroup current = queue.poll();
+            visited++;
+            if (current != start && isPanelLike(current)) {
+                log("注入：找到面板内容容器 " + current.getClass().getSimpleName()
+                        + " 子View=" + current.getChildCount());
+                return current;
+            }
+            for (int i = 0; i < current.getChildCount(); i++) {
+                View child = current.getChildAt(i);
+                if (child instanceof ViewGroup childGroup && !isListLike(childGroup)
+                        && seen.add(childGroup)) {
+                    queue.add(childGroup);
+                }
+            }
+        }
+        log("注入：没找到更贴切的面板容器，退回内容层 " + start.getClass().getSimpleName());
+        return start;
+    }
+
+    /**
+     * 长得像面板内容容器：有若干子 View、不是列表、不是全屏。
+     *
+     * 不限定 LinearLayout —— 分享面板的内容层可能是 ConstraintLayout/CustomLayout，
+     * 只认 LinearLayout 会一路找不到、最后退回全屏根容器（就回到「注入到左上角」了）。
+     * 横向 LinearLayout 排除掉（那是图标一排，塞竖向的行走不通）。
+     */
+    private static boolean isPanelLike(ViewGroup group) {
+        if (isListLike(group)) {
+            return false;
+        }
+        if (group.getChildCount() < 3) {
+            return false;
+        }
+        if (group instanceof LinearLayout
+                && ((LinearLayout) group).getOrientation() == LinearLayout.HORIZONTAL) {
+            return false;
+        }
+        int height = group.getHeight();
+        // 高度未知（还没 layout）时按「可能是」处理，宁可选一层下来也别退回全屏根
+        return height <= 0 || height < screenHeight(group) * 0.85f;
+    }
+
+    private static int screenHeight(View view) {
+        try {
+            return view.getResources().getDisplayMetrics().heightPixels;
+        } catch (Throwable ignored) {
+            return 2400;
+        }
+    }
+
+    /**
      * 从某个 View 往上爬，找到**第一个能塞子 View 的容器**。
      *
      * 为什么需要它：分享面板里「分享给」那一排头像是 RecyclerView，承载 View 的

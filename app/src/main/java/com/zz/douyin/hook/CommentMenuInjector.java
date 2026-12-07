@@ -345,6 +345,12 @@ final class CommentMenuInjector {
             return parent;
         }
         if (root instanceof ViewGroup group && !HostMenuInjector.isListLike(group)) {
+            // root 可能是个大容器（甚至接近全屏），先往下钻一层找面板内容区，
+            // 否则行会贴到容器边缘而不是和面板里的操作并列
+            ViewGroup panel = HostMenuInjector.findPanelContainer(group);
+            if (panel != null && panel != group) {
+                return panel;
+            }
             return group;
         }
         logOnce("评论弹窗容器不是 ViewGroup：root=" + root.getClass().getName());

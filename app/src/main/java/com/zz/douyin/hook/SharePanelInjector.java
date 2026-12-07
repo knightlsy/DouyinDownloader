@@ -364,12 +364,21 @@ final class SharePanelInjector {
         }
 
         if (root == null) {
-            // DialogPanel 是 Dialog 而不是 Fragment：onCreate 时它的 View 还没建，
-            // 只能退回 Dialog 自己的 window decor（Doula 的评论面板识别就是这么拿的）
+            /* DialogPanel 是 Dialog 而不是 Fragment：onCreate 时它的 View 还没建。
+             *
+             * 这里**不能**把 Dialog 的 DecorView 当作容器直接注入 —— DecorView 是全屏
+             * 的 FrameLayout，往里 addView 的结果就是那一行跑到屏幕左上角，和分享面板
+             * 本身毫无关系（v1.16.11 真机就是这个现象）。必须从 DecorView 往下钻，
+             * 找到面板自己的内容容器。
+             */
             View decor = dialogDecor(host);
             if (decor == null) {
                 logOnce("分享面板拿不到 View：生命周期入口没给到，字段路径和 Dialog decor 都不通");
                 return null;
+            }
+            ViewGroup panel = HostMenuInjector.findPanelContainer(decor);
+            if (panel != null) {
+                return panel;
             }
             root = decor;
         }
@@ -378,6 +387,11 @@ final class SharePanelInjector {
             return parent;
         }
         if (root instanceof ViewGroup group && !HostMenuInjector.isListLike(group)) {
+            // 走到这里说明 root 本身就是可注入容器；但要排除它是全屏根容器的情况
+            ViewGroup panel = HostMenuInjector.findPanelContainer(group);
+            if (panel != null && panel != group) {
+                return panel;
+            }
             return group;
         }
         logOnce("分享面板容器不是 ViewGroup：root=" + root.getClass().getName());
