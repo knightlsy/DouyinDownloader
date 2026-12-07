@@ -855,7 +855,16 @@ final class HostMenuInjector {
             }
             icon = true;   // 叶子节点且不是文字 → 当图标
         }
-        return text && icon;
+        /* 有图标或文字之一就算，不再要求两者齐全。
+         *
+         * 真机日志里底部那排（RecyclerView#6@0,2773）6 个子项一个都没通过
+         * 「图标+文字」判据 —— 抖音这类图标项的文字很可能是图片或只放在
+         * contentDescription 里，没有真正的 TextView，所以 text 恒为 false。
+         * 要求两者都有会把唯一正确的目标行排除掉。
+         *
+         * 顶部联系人行靠名字（TopArea/Contact/Recent）已经排除了，这里放宽安全。
+         */
+        return icon || text;
     }
 
     /** 子项是不是横向铺开（真实屏幕坐标，不是 getLeft，注入时常常还没 layout）。 */
@@ -1061,26 +1070,40 @@ final class HostMenuInjector {
             log("注入：操作行已有下载项，重新绑定点击");
             return true;
         }
-        ViewGroup.LayoutParams params = copyActionItemParams(row);
-        if (params == null) {
-            params = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-        }
+        /* 整段包 try/catch。
+         *
+         * 闪退的代价远大于「这一版没有入口」：真机上已经出现过打开分享面板
+         * 直接崩掉的情况（往 ConstraintLayout 插没有完整约束的自造行）。
+         * 这里任何一个反射/布局调用抛异常，都必须被吃掉，绝不冒到宿主。
+         */
         try {
+            ViewGroup.LayoutParams params = copyActionItemParams(row);
+            if (params == null) {
+                params = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+            }
             row.addView(item, params);
+            item.setOnClickListener(listener);
+            matchActionItemStyle(row, item);
+            row.requestLayout();
+            if (isListLike(row)) {
+                keepAlive(row, item, params);
+            }
+            return true;
         } catch (Throwable error) {
             log("注入：往操作行插项失败 " + row.getClass().getSimpleName() + " ← " + error);
+            try {
+                // 插了一半失败就撤掉，避免留下半截控件
+                if (item.getParent() == row) {
+                    row.removeView(item);
+                }
+            } catch (Throwable ignored) {
+                // 清理失败也不能抛
+            }
             return false;
         }
-        item.setOnClickListener(listener);
-        matchActionItemStyle(row, item);
-        row.requestLayout();
-        if (isListLike(row)) {
-            keepAlive(row, item, params);
-        }
-        return true;
     }
 
     /**

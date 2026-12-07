@@ -293,37 +293,14 @@ final class SharePanelInjector {
             // 面板还没 layout：真实坐标全是 0，只能等布局完成再扫一遍
             scheduleRescan(host, root, container);
         }
-        HostMenuInjector.log("分享面板：没找到底部操作行，退回整行注入");
-
-        /* 退回整行注入用**另一个**锚点 id。
+                /* 找不到底部操作行就**什么都不做**。
          *
-         * findViewById 会搜子孙：图标项已经用 ROW_ID 插在操作行里，如果整行还用
-         * 同一个 id，attach() 会把那个小图标项当成「上一轮留下的旧行」，
-         * bind() 就会把「下载视频/下载图集」的文案和监听刷到它头上。
+         * 原来这里会退回「往面板容器里加一整行」。真机结果是打开分享面板后
+         * 抖音直接闪退 —— 往 ConstraintLayout 里插一个没有完整约束的自造行，
+         * 风险太高（也不排除并发 addView 的 index 竞争）。宁可这一版没有入口，
+         * 也绝不能让宿主的分享面板崩掉。
          */
-        LinearLayout row = HostMenuInjector.buildRow(
-                container.getContext(),
-                FALLBACK_ROW_ID,
-                labels,
-                listeners,
-                HostMenuInjector.hostTextColor(container),
-                HostMenuInjector.hostTextSize(container)
-        );
-        View target = HostMenuInjector.attach(container, row, FALLBACK_ROW_ID);
-        if (target == null) {
-            logOnce("分享面板注入失败：容器不可注入（详见前面的注入日志）");
-            return;
-        }
-        // 面板复用时容器里已经有行：必须重新绑定，否则点下去下的是上一个作品
-        HostMenuInjector.bind(target, labels, listeners);
-        int childCount = target instanceof ViewGroup group ? group.getChildCount() : -1;
-        HostMenuInjector.log("分享面板注入" + (target == row ? "成功" : "已存在（重新绑定）")
-                + "：容器=" + container.getClass().getName()
-                + " 行子项=" + childCount
-                + " 作品对象=" + (aweme == null ? "无（用 FeedContentTracker）"
-                : aweme.getClass().getName())
-                + "（来源=" + (fromPanel ? "面板字段" : "FeedContentTracker") + "）"
-                + " 快照=" + describe(snapshot));
+        logOnce("分享面板：没找到底部操作行，本次不注入（避免崩溃）");
     }
 
     /** 每个容器已经重扫过几次（面板生命周期方法会反复回调，不能无限挂监听）。 */
