@@ -429,12 +429,16 @@ final class HostMenuInjector {
             }
             LAST_INJECT.put(container, now);
             ViewGroup.LayoutParams params = layoutParamsFor(container);
+            /* 插到**内容末尾**，不是最前面。
+             *
+             * 之前插 index 0，真机上的结果是把「分享给」标题和第一个联系人整个盖住。
+             * 面板的第一位是标题区，任何内容都不该往那儿放。追加到最后则紧跟在
+             * 抖音自己的分享渠道后面，既不挡东西，也不会像注进 RecyclerView 那样被裁。
+             */
             if (params == null) {
-                container.addView(row, 0);
+                container.addView(row, container.getChildCount());
             } else {
-                // 插到最前面而不是追加到末尾：追加会被容器末尾的内容挤出去，
-                // 尤其在固定高度或可滚动的面板里，行会直接落在可视区之外。
-                container.addView(row, 0, params);
+                container.addView(row, container.getChildCount(), params);
             }
             // 后加的子 View 在某些自定义容器里会被已有内容盖住，抬到最前并重排
             row.bringToFront();
@@ -485,7 +489,54 @@ final class HostMenuInjector {
         }
     }
 
+    /**
+     * 抄一个兄弟节点的布局参数。
+     *
+     * 比「自己造一个」可靠得多：容器可能是 ConstraintLayout / 自定义 ViewGroup，
+     * 它们只认自己的 LayoutParams 子类，硬塞 MarginLayoutParams 会被当成非法参数，
+     * 宽度约束全部失效 —— 真机上的表现就是这一行只占左边一小块。
+     * 拿宿主的子 View 当模板，至少保证布局类型是对的。
+     */
+    private static ViewGroup.LayoutParams copySiblingLayoutParams(ViewGroup container) {
+        for (int i = 0; i < container.getChildCount(); i++) {
+            View child = container.getChildAt(i);
+            if (child == null || ROW_TAG.equals(child.getTag())) {
+                continue;
+            }
+            ViewGroup.LayoutParams source = child.getLayoutParams();
+            if (source == null) {
+                continue;
+            }
+            try {
+                // LayoutParams 的 copy 构造器在各子类里都有
+                return source.getClass()
+                        .getConstructor(ViewGroup.LayoutParams.class)
+                        .newInstance(source);
+            } catch (Throwable ignored) {
+                // 没有 copy 构造器就退回默认参数
+            }
+            try {
+                return container.generateLayoutParams(source);
+            } catch (Throwable ignored) {
+                // 继续下面的兜底
+            }
+        }
+        return null;
+    }
+
     private static ViewGroup.LayoutParams layoutParamsFor(ViewGroup container) {
+        // 先抄兄弟节点，保证布局类型和宿主一致。
+        //
+        // 注意**不要**硬改 width：ConstraintLayout 的 LayoutParams 只有配上约束才有
+        // 宽度，把它改成 MATCH_PARENT 但没有 left/right 约束，结果是宽度变 0（整行消失）。
+        // 保留兄弟节点原本的宽度语义，行内部用 gravity 居中，视觉上就不会挤在左边。
+        ViewGroup.LayoutParams sibling = copySiblingLayoutParams(container);
+        if (sibling != null) {
+            if (sibling.height <= 0 && sibling.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+                sibling.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            }
+            return sibling;
+        }
         if (container instanceof LinearLayout) {
             return new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -502,12 +553,15 @@ final class HostMenuInjector {
              * 改贴顶，并留一点上边距避免顶到状态栏/标题。宁可稍微盖住面板顶部，
              * 也不能让用户根本看不见这一行。
              */
+            // FrameLayout 只是理论兜底（真正的面板内容层一般不是 FrameLayout）。
+            // 这里贴底而不是贴顶：FrameLayout 后加的子 View 会盖在已有内容上面，
+            // 贴顶就会压住「分享给」标题和第一个联系人。
             FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP
+                    Gravity.BOTTOM
             );
-            params.topMargin = 8;
+            params.bottomMargin = 8;
             return params;
         }
         /* 兜底：认不出的容器也要给 MATCH_PARENT 宽。
@@ -544,6 +598,9 @@ final class HostMenuInjector {
         row.setId(anchorId);
         row.setTag(ROW_TAG);
         row.setOrientation(LinearLayout.VERTICAL);
+        // 内容水平居中：注入的宽度由宿主的布局参数决定，可能是 wrap_content，
+        // 不居中的话两项文字会贴在容器左边
+        row.setGravity(Gravity.CENTER_HORIZONTAL);
 
         View divider = new View(context);
         divider.setBackgroundColor(withAlpha(textColor, 0.12f));
