@@ -786,6 +786,66 @@ final class HostMenuInjector {
         }
     }
 
+    /**
+     * 反射扫宿主对象的「返回集合」的无参方法，把类型和元素类型打进日志。
+     *
+     * 为什么要这个：从 yyds 的逆向结果知道，抖音分享面板的功能项是一组
+     * LPPxxxModule，宿主通过 getShareFunction(): Set 暴露出来。如果我们能确认
+     * 这个 Set 的元素类型、且它是可变的，就能直接往里 add 自己的功能项，
+     * 让宿主自己渲染 —— 这才是「看起来像原生」的正路，不用硬 addView。
+     *
+     * 本机没有抖音 APK，没法静态看类型，所以改成运行时问出来。
+     */
+    static void probeCollectionGetters(Object host) {
+        if (host == null) {
+            return;
+        }
+        StringBuilder out = new StringBuilder();
+        int hit = 0;
+        for (Class<?> type = host.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (java.lang.reflect.Method method : type.getDeclaredMethods()) {
+                if (method.getParameterCount() != 0) {
+                    continue;
+                }
+                Class<?> ret = method.getReturnType();
+                boolean collection = java.util.Collection.class.isAssignableFrom(ret)
+                        || java.util.Map.class.isAssignableFrom(ret);
+                if (!collection) {
+                    continue;
+                }
+                hit++;
+                if (out.length() > 380) {
+                    continue;
+                }
+                out.append(method.getName()).append("()→").append(ret.getSimpleName());
+                try {
+                    method.setAccessible(true);
+                    Object value = method.invoke(host);
+                    if (value instanceof java.util.Collection<?> collection0) {
+                        out.append("(size=").append(collection0.size());
+                        Object first = null;
+                        for (Object element : collection0) {
+                            first = element;
+                            break;
+                        }
+                        if (first != null) {
+                            out.append(",元素=").append(first.getClass().getName());
+                        }
+                        out.append(",可变=").append(value instanceof java.util.ArrayList
+                                || value instanceof java.util.HashSet
+                                || value instanceof java.util.LinkedHashSet);
+                        out.append(')');
+                    }
+                } catch (Throwable error) {
+                    out.append("(调用失败)");
+                }
+                out.append(" | ");
+            }
+        }
+        log("集合Getter[" + host.getClass().getSimpleName() + "] 命中 " + hit + " 个：" + out);
+    }
+
     /** 扫描时顺手记下的坐标。 */
     private static int[] screenRect(View view) {
         try {

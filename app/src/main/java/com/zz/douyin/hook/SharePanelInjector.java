@@ -94,6 +94,8 @@ final class SharePanelInjector {
     private static Class<?> awemeClass;
     private static Class<?> commentDialogClass;
     private static volatile boolean installed;
+    /** 集合探测只做一次，避免每次注入都刷一遍日志。 */
+    private static volatile boolean probedCollections;
     private static SharedPreferences preferences;
     private static final Set<String> LOGGED_ONCE =
             Collections.synchronizedSet(new HashSet<>());
@@ -434,6 +436,15 @@ final class SharePanelInjector {
     // ---------------------------------------------------------------- 容器
 
     private static ViewGroup resolveContainer(Object host, View root) {
+        // 顺手问一下宿主暴露了哪些集合（找 getShareFunction(): Set 那类方法）
+        if (!probedCollections) {
+            probedCollections = true;
+            try {
+                HostMenuInjector.probeCollectionGetters(host);
+            } catch (Throwable error) {
+                HostMenuInjector.log("集合探测失败：" + error);
+            }
+        }
         HostMenuInjector.FieldMatch match =
                 HostMenuInjector.findViewField(host.getClass());
         if (match.field != null) {
