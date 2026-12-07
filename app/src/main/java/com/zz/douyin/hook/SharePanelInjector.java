@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
@@ -75,6 +76,8 @@ final class SharePanelInjector {
 
     /** 行的锚点 id：进程内唯一，不与宿主资源 id 冲突。 */
     private static final int ROW_ID = View.generateViewId();
+    /** 退回整行注入时用的锚点 id（必须和 ROW_ID 不同，见 inject 里的说明）。 */
+    private static final int FALLBACK_ROW_ID = View.generateViewId();
 
     private static final int SOURCE_ARG0 = 0;
     private static final int SOURCE_RESULT = 1;
@@ -214,6 +217,11 @@ final class SharePanelInjector {
     // ---------------------------------------------------------------- 注入
 
     private static void inject(Object host, View root) {
+        inject(host, root, false);
+    }
+
+    /** {@code rescan} 为 true 时多记一条「布局完成后重扫」的诊断。 */
+    private static void inject(Object host, View root, boolean rescan) {
         if (host == null || !installed) {
             return;
         }
@@ -258,57 +266,50 @@ final class SharePanelInjector {
          * 和「转发到日常 / 推荐 / 私信」并排，长得像原生控件。
          * 用户明确要的是这个效果，而不是一整行多出来的文字。
          */
-        ViewGroup actionRow = HostMenuInjector.findActionRow(container);
-        if (actionRow != null) {
+        HostMenuInjector.ActionRowMatch match = HostMenuInjector.findActionRow(container);
+        if (rescan) {
+            HostMenuInjector.log("分享面板：布局完成后重扫，候选 " + match.candidates + " 个"
+                    + (match.row == null ? "（仍未找到底部操作行）" : "（已找到）"));
+        }
+        if (match.row != null) {
             View actionItem = HostMenuInjector.buildActionItem(
-                    actionRow.getContext(),
+                    match.row.getContext(),
                     "\u2193",
                     "下载",
                     ROW_ID,
                     view -> onClickAuto(view, awemeRef)
             );
-            // 抄兄弟项的布局参数，宽度/权重跟它们一致
-            ViewGroup.LayoutParams itemParams = null;
-            for (int i = 0; i < actionRow.getChildCount(); i++) {
-                View sibling = actionRow.getChildAt(i);
-                if (sibling != null && ROW_ID != sibling.getId() && sibling.getLayoutParams() != null) {
-                    try {
-                        itemParams = sibling.getLayoutParams().getClass()
-                                .getConstructor(ViewGroup.LayoutParams.class)
-                                .newInstance(sibling.getLayoutParams());
-                    } catch (Throwable ignored) {
-                        // 抄不到就用默认的
-                    }
-                    break;
-                }
-            }
-            if (itemParams == null) {
-                itemParams = new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            }
-            View existing = actionRow.findViewById(ROW_ID);
-            if (existing != null) {
-                HostMenuInjector.log("分享面板：底部操作行已有下载项，重新绑定");
-                existing.setOnClickListener(view -> onClickAuto(view, awemeRef));
+            if (HostMenuInjector.insertActionItem(match.row, actionItem, ROW_ID,
+                    view -> onClickAuto(view, awemeRef))) {
+                HostMenuInjector.log("分享面板注入成功：已插入底部操作行 "
+                        + match.row.getClass().getSimpleName()
+                        + "（原有 " + (match.row.getChildCount() - 1) + " 项"
+                        + (match.listLike ? "，列表类容器已挂续挂监听" : "")
+                        + "），点「下载」自动区分视频/图集");
                 return;
             }
-            actionRow.addView(actionItem, itemParams);
-            HostMenuInjector.log("分享面板注入成功：已插入底部操作行 " 
-                    + actionRow.getClass().getSimpleName()
-                    + "（原有 " + (actionRow.getChildCount() - 1) + " 项），点「下载」自动区分视频/图集");
-            return;
+        }
+        if (match.unlaidOut > 0) {
+            // 面板还没 layout：真实坐标全是 0，只能等布局完成再扫一遍
+            scheduleRescan(host, root, container);
         }
         HostMenuInjector.log("分享面板：没找到底部操作行，退回整行注入");
 
+        /* 退回整行注入用**另一个**锚点 id。
+         *
+         * findViewById 会搜子孙：图标项已经用 ROW_ID 插在操作行里，如果整行还用
+         * 同一个 id，attach() 会把那个小图标项当成「上一轮留下的旧行」，
+         * bind() 就会把「下载视频/下载图集」的文案和监听刷到它头上。
+         */
         LinearLayout row = HostMenuInjector.buildRow(
                 container.getContext(),
-                ROW_ID,
+                FALLBACK_ROW_ID,
                 labels,
                 listeners,
                 HostMenuInjector.hostTextColor(container),
                 HostMenuInjector.hostTextSize(container)
         );
-        View target = HostMenuInjector.attach(container, row, ROW_ID);
+        View target = HostMenuInjector.attach(container, row, FALLBACK_ROW_ID);
         if (target == null) {
             logOnce("分享面板注入失败：容器不可注入（详见前面的注入日志）");
             return;
@@ -323,6 +324,54 @@ final class SharePanelInjector {
                 : aweme.getClass().getName())
                 + "（来源=" + (fromPanel ? "面板字段" : "FeedContentTracker") + "）"
                 + " 快照=" + describe(snapshot));
+    }
+
+    /** 每个容器已经重扫过几次（面板生命周期方法会反复回调，不能无限挂监听）。 */
+    private static final java.util.Map<ViewGroup, Integer> RESCAN_ATTEMPTS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final int MAX_RESCANS = 6;
+
+    /**
+     * 面板还没 layout 时挂一个布局完成监听，布局好了再扫一遍。
+     *
+     * 真机日志里候选行的 y 坐标全是 0 —— 注入发生在 onCreate 附近，底部那排图标
+     * 这时既可能没填充（childCount=0）也可能没 layout。延时重试是盲等，这里是
+     * 「布局真的完成时」再扫，命中率高得多。监听是一次性的：触发即摘，
+     * 还没找到就由 {@link #inject} 里的 {@code unlaidOut} 再挂一次。
+     */
+    private static void scheduleRescan(Object host, View root, ViewGroup container) {
+        Integer done = RESCAN_ATTEMPTS.get(container);
+        int attempts = done == null ? 0 : done;
+        if (attempts >= MAX_RESCANS) {
+            logOnce("分享面板：布局重扫已达上限 " + MAX_RESCANS + " 次，放弃找底部操作行");
+            return;
+        }
+        RESCAN_ATTEMPTS.put(container, attempts + 1);
+        try {
+            ViewTreeObserver observer = container.getViewTreeObserver();
+            if (observer == null || !observer.isAlive()) {
+                HostMenuInjector.log("分享面板：容器布局监听不可用，只能靠延时重试");
+                return;
+            }
+            observer.addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
+                @Override
+                public void onGlobalLayout() {
+                    try {
+                        ViewTreeObserver own = container.getViewTreeObserver();
+                        if (own != null && own.isAlive()) {
+                            own.removeOnGlobalLayoutListener(this);
+                        }
+                    } catch (Throwable ignored) {
+                        // 监听器已随窗口销毁
+                    }
+                    inject(host, root, true);
+                }
+            });
+            HostMenuInjector.log("分享面板：底部操作行还没布局，已挂布局完成监听（第 "
+                    + (attempts + 1) + "/" + MAX_RESCANS + " 次）");
+        } catch (Throwable error) {
+            HostMenuInjector.log("分享面板：挂布局监听失败 ← " + error);
+        }
     }
 
     private static String describe(FeedContentTracker.Snapshot snapshot) {

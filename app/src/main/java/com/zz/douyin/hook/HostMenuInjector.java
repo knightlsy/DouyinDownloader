@@ -767,120 +767,443 @@ final class HostMenuInjector {
         }
     }
 
+    /** 一次「底部操作行」识别的结果。 */
+    static final class ActionRowMatch {
+        /** 选中的行；null 表示没选中（原因在日志里）。 */
+        final ViewGroup row;
+        /** 选中的行是不是列表类容器（RecyclerView 等）——插入后必须续挂。 */
+        final boolean listLike;
+        /** 参与打分的候选数。 */
+        final int candidates;
+        /** 因为还没 layout（拿不到真实坐标）而判不了的候选数。 */
+        final int unlaidOut;
+
+        ActionRowMatch(ViewGroup row, boolean listLike, int candidates, int unlaidOut) {
+            this.row = row;
+            this.listLike = listLike;
+            this.candidates = candidates;
+            this.unlaidOut = unlaidOut;
+        }
+    }
+
+    /** 扫描时顺手记下的坐标。 */
+    private static int[] screenRect(View view) {
+        try {
+            if (!view.isAttachedToWindow()) {
+                return null;
+            }
+            int[] location = new int[2];
+            view.getLocationOnScreen(location);
+            int width = view.getWidth();
+            int height = view.getHeight();
+            if (width <= 0 || height <= 0) {
+                return null;
+            }
+            return new int[]{location[0], location[1], location[0] + width, location[1] + height};
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 我们自己注入的行/项（扫描时跳过自己，避免把自己当成候选）。 */
+    private static boolean isOurOwnRow(View view) {
+        return ROW_TAG.equals(view.getTag());
+    }
+
+    /**
+     * 一个子项是不是「上面图标 + 下面短文字」的小容器。
+     *
+     * 这是底部操作行最稳定的特征（转发到日常 / 推荐 / 私信 / 帮上热门……每一项都是
+     * 这个形状），比类名可靠 —— 抖音每次发版都会混淆类名，形状不会。
+     */
+    private static boolean isIconTextItem(View child) {
+        if (!(child instanceof ViewGroup group)) {
+            return false;
+        }
+        int[] rect = screenRect(child);
+        int screenHeight = screenHeight(child);
+        if (rect != null && screenHeight > 0 && (rect[3] - rect[1]) > screenHeight * 0.3f) {
+            return false;   // 太高了，不是小图标项
+        }
+        boolean text = false;
+        boolean icon = false;
+        java.util.ArrayDeque<View> queue = new java.util.ArrayDeque<>();
+        queue.add(group);
+        int visited = 0;
+        while (!queue.isEmpty() && visited < 40) {
+            View current = queue.poll();
+            visited++;
+            if (current instanceof TextView textView) {
+                CharSequence label = textView.getText();
+                if (label != null && label.length() > 0 && label.length() <= 12) {
+                    text = true;
+                }
+                continue;
+            }
+            if (current instanceof ViewGroup childGroup) {
+                String name = childGroup.getClass().getSimpleName().toLowerCase(java.util.Locale.US);
+                if (name.contains("image") || name.contains("icon")) {
+                    icon = true;
+                }
+                for (int i = 0; i < childGroup.getChildCount(); i++) {
+                    View next = childGroup.getChildAt(i);
+                    if (next != null) {
+                        queue.add(next);
+                    }
+                }
+                continue;
+            }
+            icon = true;   // 叶子节点且不是文字 → 当图标
+        }
+        return text && icon;
+    }
+
+    /** 子项是不是横向铺开（真实屏幕坐标，不是 getLeft，注入时常常还没 layout）。 */
+    private static boolean isHorizontallySpread(ViewGroup row) {
+        if (row instanceof LinearLayout) {
+            return ((LinearLayout) row).getOrientation() == LinearLayout.HORIZONTAL;
+        }
+        View first = null;
+        View second = null;
+        for (int i = 0; i < row.getChildCount() && second == null; i++) {
+            View child = row.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            if (first == null) {
+                first = child;
+            } else {
+                second = child;
+            }
+        }
+        int[] a = first == null ? null : screenRect(first);
+        int[] b = second == null ? null : screenRect(second);
+        if (a == null || b == null) {
+            return false;
+        }
+        return b[0] > a[0];
+    }
+
+    /** 单个候选行的打分结果（分数 + 没选中的原因 + 真实坐标）。 */
+    private static final class RowProbe {
+        int score;
+        boolean laidOut = true;
+        String reason = "";
+        int[] rect;
+
+        String describe() {
+            if (rect == null) {
+                return "未布局";
+            }
+            return rect[0] + "," + rect[1] + "," + (rect[2] - rect[0]) + "x" + (rect[3] - rect[1]);
+        }
+    }
+
+    private static RowProbe probeRow(ViewGroup row) {
+        RowProbe probe = new RowProbe();
+        probe.rect = screenRect(row);
+        probe.laidOut = probe.rect != null;
+        if (!probe.laidOut) {
+            probe.reason = "未布局";
+            return probe;
+        }
+        String name = row.getClass().getSimpleName().toLowerCase(java.util.Locale.US);
+        if (name.contains("top") || name.contains("contact") || name.contains("recent")
+                || name.contains("avatar") || name.contains("header") || name.contains("title")) {
+            probe.reason = "名字是顶部/联系人区";
+            return probe;
+        }
+        int visible = 0;
+        int items = 0;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            visible++;
+            if (isIconTextItem(child)) {
+                items++;
+            }
+        }
+        if (visible < 3) {
+            probe.reason = "可见子项不足 3";
+            return probe;
+        }
+        if (items * 3 < visible * 2) {
+            probe.reason = "子项不是图标+文字(" + items + "/" + visible + ")";
+            return probe;
+        }
+        if (!isHorizontallySpread(row)) {
+            probe.reason = "子项不是横向铺开";
+            return probe;
+        }
+        int screenHeight = screenHeight(row);
+        int top = probe.rect[1];
+        if (screenHeight > 0 && top < screenHeight * 0.35f) {
+            probe.reason = "在屏幕上半区";
+            return probe;
+        }
+        int score = 40;
+        if (items == visible) {
+            score += 15;
+        }
+        if (visible >= 4) {
+            score += 10;
+        }
+        if (name.contains("bottom")) {
+            score += 40;
+        }
+        if (name.contains("action") || name.contains("channel") || name.contains("icon")
+                || name.contains("tool") || name.contains("operat")) {
+            score += 30;
+        }
+        if (screenHeight > 0) {
+            score += Math.min(30, (int) (30f * top / screenHeight));
+        }
+        probe.score = score;
+        return probe;
+    }
+
     /**
      * 找面板最下方那排「图标 + 文字」的横向操作行。
      *
-     * 用户要的是：下载按钮跟「转发到日常 / 推荐 / 私信」这些并排，长得像原生。
-     * 所以不能往面板里加一整行文字，要往那个横向行里插一个同样式的小项。
+     * ## 为什么上一版扫不到它
      *
-     * 判据：横向 LinearLayout（或 horizontal 的 ViewGroup），子 View ≥ 3，
-     * 且子 View 里能找到文字（每个图标下面都有个短标签）。
+     * 1. 遍历时 `!isListLike(childGroup)` 把 RecyclerView / ScrollView / ViewPager
+     *    整棵子树跳过了 —— 底部那排如果是 RecyclerView，就**从来没进过候选**。
+     *    （v1.16.22 只放宽了「行本身的判据」，遍历那一层没改，等于没放宽。）
+     * 2. 用 getTop()/getLeft() 判断上下和横向：注入发生在 onCreate 附近，面板还没
+     *    layout，所有坐标都是 0，判据全部失效。现在一律用 getLocationOnScreen 的
+     *    真实屏幕坐标，并且要求 isAttachedToWindow + 宽高 > 0。
+     *
+     * 所以改成**特征识别**：子项是「图标 + 短文字」的纵向小容器、横向铺开、
+     * 位于屏幕下半区；类名只做加分/一票否决，不做唯一依据。
+     * 还没 layout 的候选单独计数（{@link ActionRowMatch#unlaidOut}），
+     * 调用方据此挂 ViewTreeObserver 等布局完成再重扫。
      */
-    static ViewGroup findActionRow(ViewGroup root) {
+    static ActionRowMatch findActionRow(ViewGroup root) {
+        if (root == null) {
+            log("注入：没有容器可扫，跳过底部操作行识别");
+            return new ActionRowMatch(null, false, 0, 0);
+        }
         java.util.ArrayDeque<ViewGroup> queue = new java.util.ArrayDeque<>();
-        java.util.Set<ViewGroup> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        java.util.Set<ViewGroup> seen =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         queue.add(root);
         seen.add(root);
         ViewGroup best = null;
+        int bestScore = 0;
+        int candidates = 0;
+        int unlaidOut = 0;
         int visited = 0;
-        // 把每个横向行都记下来（最多 8 条），一次看清面板结构，
-        // 不用每次靠猜
-        StringBuilder candidates = new StringBuilder();
-        int candidateCount = 0;
-        while (!queue.isEmpty() && visited < 200) {
+        StringBuilder report = new StringBuilder();
+        while (!queue.isEmpty() && visited < 400) {
             ViewGroup current = queue.poll();
             visited++;
-            if (current != root && isHorizontalRow(current)) {
-                boolean text = hasDirectText(current);
-                int rowScore = actionRowScore(current, text);
-                candidateCount++;
-                if (candidates.length() < 300) {
-                    candidates.append(candidates.length() > 0 ? " | " : "")
-                            .append(current.getClass().getSimpleName())
-                            .append("#").append(current.getChildCount())
-                            .append(text ? "/有字" : "/无字")
-                            .append("@y").append(current.getTop())
-                            .append("/分").append(rowScore);
+            int count = current.getChildCount();
+            if (current != root && count >= 2 && !isOurOwnRow(current)) {
+                candidates++;
+                RowProbe probe = probeRow(current);
+                if (!probe.laidOut) {
+                    unlaidOut++;
                 }
-                if (rowScore > 0) {
-                    int bestScore = best == null ? -1 : actionRowScore(best, hasDirectText(best));
-                    if (rowScore > bestScore) {
-                        best = current;
-                    } else if (rowScore == bestScore && current.getTop() > best.getTop()) {
-                        best = current;
-                    }
+                if (report.length() < 600) {
+                    report.append(report.length() > 0 ? " | " : "")
+                            .append(current.getClass().getSimpleName())
+                            .append('#').append(count)
+                            .append('@').append(probe.describe())
+                            .append("/分").append(probe.score)
+                            .append(probe.reason.isEmpty() ? "" : "/" + probe.reason);
+                }
+                if (probe.score > bestScore) {
+                    bestScore = probe.score;
+                    best = current;
                 }
             }
-            for (int i = 0; i < current.getChildCount(); i++) {
+            /* 注意：列表类容器也要进队列 —— 底部那排很可能就是 RecyclerView。 */
+            for (int i = 0; i < count; i++) {
                 View child = current.getChildAt(i);
-                if (child instanceof ViewGroup childGroup && !isListLike(childGroup)
-                        && seen.add(childGroup)) {
+                if (child instanceof ViewGroup childGroup && seen.add(childGroup)) {
                     queue.add(childGroup);
                 }
             }
         }
-        log("注入：横向行候选 " + candidateCount + " 个 → " + candidates
-                + (best == null ? " ；没有可用的操作行"
+        log("注入：横向行候选 " + candidates + " 个 → " + report
+                + (best == null
+                ? " ；没有可用的操作行（未布局候选 " + unlaidOut + " 个）"
                 : " ；选中 " + best.getClass().getSimpleName()
-                + "#" + best.getChildCount()));
-        return best;
+                + "#" + best.getChildCount() + " 分" + bestScore
+                + (isListLike(best) ? "（列表类容器，插入后需续挂）" : "")));
+        return new ActionRowMatch(best, best != null && isListLike(best), candidates, unlaidOut);
     }
 
-    /** 横向排列、子 View 至少 3 个。 */
     /**
-     * 给横向行打分：分辨「底部操作行」和「顶部联系人行」。
+     * 往操作行里插一个同样式的小项（幂等）。
      *
-     * 真机日志：注入挑中了 IMShareTopAreaView —— 名字带 Top，就是面板顶部那块
-     * （「分享给」标题 + 联系人头像），所以一直压在头像上。带 Top / Contact /
-     * Recent / Avatar / Header 的一律排除；带 Bottom / Action / Channel / Icon
-     * 的才是底部那排操作按钮。返回 0 表示不可用。
+     * 布局参数抄兄弟项的（copy 构造器），保证类型和宿主一致 —— RecyclerView 的
+     * 子 View 必须是 RecyclerView.LayoutParams，ConstraintLayout 的子 View 必须
+     * 带约束，自己 new 的会被当成非法参数。
+     *
+     * @return true 表示行里有我们的项了（刚插入或已存在并重新绑定）
      */
-    private static int actionRowScore(ViewGroup row, boolean hasText) {
-        if (!hasText) {
-            return 0;
+    static boolean insertActionItem(
+            ViewGroup row,
+            View item,
+            int anchorId,
+            View.OnClickListener listener
+    ) {
+        if (row == null || item == null) {
+            return false;
         }
-        String name = row.getClass().getSimpleName().toLowerCase(java.util.Locale.US);
-        if (name.contains("top") || name.contains("contact") || name.contains("recent")
-                || name.contains("avatar") || name.contains("header")) {
-            return 0;
+        View existing = row.findViewById(anchorId);
+        if (existing != null) {
+            existing.setOnClickListener(listener);
+            log("注入：操作行已有下载项，重新绑定点击");
+            return true;
         }
-        int score = 50;
-        if (name.contains("bottom")) {
-            score += 50;
+        ViewGroup.LayoutParams params = copyActionItemParams(row);
+        if (params == null) {
+            params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
         }
-        if (name.contains("action") || name.contains("channel")
-                || name.contains("icon") || name.contains("tool")) {
-            score += 40;
+        try {
+            row.addView(item, params);
+        } catch (Throwable error) {
+            log("注入：往操作行插项失败 " + row.getClass().getSimpleName() + " ← " + error);
+            return false;
         }
-        if (row.getChildCount() >= 4) {
-            score += 5;
+        item.setOnClickListener(listener);
+        matchActionItemStyle(row, item);
+        row.requestLayout();
+        if (isListLike(row)) {
+            keepAlive(row, item, params);
         }
-        if (row.getTop() > 0) {
-            score += Math.min(row.getTop() / 100, 20);
-        }
-        return score;
+        return true;
     }
 
-    private static boolean isHorizontalRow(ViewGroup group) {
-        // 注意：这里**不再**直接排除列表类。抖音的底部操作行很可能就是
-        // RecyclerView —— 上一版因为 isListLike 把它挡掉，结果只好退回顶部的
-        // 联系人行（IMShareTopAreaView），压在头像上。
-        if (group.getChildCount() < 2) {
-            return false;
+    /**
+     * 抄兄弟项的文字颜色和字号，让注入的项看起来像原生。
+     *
+     * 只抄标签的字号（我们自己的图标是放大的文本箭头，抄成标签字号会看不清），
+     * 颜色两个都抄 —— 深色面板上原生的图标和标签基本同色。
+     */
+    private static void matchActionItemStyle(ViewGroup row, View item) {
+        if (!(item instanceof ViewGroup group)) {
+            return;
         }
-        if (group.getChildCount() < 3) {
-            return false;
+        TextView sample = null;
+        for (int i = 0; i < row.getChildCount() && sample == null; i++) {
+            View child = row.getChildAt(i);
+            if (child == null || ROW_TAG.equals(child.getTag())) {
+                continue;
+            }
+            sample = findTextView(child, 3);
         }
-        if (group instanceof LinearLayout) {
-            return ((LinearLayout) group).getOrientation() == LinearLayout.HORIZONTAL;
+        if (sample == null) {
+            return;
         }
-        // 非 LinearLayout 的横向行：子 View 高度相近、横向铺开
-        View first = group.getChildAt(0);
-        View second = group.getChildAt(1);
-        if (first == null || second == null) {
-            return false;
+        try {
+            int color = sample.getCurrentTextColor();
+            float size = sample.getTextSize();
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (!(child instanceof TextView text)) {
+                    continue;
+                }
+                text.setTextColor(color);
+                if (i > 0 && size > 0f) {
+                    text.setTextSize(TypedValue.COMPLEX_UNIT_PX, size);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 抄不到就保持默认样式
         }
-        return second.getLeft() >= first.getRight() - dp(first.getContext(), 8);
+    }
+
+    private static ViewGroup.LayoutParams copyActionItemParams(ViewGroup row) {
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
+            if (child == null || ROW_TAG.equals(child.getTag())) {
+                continue;
+            }
+            ViewGroup.LayoutParams source = child.getLayoutParams();
+            if (source == null) {
+                continue;
+            }
+            try {
+                return source.getClass()
+                        .getConstructor(ViewGroup.LayoutParams.class)
+                        .newInstance(source);
+            } catch (Throwable ignored) {
+                // 没有 copy 构造器就退回默认参数
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 列表类容器里的续挂。
+     *
+     * RecyclerView 的子 View 由 LayoutManager 管：每次 layout 会把全部已挂子 View
+     * 收进 scrap，没被 adapter 复用的直接回收 —— 我们 addView 进去的项活不过下一次
+     * 布局。这里挂一个 OnGlobalLayoutListener，被回收就补回去（布局完成后触发，
+     * 所以不会在同一次 layout 里被再次收走）。
+     *
+     * 真机上是否稳定、会不会闪，**未验证**。
+     */
+    private static final java.util.Map<ViewGroup, android.view.ViewTreeObserver
+            .OnGlobalLayoutListener> KEEPERS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private static void keepAlive(ViewGroup row, View item, ViewGroup.LayoutParams params) {
+        if (KEEPERS.containsKey(row)) {
+            return;
+        }
+        android.view.ViewTreeObserver observer;
+        try {
+            observer = row.getViewTreeObserver();
+        } catch (Throwable error) {
+            observer = null;
+        }
+        if (observer == null || !observer.isAlive()) {
+            log("注入：操作行拿不到布局监听，下载项可能被 RecyclerView 回收（未验证）");
+            return;
+        }
+        android.view.ViewTreeObserver.OnGlobalLayoutListener listener = () -> {
+            try {
+                if (item.getParent() != row && row.isAttachedToWindow()) {
+                    row.addView(item, params);
+                    log("注入：操作行重排后补挂下载项");
+                }
+            } catch (Throwable ignored) {
+                // 行已经被移除，忽略
+            }
+        };
+        observer.addOnGlobalLayoutListener(listener);
+        KEEPERS.put(row, listener);
+        row.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View view) {
+                // 重新 attach 时什么都不用做，布局监听还在
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View view) {
+                try {
+                    android.view.ViewTreeObserver own = view.getViewTreeObserver();
+                    if (own != null && own.isAlive()) {
+                        own.removeOnGlobalLayoutListener(listener);
+                    }
+                } catch (Throwable ignored) {
+                    // 监听器已随窗口销毁
+                }
+                KEEPERS.remove(row);
+                view.removeOnAttachStateChangeListener(this);
+            }
+        });
+        log("注入：操作行是列表类容器，已挂布局监听续挂下载项（未验证）");
     }
 
     /**
