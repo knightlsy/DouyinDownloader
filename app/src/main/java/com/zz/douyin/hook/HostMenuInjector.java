@@ -266,6 +266,25 @@ final class HostMenuInjector {
                     if (score <= 0) {
                         continue;
                     }
+                    /* 关键：把「这个 View 实际有多大一棵子树」算进分数。
+                     *
+                     * 只按类型选会选错 —— 真机日志里 k:ConstraintLayout 被选中了，
+                     * 但它只有 1 个子 View（是外层壳），而真正的面板根有 6 个。
+                     * 注入进外层壳，行就压在头像上。
+                     *
+                     * 读出字段值数子孙 View，子树越大概率越是面板根。
+                     */
+                    int subtree = 0;
+                    try {
+                        field.setAccessible(true);
+                        Object value = field.get(owner);
+                        if (value instanceof View valueView) {
+                            subtree = descendantsOf(valueView, 0);
+                        }
+                    } catch (Throwable ignored) {
+                        // 读不出来就只按类型分
+                    }
+                    score = score * 100 + Math.min(subtree, 99);
                     if (score > bestScore) {
                         bestScore = score;
                         best = field;
@@ -674,40 +693,83 @@ final class HostMenuInjector {
      */
     private static ViewGroup.LayoutParams constraintLayoutParams(ViewGroup container, int width) {
         try {
-            Class<?> paramsClass = Class.forName(
-                    "androidx.constraintlayout.widget.ConstraintLayout$LayoutParams");
-            Object params = paramsClass.getConstructor(int.class, int.class)
-                    .newInstance(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+            /* 关键：不要 Class.forName("androidx.constraintlayout...LayoutParams")。
+             *
+             * 真机日志：ClassNotFoundException: androidx.constraintlayout.widget.
+             * ConstraintLayout$LayoutParams —— 因为这里是模块自己的 ClassLoader，
+             * 而 ConstraintLayout 是打进抖音 APK 里的，模块的 ClassLoader 看不到它。
+             *
+             * 正解：让容器自己生成默认 LayoutParams —— ConstraintLayout 会返回
+             * ConstraintLayout.LayoutParams，类型天然正确，不需要加载任何类。
+             */
+            ViewGroup.LayoutParams params = container.generateDefaultLayoutParams();
+            if (params == null) {
+                log("注入：容器没有默认 LayoutParams，放弃约束方案");
+                return null;
+            }
+            params.width = width;
+            params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+
             /* 约束：左右贴父容器 + 贴底并留出底部图标行的高度。
              *
              * 一个约束都没有的话 ConstraintLayout 会把子 View 摆在 (0,0) ——
-             * 也就是左上角、压住「分享给」标题。这就是前几版一直贴左上角的原因。
+             * 左上角、压住「分享给」标题和联系人。这就是前几版一直贴在左上角的原因。
              *
-             * 用 getDeclaredField 并且沿继承链找，避免某些版本把字段放到父类里。
-             * 每个约束单独 try，并且**读回来校验**，失败会把原因写进日志。
+             * 用实际拿到的 params.getClass() 反射设字段（就是 ConstraintLayout$LayoutParams），
+             * 沿继承链找，各版本约束名不一定齐全，能设几条设几条，最后读回条数校验。
              */
+            Class<?> paramsClass = params.getClass();
             int applied = 0;
             applied += setIntField(paramsClass, params, "leftToLeft", -1);
             applied += setIntField(paramsClass, params, "leftToStart", -1);
             applied += setIntField(paramsClass, params, "rightToRight", -1);
             applied += setIntField(paramsClass, params, "rightToEnd", -1);
             applied += setIntField(paramsClass, params, "bottomToBottom", -1);
-            // 让开底部那排图标行
             try {
-                paramsClass.getField("bottomMargin").setInt(params, dp(container.getContext(), 130));
+                java.lang.reflect.Field margin = findField(paramsClass, "bottomMargin");
+                if (margin != null) {
+                    margin.setAccessible(true);
+                    margin.setInt(params, dp(container.getContext(), 130));
+                }
             } catch (Throwable ignored) {
                 // 边距设不上只是位置紧一点，不影响显示
             }
             if (applied == 0) {
-                log("注入：ConstraintLayout 约束一个都没设上，位置可能仍在左上角");
-                return null;
+                log("注入：约束字段一个都没设上（" + paramsClass.getSimpleName()
+                        + "），行会留在左上角");
+            } else {
+                log("注入：约束已设 " + applied + " 条，参数类型="
+                        + paramsClass.getSimpleName() + "，宽度=" + width);
             }
-            log("注入：ConstraintLayout 约束已设 " + applied + " 条（左右贴边 + 贴底 130dp）");
-            return (ViewGroup.LayoutParams) params;
+            return params;
         } catch (Throwable error) {
             log("注入：ConstraintLayout 参数构造失败 ← " + error);
             return null;
         }
+    }
+
+    /** 数一个 View 下面的节点数，用来判断谁是面板根。 */
+    private static int descendantsOf(View view, int depth) {
+        if (depth > 8 || !(view instanceof ViewGroup group)) {
+            return 1;
+        }
+        int total = 1;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            total += descendantsOf(group.getChildAt(i), depth + 1);
+        }
+        return total;
+    }
+
+    /** 沿继承链找字段。 */
+    private static java.lang.reflect.Field findField(Class<?> owner, String name) {
+        for (Class<?> type = owner; type != null && type != Object.class; type = type.getSuperclass()) {
+            try {
+                return type.getDeclaredField(name);
+            } catch (Throwable ignored) {
+                // 继续往父类找
+            }
+        }
+        return null;
     }
 
     /** 沿继承链找 int 字段并赋值，成功返回 1，失败返回 0。 */
