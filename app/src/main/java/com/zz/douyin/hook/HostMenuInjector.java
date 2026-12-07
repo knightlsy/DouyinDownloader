@@ -783,13 +783,28 @@ final class HostMenuInjector {
         seen.add(root);
         ViewGroup best = null;
         int visited = 0;
+        // 把每个横向行都记下来（最多 8 条），一次看清面板结构，
+        // 不用每次靠猜
+        StringBuilder candidates = new StringBuilder();
+        int candidateCount = 0;
         while (!queue.isEmpty() && visited < 200) {
             ViewGroup current = queue.poll();
             visited++;
-            if (current != root && isHorizontalRow(current) && hasDirectText(current)) {
-                // 取最靠下的那一排：y 坐标最大
-                if (best == null || current.getTop() > best.getTop()) {
-                    best = current;
+            if (current != root && isHorizontalRow(current)) {
+                boolean text = hasDirectText(current);
+                candidateCount++;
+                if (candidates.length() < 300) {
+                    candidates.append(candidates.length() > 0 ? " | " : "")
+                            .append(current.getClass().getSimpleName())
+                            .append("#").append(current.getChildCount())
+                            .append(text ? "/有字" : "/无字")
+                            .append("@y").append(current.getTop());
+                }
+                if (text) {
+                    // 取最靠下的那一排：y 坐标最大
+                    if (best == null || current.getTop() >= best.getTop()) {
+                        best = current;
+                    }
                 }
             }
             for (int i = 0; i < current.getChildCount(); i++) {
@@ -800,6 +815,10 @@ final class HostMenuInjector {
                 }
             }
         }
+        log("注入：横向行候选 " + candidateCount + " 个 → " + candidates
+                + (best == null ? " ；没有可用的操作行"
+                : " ；选中 " + best.getClass().getSimpleName()
+                + "#" + best.getChildCount()));
         return best;
     }
 
