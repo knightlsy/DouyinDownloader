@@ -352,9 +352,14 @@ final class SharePanelInjector {
                 // 重排掉，表现就是注入的行看不见、被原来的内容挡住。
                 ViewGroup parent = HostMenuInjector.climbToInjectable(fieldView);
                 if (parent != null) {
+                    // 再往下钻穿「唯一子」的壳层。真机日志里 k:ConstraintLayout 的
+                    // childCount=1，它是外壳，面板本体在它唯一的子里面。
+                    ViewGroup content = HostMenuInjector.descendToContent(parent);
                     HostMenuInjector.log("分享面板承载字段=" + match.describe()
-                            + " → 容器=" + parent.getClass().getName());
-                    return parent;
+                            + " → 容器=" + content.getClass().getName()
+                            + " 子View=" + content.getChildCount()
+                            + (content == parent ? "" : "（钻穿 " + parent.getClass().getSimpleName() + "）"));
+                    return content;
                 }
                 logOnce("分享面板承载字段 " + match.describe()
                         + " 还没有父容器（View 未 attach），改用生命周期给的 View");

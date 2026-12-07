@@ -767,6 +767,30 @@ final class HostMenuInjector {
         }
     }
 
+    /**
+     * 沿「唯一子 View」往下钻，直到某一层有多个子 View。
+     *
+     * 真机日志：k:ConstraintLayout 被选中，但 childCount=1 —— 它是外壳，
+     * 里面那唯一一个子才是面板本体（标题 / 联系人 / 图标行都在那一层）。
+     * 往外壳里 addView，行只能铺满整个外层，于是压在顶部头那块。
+     *
+     * 逐层往下，遇到有多个子 View 的容器就停 —— 那才是该注入的地方。
+     */
+    static ViewGroup descendToContent(ViewGroup start) {
+        ViewGroup current = start;
+        for (int depth = 0; depth < 8; depth++) {
+            if (current.getChildCount() != 1) {
+                return current;
+            }
+            View only = current.getChildAt(0);
+            if (!(only instanceof ViewGroup group) || isListLike(group)) {
+                return current;
+            }
+            current = group;
+        }
+        return current;
+    }
+
     /** 数一个 View 下面的节点数，用来判断谁是面板根。 */
     private static int descendantsOf(View view, int depth) {
         if (depth > 8 || !(view instanceof ViewGroup group)) {

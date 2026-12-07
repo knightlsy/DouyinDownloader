@@ -324,9 +324,11 @@ final class CommentMenuInjector {
             if (value instanceof View fieldView) {
                 ViewGroup parent = HostMenuInjector.climbToInjectable(fieldView);
                 if (parent != null) {
+                    ViewGroup content = HostMenuInjector.descendToContent(parent);
                     HostMenuInjector.log("评论弹窗承载字段=" + match.describe()
-                            + " → 容器=" + parent.getClass().getName());
-                    return parent;
+                            + " → 容器=" + content.getClass().getName()
+                            + " 子View=" + content.getChildCount());
+                    return content;
                 }
                 logOnce("评论弹窗承载字段 " + match.describe()
                         + " 还没有父容器（View 未 attach），改用生命周期给的 View");
