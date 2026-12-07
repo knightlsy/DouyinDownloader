@@ -310,6 +310,19 @@ final class HostMenuInjector {
      *
      * @return 容器里的那一行（已有的或刚加的）
      */
+    /**
+     * 每个容器上一次注入的时间戳。
+     *
+     * 为什么需要：分享面板/长按弹窗的生命周期方法（onCreate / onCreateView /
+     * onViewCreated / onStart）都 hook 了，每个都会走到注入。宿主在动画/复用时
+     * 会反复回调，如果每次都 addView 再被移除，屏幕上就是那一行在闪。
+     *
+     * 同一个容器在 THROTTLE_MS 内只注入一次；WeakHashMap 保证不把面板 View 泄漏住。
+     */
+    private static final java.util.Map<ViewGroup, Long> LAST_INJECT =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final long THROTTLE_MS = 800L;
+
     static View attach(ViewGroup container, View row, int anchorId) {
         View target = container.findViewById(anchorId);
         if (target == null) {
@@ -318,6 +331,19 @@ final class HostMenuInjector {
                 log("注入放弃：最终容器仍是列表类 " + container.getClass().getName());
                 return null;
             }
+            // 已经在容器里的行（按 tag 找，防止 id 被宿主重置）也算注入过了
+            for (int i = 0; i < container.getChildCount(); i++) {
+                View child = container.getChildAt(i);
+                if (child != null && ROW_TAG.equals(child.getTag())) {
+                    return child;
+                }
+            }
+            Long last = LAST_INJECT.get(container);
+            long now = System.currentTimeMillis();
+            if (last != null && now - last < THROTTLE_MS) {
+                return null;   // 刚注入过，这一轮跳过，避免反复增删造成闪烁
+            }
+            LAST_INJECT.put(container, now);
             ViewGroup.LayoutParams params = layoutParamsFor(container);
             if (params == null) {
                 container.addView(row, 0);
@@ -400,8 +426,16 @@ final class HostMenuInjector {
             params.topMargin = 8;
             return params;
         }
-        // 认不出的容器用它的默认 LayoutParams
-        return null;
+        /* 兜底：认不出的容器也要给 MATCH_PARENT 宽。
+         *
+         * 原来这里 return null，调用方退化成 addView(row, 0)，用的是容器的
+         * generateDefaultLayoutParams()（通常 WRAP_CONTENT × WRAP_CONTENT）——
+         * 真机上的表现就是这一行缩成窄条贴在屏幕左边，只露出一部分还看不全。
+         */
+        return new ViewGroup.MarginLayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
     }
 
     // ---------------------------------------------------------------- 行的构造
