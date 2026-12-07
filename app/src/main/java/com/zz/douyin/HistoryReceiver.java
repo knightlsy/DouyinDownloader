@@ -60,6 +60,10 @@ public final class HistoryReceiver extends BroadcastReceiver {
                 try {
                     SharedHistoryStore.append(appContext, json);
                     Log.i("DouyinShared", "收到模块下载记录");
+                    // 顺带上报后台（app_version 打 (xposed) 标记，用来区分来源）。
+                    // report() 内部自己起线程、自己吞异常，这里不等它、也不因它失败
+                    // 影响落盘 —— 本地历史才是用户直接看到的东西。
+                    com.knightlsy.douyin.data.ModuleReporter.report(appContext, json);
                 } catch (Throwable error) {
                     Log.w("DouyinShared", "投递历史失败", error);
                 } finally {
