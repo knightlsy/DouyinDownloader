@@ -694,7 +694,7 @@ final class HostMenuInjector {
             applied += setIntField(paramsClass, params, "bottomToBottom", -1);
             // 让开底部那排图标行
             try {
-                paramsClass.getField("bottomMargin").setInt(params, dp(container, 130));
+                paramsClass.getField("bottomMargin").setInt(params, dp(container.getContext(), 130));
             } catch (Throwable ignored) {
                 // 边距设不上只是位置紧一点，不影响显示
             }
