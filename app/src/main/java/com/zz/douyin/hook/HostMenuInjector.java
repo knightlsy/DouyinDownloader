@@ -792,17 +792,21 @@ final class HostMenuInjector {
             visited++;
             if (current != root && isHorizontalRow(current)) {
                 boolean text = hasDirectText(current);
+                int rowScore = actionRowScore(current, text);
                 candidateCount++;
                 if (candidates.length() < 300) {
                     candidates.append(candidates.length() > 0 ? " | " : "")
                             .append(current.getClass().getSimpleName())
                             .append("#").append(current.getChildCount())
                             .append(text ? "/有字" : "/无字")
-                            .append("@y").append(current.getTop());
+                            .append("@y").append(current.getTop())
+                            .append("/分").append(rowScore);
                 }
-                if (text) {
-                    // 取最靠下的那一排：y 坐标最大
-                    if (best == null || current.getTop() >= best.getTop()) {
+                if (rowScore > 0) {
+                    int bestScore = best == null ? -1 : actionRowScore(best, hasDirectText(best));
+                    if (rowScore > bestScore) {
+                        best = current;
+                    } else if (rowScore == bestScore && current.getTop() > best.getTop()) {
                         best = current;
                     }
                 }
@@ -823,8 +827,45 @@ final class HostMenuInjector {
     }
 
     /** 横向排列、子 View 至少 3 个。 */
+    /**
+     * 给横向行打分：分辨「底部操作行」和「顶部联系人行」。
+     *
+     * 真机日志：注入挑中了 IMShareTopAreaView —— 名字带 Top，就是面板顶部那块
+     * （「分享给」标题 + 联系人头像），所以一直压在头像上。带 Top / Contact /
+     * Recent / Avatar / Header 的一律排除；带 Bottom / Action / Channel / Icon
+     * 的才是底部那排操作按钮。返回 0 表示不可用。
+     */
+    private static int actionRowScore(ViewGroup row, boolean hasText) {
+        if (!hasText) {
+            return 0;
+        }
+        String name = row.getClass().getSimpleName().toLowerCase(java.util.Locale.US);
+        if (name.contains("top") || name.contains("contact") || name.contains("recent")
+                || name.contains("avatar") || name.contains("header")) {
+            return 0;
+        }
+        int score = 50;
+        if (name.contains("bottom")) {
+            score += 50;
+        }
+        if (name.contains("action") || name.contains("channel")
+                || name.contains("icon") || name.contains("tool")) {
+            score += 40;
+        }
+        if (row.getChildCount() >= 4) {
+            score += 5;
+        }
+        if (row.getTop() > 0) {
+            score += Math.min(row.getTop() / 100, 20);
+        }
+        return score;
+    }
+
     private static boolean isHorizontalRow(ViewGroup group) {
-        if (isListLike(group)) {
+        // 注意：这里**不再**直接排除列表类。抖音的底部操作行很可能就是
+        // RecyclerView —— 上一版因为 isListLike 把它挡掉，结果只好退回顶部的
+        // 联系人行（IMShareTopAreaView），压在头像上。
+        if (group.getChildCount() < 2) {
             return false;
         }
         if (group.getChildCount() < 3) {
