@@ -768,6 +768,113 @@ final class HostMenuInjector {
     }
 
     /**
+     * 找面板最下方那排「图标 + 文字」的横向操作行。
+     *
+     * 用户要的是：下载按钮跟「转发到日常 / 推荐 / 私信」这些并排，长得像原生。
+     * 所以不能往面板里加一整行文字，要往那个横向行里插一个同样式的小项。
+     *
+     * 判据：横向 LinearLayout（或 horizontal 的 ViewGroup），子 View ≥ 3，
+     * 且子 View 里能找到文字（每个图标下面都有个短标签）。
+     */
+    static ViewGroup findActionRow(ViewGroup root) {
+        java.util.ArrayDeque<ViewGroup> queue = new java.util.ArrayDeque<>();
+        java.util.Set<ViewGroup> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        queue.add(root);
+        seen.add(root);
+        ViewGroup best = null;
+        int visited = 0;
+        while (!queue.isEmpty() && visited < 200) {
+            ViewGroup current = queue.poll();
+            visited++;
+            if (current != root && isHorizontalRow(current) && hasDirectText(current)) {
+                // 取最靠下的那一排：y 坐标最大
+                if (best == null || current.getTop() > best.getTop()) {
+                    best = current;
+                }
+            }
+            for (int i = 0; i < current.getChildCount(); i++) {
+                View child = current.getChildAt(i);
+                if (child instanceof ViewGroup childGroup && !isListLike(childGroup)
+                        && seen.add(childGroup)) {
+                    queue.add(childGroup);
+                }
+            }
+        }
+        return best;
+    }
+
+    /** 横向排列、子 View 至少 3 个。 */
+    private static boolean isHorizontalRow(ViewGroup group) {
+        if (isListLike(group)) {
+            return false;
+        }
+        if (group.getChildCount() < 3) {
+            return false;
+        }
+        if (group instanceof LinearLayout) {
+            return ((LinearLayout) group).getOrientation() == LinearLayout.HORIZONTAL;
+        }
+        // 非 LinearLayout 的横向行：子 View 高度相近、横向铺开
+        View first = group.getChildAt(0);
+        View second = group.getChildAt(1);
+        if (first == null || second == null) {
+            return false;
+        }
+        return second.getLeft() >= first.getRight() - dp(first.getContext(), 8);
+    }
+
+    /**
+     * 造一个和宿主底部图标同样式的项：上面图标、下面文字，竖排居中。
+     *
+     * 图标不用图片资源（模块没有对应 drawable，也避免 R.id 冲突），
+     * 直接用文本箭头当图标，字号放大 —— 在深色面板上和原生图标观感接近。
+     */
+    static View buildActionItem(
+            Context context,
+            String glyph,
+            String label,
+            int anchorId,
+            View.OnClickListener listener
+    ) {
+        LinearLayout item = new LinearLayout(context);
+        item.setId(anchorId);
+        item.setTag(ROW_TAG);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER_HORIZONTAL);
+        item.setPadding(dp(context, 4), dp(context, 6), dp(context, 4), dp(context, 6));
+        item.setClickable(true);
+        item.setFocusable(true);
+
+        TextView icon = new TextView(context);
+        icon.setText(glyph);
+        icon.setTextColor(0xFFFFFFFF);
+        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
+        icon.setGravity(Gravity.CENTER);
+        icon.setIncludeFontPadding(false);
+        item.addView(icon, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        TextView text = new TextView(context);
+        text.setText(label);
+        text.setTextColor(0xFFEFEFEF);
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        text.setGravity(Gravity.CENTER);
+        text.setIncludeFontPadding(false);
+        text.setMaxLines(1);
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        textParams.topMargin = dp(context, 4);
+        item.addView(text, textParams);
+
+        item.setOnClickListener(listener);
+        return item;
+    }
+
+    /**
      * 沿「唯一子 View」往下钻，直到某一层有多个子 View。
      *
      * 真机日志：k:ConstraintLayout 被选中，但 childCount=1 —— 它是外壳，

@@ -248,6 +248,52 @@ final class SharePanelInjector {
         labels.add("下载图集");
         listeners.add(view -> onClick(view, awemeRef, true));
 
+        /* 优先：插进面板最下方那排「图标 + 文字」的横向操作行，
+         * 和「转发到日常 / 推荐 / 私信」并排，长得像原生控件。
+         * 用户明确要的是这个效果，而不是一整行多出来的文字。
+         */
+        ViewGroup actionRow = HostMenuInjector.findActionRow(container);
+        if (actionRow != null) {
+            View actionItem = HostMenuInjector.buildActionItem(
+                    actionRow.getContext(),
+                    "\u2193",
+                    "下载",
+                    ROW_ID,
+                    view -> onClickAuto(view, awemeRef)
+            );
+            // 抄兄弟项的布局参数，宽度/权重跟它们一致
+            ViewGroup.LayoutParams itemParams = null;
+            for (int i = 0; i < actionRow.getChildCount(); i++) {
+                View sibling = actionRow.getChildAt(i);
+                if (sibling != null && ROW_ID != sibling.getId() && sibling.getLayoutParams() != null) {
+                    try {
+                        itemParams = sibling.getLayoutParams().getClass()
+                                .getConstructor(ViewGroup.LayoutParams.class)
+                                .newInstance(sibling.getLayoutParams());
+                    } catch (Throwable ignored) {
+                        // 抄不到就用默认的
+                    }
+                    break;
+                }
+            }
+            if (itemParams == null) {
+                itemParams = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            }
+            View existing = actionRow.findViewById(ROW_ID);
+            if (existing != null) {
+                HostMenuInjector.log("分享面板：底部操作行已有下载项，重新绑定");
+                existing.setOnClickListener(view -> onClickAuto(view, awemeRef));
+                return;
+            }
+            actionRow.addView(actionItem, itemParams);
+            HostMenuInjector.log("分享面板注入成功：已插入底部操作行 " 
+                    + actionRow.getClass().getSimpleName()
+                    + "（原有 " + (actionRow.getChildCount() - 1) + " 项），点「下载」自动区分视频/图集");
+            return;
+        }
+        HostMenuInjector.log("分享面板：没找到底部操作行，退回整行注入");
+
         LinearLayout row = HostMenuInjector.buildRow(
                 container.getContext(),
                 ROW_ID,
@@ -280,6 +326,24 @@ final class SharePanelInjector {
         return "图文=" + snapshot.photoContent
                 + " 可下载视频=" + snapshot.hasDownloadUrl()
                 + " 图片=" + snapshot.imageUrls().size();
+    }
+
+    /** 单按钮入口：自己判断是视频还是图集，交给 onClick 走同一条链路。 */
+    private static void onClickAuto(View view, WeakReference<Object> awemeRef) {
+        Context context = view.getContext();
+        Activity activity = HostMenuInjector.activityOf(context);
+        if (activity == null) {
+            activity = ImmersiveUi.currentActivity();
+        }
+        boolean images = false;
+        try {
+            View decor = activity == null ? null : activity.getWindow().getDecorView();
+            FeedContentTracker.Snapshot snapshot = snapshotOf(awemeRef.get(), decor);
+            images = snapshot != null && (snapshot.photoContent || snapshot.hasImages());
+        } catch (Throwable ignored) {
+            // 判断失败就按视频走，chooseDownload 自己会提示
+        }
+        onClick(view, awemeRef, images);
     }
 
     private static void onClick(View view, WeakReference<Object> awemeRef, boolean images) {
