@@ -11,11 +11,9 @@ import android.view.ViewTreeObserver;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -25,19 +23,30 @@ import java.util.Set;
 import com.zz.douyin.FilterPreferences;
 
 /**
- * 分享面板：把「下载视频 / 下载图集」注入到抖音自己的**分享面板**里。
+ * 分享面板的下载入口。
  *
- * ## 为什么是这几个类
+ * ## 真正的入口在 {@link ShareFunctionEntry}
+ *
+ * <p>这一版起，入口**不再往 View 树里 addView**（那条路试了十几版：压标题、压联系人头像、
+ * 跑屏幕左上角，最后一版直接闪退）。改由 {@link ShareFunctionEntry} 往宿主
+ * {@code ShareFunctionAdapter} 自己的数据 List 里插一项，宿主用它自己的 ViewHolder
+ * 和点击链路渲染。
+ *
+ * <p>本类现在只负责三件事：
+ * <ol>
+ *   <li>装载 {@link ShareFunctionEntry}；</li>
+ *   <li>把面板的 View 树 dump 出来、扫一遍候选操作行（诊断用，为下次改结构提供依据）；</li>
+ *   <li>提供 {@link #startDownload(Context)} —— 入口被点到之后走的那条下载链路。</li>
+ * </ol>
+ *
+ * ## 面板候选类（只用于挂诊断 hook，一个 addView 都不做）
  *
  * | 候选类 | 依据 |
  * |---|---|
- * | {@code com.ss.android.ugc.aweme.sharer.panelmodel.base.DialogPanel} | 任务给定的明文类名；Doula 2.2 的 CommentShareAppearance 就 hook 它的 {@code onCreate(Bundle)} |
+ * | {@code com.ss.android.ugc.aweme.sharer.panelmodel.base.DialogPanel} | Doula 2.2 的 CommentShareAppearance 就 hook 它的 {@code onCreate(Bundle)} |
  * | {@code com.ss.android.ugc.aweme.sharer.ui.SharePackage} | 任务给定的明文类名 |
- * | {@code ...im.share.aweme.only.sharepanel.ui.SharePanelDialog} | Doula 2.2 的 ShareToolsRepair 真正注入下载行的类（{@code onCreate(Bundle)} + 一个承载 View 的字段） |
- * | {@code ...im.share.aweme.only.sharepanel.ui.WithPadSharePanelDialog} | 同上，Pad/折叠屏变体 |
- *
- * 后两个是 Doula 实测能注入的类，前两个是任务指定要试的。四个都试，
- * 类不存在只记一行，不影响其它候选。
+ * | {@code ...im.share.aweme.only.sharepanel.ui.SharePanelDialog} | 面板本体（含两个 ShareFunctionAdapter） |
+ * | {@code ...im.share.aweme.only.sharepanel.ui.WithPadSharePanelDialog} | Pad/折叠屏变体 |
  *
  * 候选方法（形状校验，逐个试）：{@code onCreate(Bundle)→void}、
  * {@code onCreateView(LayoutInflater,ViewGroup,Bundle)→View}、
@@ -45,9 +54,8 @@ import com.zz.douyin.FilterPreferences;
  *
  * ## 不往评论长按弹窗里塞分享入口
  *
- * 评论长按弹窗也是 DialogPanel 承载的（Doula 就是靠 DialogPanel 的 Fragment 字段
- * 认出它）。这里先判一次：面板里挂着 CommentLongPressDialogFragment 就跳过，
- * 评论那条路由 {@link CommentMenuInjector} 管。
+ * 评论长按弹窗也是 DialogPanel 承载的。这里先判一次：面板里挂着
+ * CommentLongPressDialogFragment 就跳过，评论那条路由 {@link CommentMenuInjector} 管。
  *
  * ## 当前作品从哪来
  *
@@ -73,11 +81,6 @@ final class SharePanelInjector {
     private static final String AWEME_CLASS = "com.ss.android.ugc.aweme.feed.model.Aweme";
     private static final String COMMENT_DIALOG_CLASS =
             "com.ss.android.ugc.aweme.comment.ui.longpress.CommentLongPressDialogFragment";
-
-    /** 行的锚点 id：进程内唯一，不与宿主资源 id 冲突。 */
-    private static final int ROW_ID = View.generateViewId();
-    /** 退回整行注入时用的锚点 id（必须和 ROW_ID 不同，见 inject 里的说明）。 */
-    private static final int FALLBACK_ROW_ID = View.generateViewId();
 
     private static final int SOURCE_ARG0 = 0;
     private static final int SOURCE_RESULT = 1;
@@ -109,6 +112,13 @@ final class SharePanelInjector {
         if (installed) {
             return;
         }
+
+        /* 主路径：往宿主 ShareFunctionAdapter 自己的数据 List 里插一项，
+         * 让宿主用它自己的 ViewHolder 和点击链路把「下载」画出来。
+         * 下面那些 View 树扫描从这一版起只留诊断，一个 addView 都不做。
+         */
+        ShareFunctionEntry.install(module, loader);
+
         try {
             awemeClass = Class.forName(AWEME_CLASS, false, loader);
         } catch (Throwable absent) {
@@ -241,8 +251,7 @@ final class SharePanelInjector {
         }
 
         Object aweme = resolveAweme(host);
-        boolean fromPanel = aweme != null;
-        if (!fromPanel && !looksLikeSharePanel(host)) {
+        if (aweme == null && !looksLikeSharePanel(host)) {
             logOnce("分享面板注入跳过：面板里没有作品对象，类名也不带 share（"
                     + host.getClass().getName() + "）");
             return;
@@ -256,55 +265,32 @@ final class SharePanelInjector {
             return;
         }
 
-        final WeakReference<Object> awemeRef = new WeakReference<>(aweme);
-        List<CharSequence> labels = new ArrayList<>();
-        List<View.OnClickListener> listeners = new ArrayList<>();
-        labels.add("下载视频");
-        listeners.add(view -> onClick(view, awemeRef, false));
-        labels.add("下载图集");
-        listeners.add(view -> onClick(view, awemeRef, true));
-
-        /* 优先：插进面板最下方那排「图标 + 文字」的横向操作行，
-         * 和「转发到日常 / 推荐 / 私信」并排，长得像原生控件。
-         * 用户明确要的是这个效果，而不是一整行多出来的文字。
+        /* 从这一版起，这里**一个 addView 都不做**。
+         *
+         * 往 View 树里插自造控件这条路已经试了十几版，真机结果是压标题、压联系人头像、
+         * 跑到屏幕左上角，最后一版直接让分享面板闪退（往 ConstraintLayout 里插一个
+         * 没有完整约束的自造行）。真正的入口改由 {@link ShareFunctionEntry} 走
+         * ShareFunctionAdapter 的数据注入；这里只保留候选行扫描和视图树 dump，
+         * 它们对判断宿主结构还有用。
          */
         HostMenuInjector.ActionRowMatch match = HostMenuInjector.findActionRow(container);
         if (rescan) {
             HostMenuInjector.log("分享面板：布局完成后重扫，候选 " + match.candidates + " 个"
                     + (match.row == null ? "（仍未找到底部操作行）" : "（已找到）"));
+        } else {
+            logOnce("分享面板视图树诊断：候选行=" + match.candidates
+                    + " 找到底部操作行=" + (match.row != null)
+                    + " 未布局=" + match.unlaidOut
+                    + " 作品=" + describe(snapshot));
         }
-        if (match.row != null) {
-            View actionItem = HostMenuInjector.buildActionItem(
-                    match.row.getContext(),
-                    "\u2193",
-                    "下载",
-                    ROW_ID,
-                    view -> onClickAuto(view, awemeRef)
-            );
-            if (HostMenuInjector.insertActionItem(match.row, actionItem, ROW_ID,
-                    view -> onClickAuto(view, awemeRef))) {
-                HostMenuInjector.log("分享面板注入成功：已插入底部操作行 "
-                        + match.row.getClass().getSimpleName()
-                        + "（原有 " + (match.row.getChildCount() - 1) + " 项"
-                        + (match.listLike ? "，列表类容器已挂续挂监听" : "")
-                        + "），点「下载」自动区分视频/图集");
-                return;
-            }
+        if (match.row == null) {
+            // 把容器整棵树报出来，下次照真实结构写，不再猜
+            HostMenuInjector.dumpTree(container, "分享面板");
         }
         if (match.unlaidOut > 0) {
             // 面板还没 layout：真实坐标全是 0，只能等布局完成再扫一遍
             scheduleRescan(host, root, container);
         }
-                /* 找不到底部操作行就**什么都不做**。
-         *
-         * 原来这里会退回「往面板容器里加一整行」。真机结果是打开分享面板后
-         * 抖音直接闪退 —— 往 ConstraintLayout 里插一个没有完整约束的自造行，
-         * 风险太高（也不排除并发 addView 的 index 竞争）。宁可这一版没有入口，
-         * 也绝不能让宿主的分享面板崩掉。
-         */
-        logOnce("分享面板：没找到底部操作行，本次不注入（避免崩溃）");
-        // 把容器整棵树报出来，下次照真实结构写，不再猜
-        HostMenuInjector.dumpTree(container, "分享面板");
     }
 
     /** 每个容器已经重扫过几次（面板生命周期方法会反复回调，不能无限挂监听）。 */
@@ -364,49 +350,34 @@ final class SharePanelInjector {
                 + " 图片=" + snapshot.imageUrls().size();
     }
 
-    /** 单按钮入口：自己判断是视频还是图集，交给 onClick 走同一条链路。 */
-    private static void onClickAuto(View view, WeakReference<Object> awemeRef) {
-        Context context = view.getContext();
-        Activity activity = HostMenuInjector.activityOf(context);
-        if (activity == null) {
-            activity = ImmersiveUi.currentActivity();
-        }
-        boolean images = false;
+    /**
+     * 分享面板「下载」入口统一点这里：拿当前占屏的作品，交给现有下载链路。
+     *
+     * <p>视频 / 音频 / 图集的选择、图集多选、进度、落盘验字节、历史记录全在
+     * {@link VideoDownloader#chooseDownload} 里，这里不重写。
+     *
+     * <p>调用方是 {@link ShareFunctionEntry}：宿主点击监听会调
+     * {@code IShareFunction.LJIILJJIL()}，那个方法被我们拦下来转到这里。
+     * {@code context} 允许为 null —— 拿不到就从 {@link ImmersiveUi#currentActivity()} 兜底。
+     */
+    static void startDownload(Context context) {
         try {
-            View decor = activity == null ? null : activity.getWindow().getDecorView();
-            FeedContentTracker.Snapshot snapshot = snapshotOf(awemeRef.get(), decor);
-            images = snapshot != null && (snapshot.photoContent || snapshot.hasImages());
-        } catch (Throwable ignored) {
-            // 判断失败就按视频走，chooseDownload 自己会提示
-        }
-        onClick(view, awemeRef, images);
-    }
-
-    private static void onClick(View view, WeakReference<Object> awemeRef, boolean images) {
-        Context context = view.getContext();
-        Activity activity = HostMenuInjector.activityOf(context);
-        if (activity == null) {
-            activity = ImmersiveUi.currentActivity();
-        }
-        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
-            toast(context, "拿不到当前页面，下载已取消");
-            return;
-        }
-        final View decor = activity.getWindow().getDecorView();
-        final Object aweme = awemeRef.get();
-        FeedContentTracker.Snapshot snapshot = snapshotOf(aweme, decor);
-        if (snapshot != null) {
-            if (images && !snapshot.photoContent && !snapshot.hasImages()) {
-                toast(context, "当前作品没有图集，请点「下载视频」");
+            Activity activity = context == null ? null : HostMenuInjector.activityOf(context);
+            if (activity == null) {
+                activity = ImmersiveUi.currentActivity();
+            }
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                toast(context, "拿不到当前页面，下载已取消");
                 return;
             }
-            if (!images && snapshot.photoContent) {
-                toast(context, "当前是图文，请点「下载图集」");
-                return;
-            }
+            final View decor = activity.getWindow().getDecorView();
+            FeedContentTracker.Snapshot snapshot = FeedContentTracker.current(decor);
+            // 播放地址会过期：点的时候重新取一次，取不到再交给 chooseDownload 自己提示
+            VideoDownloader.chooseDownload(
+                    activity, snapshot, () -> FeedContentTracker.current(decor));
+        } catch (Throwable error) {
+            HostMenuInjector.log("分享面板下载入口失败：" + error);
         }
-        // 播放地址会过期：点的时候重新取一次，取不到再交给 chooseDownload 自己提示
-        VideoDownloader.chooseDownload(activity, snapshot, () -> snapshotOf(aweme, decor));
     }
 
     /** 优先用面板里抓到的作品对象现算快照；没有就退回 FeedContentTracker 的当前作品。 */

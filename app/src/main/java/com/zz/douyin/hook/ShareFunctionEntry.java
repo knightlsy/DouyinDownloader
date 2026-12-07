@@ -1,0 +1,761 @@
+package com.zz.douyin.hook;
+
+import android.os.Looper;
+
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * 分享面板底部那排操作图标的「下载」入口 —— 走**宿主自己的数据**。
+ *
+ * <p>之前十几版都在 View 树里 {@code addView}，和宿主的 ConstraintLayout / RecyclerView
+ * 排版搏斗，从来没稳定过（压标题、压头像、跑左上角、闪退）。这一版彻底换方向：
+ * 不碰任何 View，只往 {@code ShareFunctionAdapter} 自己的数据 List 里加一项，
+ * 让宿主用它的 ViewHolder、它的排版、它的点击链路把它画出来。
+ *
+ * <h3>宿主真实结构（全部来自 base.apk 反编译，方法体实读）</h3>
+ *
+ * <pre>
+ * ShareFunctionAdapter extends RecyclerView.Adapter implements X.1SW5
+ *   public final List f = new ArrayList();      // 渲染真正读的就是它
+ *   setData(List):  f.clear(); f.addAll(list); notifyDataSetChanged();
+ *   getItemCount(): f.size()
+ *   getItemViewType(i):
+ *       item = f.getOrNull(i) as X.1SW4
+ *       if (02oz.LIZ(a.LIZ) && item != null && !item.LIZ.LJIJ()) return 1;
+ *       return 2;
+ *   onCreateViewHolder(parent, 1) → ShareFunctionCanvasViewHolder（canvas 渲染）
+ *   onCreateViewHolder(parent, *) → ShareFunctionViewHolder（图标 + 文字，经典布局）
+ *
+ * X.1SW4（列表元素）: final IShareFunction LIZ; final X.1SW1 LIZIZ; final X.1TC9 LIZJ
+ *
+ * IShareFunction 是**抽象类**（super=Object，interfaces=[]），不是接口 ——
+ * 所以 java.lang.reflect.Proxy 用不了（Proxy 只能代理接口）。做法见下。
+ * </pre>
+ *
+ * <h3>为什么不用 Proxy，以及替代做法</h3>
+ *
+ * <p>{@code IShareFunction} 有 4 个抽象方法（LJI/LJII/LJIIIIZZ/LJIIL）和十几个具体方法，
+ * 而且是 class 不是 interface。运行时凭空造一个子类需要 dexmaker/asm（模块里没有，
+ * 也不该为这一个入口引字节码生成）。所以改成 <b>克隆宿主已有项 + 实例级拦截</b>：
+ *
+ * <ol>
+ *   <li>从 setData 进来的 List 里挑一个**真实存在、正在被宿主正常渲染**的项当模板；</li>
+ *   <li>用模板的 Class 的无参构造器 new 一个我们自己的实例（不是复用模板对象，
+ *       复用会让两个格子共享状态、拦截也会连累原格子）；</li>
+ *   <li>把模板的 public 字段全部抄过来（{@code a/b/d/e/g/h} 宿主在 bind 里是直接读字段的）；</li>
+ *   <li>把模板 Class 继承链上所有非静态方法 hook 一遍，拦截器里按 <b>this 的身份</b>判断：
+ *       是我们的实例就返回我们定的值，是宿主自己的实例就 {@code chain.proceed()} 放行；</li>
+ *   <li>没被我们覆写的方法一律<b>转发给模板实例</b>调一次 —— 图标 res id、图标 URL、
+ *       样式枚举这些我们一个都不猜，全部沿用宿主真实值。</li>
+ * </ol>
+ *
+ * <p>这样做的收益：我们的项和模板项走**完全相同的渲染分支**，宿主不会出现
+ * 「找不到 ViewHolder / 类型算不出来」这种问题；即使我们漏覆写了某个方法，
+ * 退化的行为也是「和模板一样」，而不是崩。
+ *
+ * <h3>各方法返回值的依据（都有反编译证据）</h3>
+ *
+ * <table>
+ *   <tr><th>方法</th><th>我们返回</th><th>依据</th></tr>
+ *   <tr><td>{@code LJIJ()Z}</td><td>true</td>
+ *       <td>{@code getItemViewType} 里 {@code !item.LIZ.LJIJ()} 为假 ⇒ 恒返回 2 ⇒
+ *           走 {@code ShareFunctionViewHolder}（图标+文字），绕开 canvas 那一整套
+ *           Fresco DataSource / 动画链路；bind 里 {@code LJIJ()==true} 走的是
+ *           「徽标不 inflate、只隐藏 + 清动画」的分支。02oz.LIZ 不在我们提取到的
+ *           6 个 dex 里，语义未验证 —— 所以不能靠它，必须让 LJIJ 自己把类型钉死。</td></tr>
+ *   <tr><td>{@code LIZJ()Z}</td><td>false</td>
+ *       <td>bind 里 {@code if (!zLIZJ) itemView.setAlpha(1.0f) else setAlpha(0.34f)} ——
+ *           true 是**置灰禁用**。</td></tr>
+ *   <tr><td>{@code LIZIZ()Z}</td><td>true</td>
+ *       <td>点击监听 {@code X.1SW0.onClick} 里
+ *           {@code if ((zLIZJ || LIZIZ()) && (dialog = fn.a.LIZIZ) != null) dialog.dismiss()}
+ *           —— 点完让宿主自己把面板关掉（Dialog 是从模板抄来的 {@code a} 字段）。</td></tr>
+ *   <tr><td>{@code LJIILJJIL()Z}</td><td>跑我们的下载，返回 true</td>
+ *       <td>点击监听里 {@code if (!adapter.LJLJJLL(...)) { item.LIZ.LJIILJJIL(); ... }} ——
+ *           这就是每项的「执行动作」。宿主的 {@code DownloadFunction} 也是覆写它。</td></tr>
+ *   <tr><td>{@code LJIIJ()/LJII()}</td><td>"下载"</td>
+ *       <td>bind 里 {@code name.setText(item.LIZ.LJIIJ())}（offset 0x724-0x72e）。</td></tr>
+ *   <tr><td>{@code LJIIIIZZ()/LJIIIZ()}</td><td>我们自己的 key</td>
+ *       <td>{@code LJLJJLL} 里 {@code getDisabledShareEntryToast(LJIIIIZZ())} 非空就会
+ *           弹 toast 并**吞掉点击**；用自己的 key 保证查不到。</td></tr>
+ *   <tr><td>{@code LJIIZILJ()/LJIILL(1BYB)}</td><td>空实现</td>
+ *       <td>这两个是面板侧回调（{@code SharePanelDialog.LJLLL} / 构建器 {@code X.1BXO.LIZ}），
+ *           模板的行为不该替我们跑。</td></tr>
+ *   <tr><td>其余（Integer 那几个、{@code LIZ()}、{@code LJFF()}）</td><td>转发给模板实例</td>
+ *       <td>{@code LJI/LJIIL/LJIIJJI} 由 {@code item.LIZIZ}（样式枚举）决定用哪个当图标 res id，
+ *           猜错就是图标空白甚至类型异常；直接用模板的真实值最稳。</td></tr>
+ * </table>
+ *
+ * <h3>安全边界</h3>
+ *
+ * <p>任何一步失败都是「记一条日志 + 什么都不做」：不 add、不改 List、不 notify。
+ * 拦截器整体包 try/catch，出错就退回 {@code chain.proceed()} 让宿主原样跑。
+ * 这里<b>没有</b>任何 View 树操作。
+ */
+final class ShareFunctionEntry {
+
+    private static final String ADAPTER_CLASS =
+            "com.ss.android.ugc.aweme.im.share.aweme.only.sharepanel.ui.ShareFunctionAdapter";
+    private static final String FUNCTION_CLASS =
+            "com.ss.android.ugc.aweme.im.share.aweme.only.sharepanel.core.IShareFunction";
+
+    /** 图标下面那行字。 */
+    private static final String TITLE = "下载";
+    /** 宿主用来查「这一项被禁用了吗」的 key，用自己的保证查不到。 */
+    private static final String ENTRY_KEY = "zz_douyin_download_entry";
+
+    /** 拦截器里「这个方法我们不管，转发给模板」的哨兵。 */
+    private static final Object NOT_HANDLED = new Object();
+
+    /** 最多记多少个我们自己的实例（面板是低频事件，够用；防止无限增长）。 */
+    private static final int MAX_TRACKED = 24;
+
+    private static DouyinModule module;
+    private static ClassLoader hostLoader;
+    private static Class<?> functionClass;
+    private static volatile boolean installed;
+
+    /** 我们自己造出来的 IShareFunction 实例（弱引用 + 身份比较，不泄漏、不误判）。 */
+    private static final List<WeakReference<Object>> OURS = new ArrayList<>();
+    /** 已经 hook 过的方法：同一个方法重复 hook 会静默失效，必须记住。 */
+    private static final Set<Method> HOOKED = new HashSet<>();
+    /** 每个被宿主调用的方法只记一次，避免刷屏。 */
+    private static final Set<String> LOGGED_METHODS = new HashSet<>();
+
+    private ShareFunctionEntry() {
+    }
+
+    /** 装载：只 hook 一个 setData。任何失败都只记日志。 */
+    static void install(DouyinModule mod, ClassLoader loader) {
+        if (installed) {
+            return;
+        }
+        module = mod;
+        hostLoader = loader;
+        Class<?> adapter;
+        try {
+            adapter = Class.forName(ADAPTER_CLASS, false, loader);
+            functionClass = Class.forName(FUNCTION_CLASS, false, loader);
+        } catch (Throwable absent) {
+            HostMenuInjector.log("分享面板数据注入不可用：宿主类不存在 ← " + absent);
+            return;
+        }
+
+        Method setData = HostMenuInjector.methodInHierarchy(
+                adapter, "setData", new Class<?>[]{List.class});
+        if (setData == null) {
+            HostMenuInjector.log("分享面板数据注入不可用：ShareFunctionAdapter 没有 setData(List)");
+            return;
+        }
+        try {
+            mod.hook(setData)
+                    .setId("douyin-share-function-set-data")
+                    .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            onSetData(chain.getThisObject(), chain.getArgs());
+                        } catch (Throwable error) {
+                            HostMenuInjector.log("分享面板数据注入回调异常：" + error);
+                        }
+                        return result;
+                    });
+            installed = true;
+            HostMenuInjector.log("分享面板数据注入已挂钩：ShareFunctionAdapter#setData(List)"
+                    + "（往 adapter 自己的 List 里加一项，不碰 View 树）");
+        } catch (Throwable error) {
+            HostMenuInjector.log("分享面板数据注入挂钩失败 ← " + error);
+            return;
+        }
+        hookClickGuard(adapter);
+    }
+
+    /**
+     * 点击保护：宿主点击监听先调 {@code adapter.LJLJJLL(context, item, pos, Function0)}，
+     * 它返回 true 就把点击**吞掉**（被禁用 / 被 IImShareCallback 拦截），根本走不到
+     * {@code LJIILJJIL()}。我们那一项必须永远放行，否则点了没反应。
+     *
+     * <p>只对**我们自己的项**改返回值，宿主其它项原样 {@code chain.proceed()}。
+     */
+    private static void hookClickGuard(Class<?> adapter) {
+        DouyinModule mod = module;
+        if (mod == null) {
+            return;
+        }
+        Method guard = null;
+        for (Class<?> type = adapter; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (!"LJLJJLL".equals(method.getName())
+                        || method.getParameterCount() != 4
+                        || method.getReturnType() != boolean.class) {
+                    continue;
+                }
+                guard = method;
+                break;
+            }
+            if (guard != null) {
+                break;
+            }
+        }
+        if (guard == null) {
+            HostMenuInjector.log("分享面板点击保护放弃：adapter 上没有 LJLJJLL(4 参)boolean");
+            return;
+        }
+        try {
+            mod.hook(guard)
+                    .setId("douyin-share-function-click-guard")
+                    .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            List<Object> args = chain.getArgs();
+                            if (args != null && args.size() > 1
+                                    && isOurs(itemFunction(args.get(1)))) {
+                                return Boolean.FALSE;
+                            }
+                        } catch (Throwable error) {
+                            HostMenuInjector.log("分享面板点击保护判断失败：" + error);
+                        }
+                        return chain.proceed();
+                    });
+            HostMenuInjector.log("分享面板点击保护已挂钩：LJLJJLL（我们那一项永不被宿主吞掉）");
+        } catch (Throwable error) {
+            HostMenuInjector.log("分享面板点击保护挂钩失败 ← " + error);
+        }
+    }
+
+    // ---------------------------------------------------------------- setData 之后
+
+    private static void onSetData(Object adapter, List<Object> args) {
+        if (adapter == null || !ImmersiveUi.isModuleEnabled()) {
+            return;
+        }
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            logOnce("setData：不在主线程，本次不注入（避免和 RecyclerView 并发）");
+            return;
+        }
+
+        List<Object> list = adapterList(adapter);
+        if (list == null) {
+            logOnce("setData：拿不到 adapter 的 List 字段，放弃");
+            return;
+        }
+        String listClass = list.getClass().getName();
+        int before = list.size();
+        HostMenuInjector.log("setData 命中：list=" + listClass + " size=" + before
+                + " 参数=" + (args == null || args.isEmpty() ? "无"
+                : args.get(0) == null ? "null" : args.get(0).getClass().getName()));
+
+        if (before == 0) {
+            logOnce("setData：列表是空的，没有模板可用，本次不注入");
+            return;
+        }
+        if (containsOurs(list)) {
+            logOnce("setData：列表里已经有我们的入口了，跳过");
+            return;
+        }
+
+        Object templateItem = pickTemplate(list);
+        if (templateItem == null) {
+            logOnce("setData：列表里没有能当模板的项（拿不到 IShareFunction），本次不注入");
+            return;
+        }
+        Object templateFunction = itemFunction(templateItem);
+        if (templateFunction == null) {
+            logOnce("setData：模板项里没有 IShareFunction，本次不注入");
+            return;
+        }
+
+        Object ours = cloneFunction(templateFunction);
+        if (ours == null) {
+            return;
+        }
+
+        Object wrapper = buildItem(templateItem, ours);
+        if (wrapper == null) {
+            return;
+        }
+
+        try {
+            list.add(wrapper);
+        } catch (Throwable error) {
+            HostMenuInjector.log("setData：往宿主 List 里 add 失败（"
+                    + listClass + "）← " + error);
+            return;
+        }
+
+        Integer viewType = viewTypeOf(adapter, list.size() - 1);
+        HostMenuInjector.log("分享面板注入成功：模板=" + templateFunction.getClass().getName()
+                + " list=" + listClass + " " + before + "→" + list.size()
+                + " getItemViewType(" + (list.size() - 1) + ")=" + viewType
+                + "（2=图标+文字的经典 ViewHolder，1=canvas）");
+
+        notifyChanged(adapter);
+    }
+
+    /** adapter 自己那个 List 字段（优先按名字找，找不到就按类型找，混淆改名也不怕）。 */
+    private static List<Object> adapterList(Object adapter) {
+        Field byName = null;
+        Field byType = null;
+        for (Class<?> type = adapter.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())
+                        || !List.class.isAssignableFrom(field.getType())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    if (!(field.get(adapter) instanceof List)) {
+                        continue;
+                    }
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if ("f".equals(field.getName())) {
+                    byName = field;
+                } else if (byType == null) {
+                    byType = field;
+                }
+            }
+        }
+        Field chosen = byName != null ? byName : byType;
+        if (chosen == null) {
+            return null;
+        }
+        try {
+            chosen.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<Object> list = (List<Object>) chosen.get(adapter);
+            return list;
+        } catch (Throwable error) {
+            HostMenuInjector.log("读取 adapter 的 List 字段失败 ← " + error);
+            return null;
+        }
+    }
+
+    /** 列表元素（X.1SW4）里那个 IShareFunction 字段。 */
+    private static Object itemFunction(Object item) {
+        if (item == null) {
+            return null;
+        }
+        for (Class<?> type = item.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                boolean matches = functionClass != null
+                        && functionClass.isAssignableFrom(field.getType());
+                if (!matches) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(item);
+                    if (value != null) {
+                        return value;
+                    }
+                } catch (Throwable ignored) {
+                    // 换下一个候选字段
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 列表里是不是已经有我们塞进去的项。 */
+    private static boolean containsOurs(List<Object> list) {
+        for (Object item : list) {
+            if (isOurs(itemFunction(item))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 挑模板项。优先宿主自带的下载类入口（图标就是下载箭头，语义最贴），
+     * 其次本地保存类，其余按顺序取第一个能用的。
+     */
+    private static Object pickTemplate(List<Object> list) {
+        Object best = null;
+        int bestScore = -1;
+        for (Object item : list) {
+            Object function = itemFunction(item);
+            if (function == null) {
+                continue;
+            }
+            String name = function.getClass().getName();
+            int score;
+            if (name.contains("Download")) {
+                score = 100;
+            } else if (name.contains("SaveLocal")) {
+                score = 80;
+            } else if (name.contains("Local")) {
+                score = 60;
+            } else {
+                score = 10;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = item;
+            }
+        }
+        return best;
+    }
+
+    // ---------------------------------------------------------------- 造我们自己的项
+
+    /** 用模板的 Class 无参构造器造一个新实例，并把模板的字段全抄过来。 */
+    private static Object cloneFunction(Object template) {
+        Object ours;
+        try {
+            Constructor<?> constructor = template.getClass().getDeclaredConstructor();
+            constructor.setAccessible(true);
+            ours = constructor.newInstance();
+        } catch (Throwable error) {
+            HostMenuInjector.log("造自己的 IShareFunction 失败（模板="
+                    + template.getClass().getName() + "，无参构造器不可用）← " + error);
+            return null;
+        }
+        int copied = copyFields(template, ours);
+        remember(ours);
+        installFunctionHooks(template);
+        HostMenuInjector.log("已克隆宿主项：" + template.getClass().getName()
+                + "，抄到字段 " + copied + " 个");
+        return ours;
+    }
+
+    /** 抄实例字段：宿主在 bind 里是直接读字段的（a/b/d/e/g/h），不抄就对不上模板。 */
+    private static int copyFields(Object from, Object to) {
+        int copied = 0;
+        for (Class<?> type = from.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    field.set(to, field.get(from));
+                    copied++;
+                } catch (Throwable ignored) {
+                    // 单个字段抄不到不影响其它字段
+                }
+            }
+        }
+        return copied;
+    }
+
+    /**
+     * 用模板项的字段值 + 我们的 function 造一个新的列表元素（X.1SW4）。
+     *
+     * <p>构造器参数按**类型**去模板项里找同类型的字段取值，不写死字段名，
+     * 也不写死混淆类名（元素类是从模板项的 getClass() 拿的）。
+     */
+    private static Object buildItem(Object templateItem, Object ourFunction) {
+        Class<?> itemClass = templateItem.getClass();
+        Constructor<?>[] constructors = itemClass.getDeclaredConstructors();
+        // 参数多的优先：X.1SW4 的 3 参构造器 (IShareFunction, 1SW1, 1TC9) 是完整版
+        java.util.Arrays.sort(constructors,
+                (a, b) -> Integer.compare(b.getParameterCount(), a.getParameterCount()));
+        for (Constructor<?> constructor : constructors) {
+            Class<?>[] types = constructor.getParameterTypes();
+            if (types.length == 0 || types.length > 3) {
+                continue;
+            }
+            Object[] arguments = new Object[types.length];
+            boolean ok = true;
+            for (int i = 0; i < types.length; i++) {
+                if (types[i].isAssignableFrom(ourFunction.getClass())) {
+                    arguments[i] = ourFunction;
+                    continue;
+                }
+                Object value = fieldValueOfType(templateItem, types[i]);
+                if (value == null) {
+                    ok = false;
+                    break;
+                }
+                arguments[i] = value;
+            }
+            if (!ok) {
+                continue;
+            }
+            try {
+                constructor.setAccessible(true);
+                return constructor.newInstance(arguments);
+            } catch (Throwable error) {
+                HostMenuInjector.log("造列表元素失败（" + types.length + " 参构造器）← " + error);
+            }
+        }
+        HostMenuInjector.log("造列表元素失败：模板项 " + itemClass.getName()
+                + " 没有能用的构造器");
+        return null;
+    }
+
+    /** 在对象里找一个类型完全一致的实例字段的值。 */
+    private static Object fieldValueOfType(Object owner, Class<?> wanted) {
+        for (Class<?> type = owner.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.getType() != wanted) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(owner);
+                    if (value != null) {
+                        return value;
+                    }
+                } catch (Throwable ignored) {
+                    // 换下一个
+                }
+            }
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- 实例级拦截
+
+    /**
+     * 把模板 Class 继承链上的非静态方法全 hook 一遍。
+     *
+     * <p>每个方法只 hook 一次（同一个方法重复 hook 会静默失效）。
+     * 拦截器按 this 的**身份**判断：不是我们的实例就原样放行，宿主自己的项不受任何影响。
+     */
+    private static void installFunctionHooks(Object template) {
+        DouyinModule mod = module;
+        if (mod == null) {
+            return;
+        }
+        for (Class<?> type = template.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            Method[] methods;
+            try {
+                methods = type.getDeclaredMethods();
+            } catch (Throwable error) {
+                continue;
+            }
+            for (Method method : methods) {
+                int modifiers = method.getModifiers();
+                if (Modifier.isStatic(modifiers) || Modifier.isAbstract(modifiers)
+                        || method.isSynthetic()) {
+                    continue;
+                }
+                hookOnce(mod, method, template);
+            }
+        }
+    }
+
+    private static void hookOnce(DouyinModule mod, Method method, Object template) {
+        synchronized (HOOKED) {
+            if (!HOOKED.add(method)) {
+                return;
+            }
+        }
+        try {
+            mod.hook(method)
+                    .setId("douyin-share-function-" + method.getDeclaringClass().getName()
+                            + "-" + method.getName())
+                    .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object self;
+                        try {
+                            self = chain.getThisObject();
+                        } catch (Throwable error) {
+                            return chain.proceed();
+                        }
+                        if (!isOurs(self)) {
+                            // 宿主自己的项：一个字节都不改
+                            return chain.proceed();
+                        }
+                        try {
+                            logMethodOnce(method);
+                            Object value = ourValue(method, chain.getArgs());
+                            if (value != NOT_HANDLED) {
+                                return value;
+                            }
+                            return delegate(method, template, chain.getArgs());
+                        } catch (Throwable error) {
+                            HostMenuInjector.log("分享面板入口代理异常 " + method.getName()
+                                    + " ← " + error);
+                            try {
+                                return chain.proceed();
+                            } catch (Throwable ignored) {
+                                return safeDefault(method.getReturnType());
+                            }
+                        }
+                    });
+        } catch (Throwable error) {
+            HostMenuInjector.log("hook IShareFunction 方法失败 " + method.getName()
+                    + " ← " + error);
+        }
+    }
+
+    /** 我们自己定的返回值；不归我们管的方法返回 {@link #NOT_HANDLED}。 */
+    private static Object ourValue(Method method, List<Object> args) {
+        Class<?> returnType = method.getReturnType();
+        switch (method.getName()) {
+            case "LJIIJ":
+            case "LJII":
+                // 标题：bind 里 name.setText(LJIIJ())
+                return String.class.isAssignableFrom(returnType) ? TITLE : NOT_HANDLED;
+            case "LJIIIIZZ":
+            case "LJIIIZ":
+                // key：LJLJJLL 用它查「这一项被禁用了吗」，用自己的保证查不到
+                return String.class.isAssignableFrom(returnType) ? ENTRY_KEY : NOT_HANDLED;
+            case "LJIILJJIL":
+                // 点击动作：X.1SW0.onClick 里 item.LIZ.LJIILJJIL()
+                if (returnType == boolean.class || returnType == Boolean.class) {
+                    SharePanelInjector.startDownload(null);
+                    return Boolean.TRUE;
+                }
+                return NOT_HANDLED;
+            case "LIZJ":
+                // false = 可用（true 会 setAlpha(0.34f) 置灰）
+                return booleanOrBoolean(returnType) ? Boolean.FALSE : NOT_HANDLED;
+            case "LIZIZ":
+                // true = 点完让宿主 dismiss 面板
+                return booleanOrBoolean(returnType) ? Boolean.TRUE : NOT_HANDLED;
+            case "LJIJ":
+                // true ⇒ getItemViewType 恒 2（经典 ViewHolder）+ 徽标走「不 inflate」分支
+                return booleanOrBoolean(returnType) ? Boolean.TRUE : NOT_HANDLED;
+            case "LJIIZILJ":
+            case "LJIILL":
+                // 面板侧回调，模板的行为不该替我们跑：直接空实现
+                return returnType == void.class ? null : NOT_HANDLED;
+            default:
+                return NOT_HANDLED;
+        }
+    }
+
+    private static boolean booleanOrBoolean(Class<?> type) {
+        return type == boolean.class || type == Boolean.class;
+    }
+
+    /** 没被我们覆写的方法：转发给模板实例，拿到宿主真实值。 */
+    private static Object delegate(Method method, Object template, List<Object> args) {
+        try {
+            method.setAccessible(true);
+            Object[] arguments = args == null ? new Object[0] : args.toArray();
+            return method.invoke(template, arguments);
+        } catch (Throwable error) {
+            return safeDefault(method.getReturnType());
+        }
+    }
+
+    /** 兜底返回值：boolean 给 false、Integer 给 null、String 给空串、void 给 null。 */
+    private static Object safeDefault(Class<?> returnType) {
+        if (returnType == boolean.class) {
+            return Boolean.FALSE;
+        }
+        if (returnType == int.class) {
+            return 0;
+        }
+        if (returnType == String.class) {
+            return "";
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- 身份登记
+
+    private static void remember(Object ours) {
+        synchronized (OURS) {
+            pruneTracked();
+            if (OURS.size() >= MAX_TRACKED) {
+                OURS.remove(0);
+            }
+            OURS.add(new WeakReference<>(ours));
+        }
+    }
+
+    private static boolean isOurs(Object candidate) {
+        if (candidate == null) {
+            return false;
+        }
+        synchronized (OURS) {
+            for (int i = OURS.size() - 1; i >= 0; i--) {
+                Object value = OURS.get(i).get();
+                if (value == null) {
+                    OURS.remove(i);
+                    continue;
+                }
+                if (value == candidate) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void pruneTracked() {
+        for (int i = OURS.size() - 1; i >= 0; i--) {
+            if (OURS.get(i).get() == null) {
+                OURS.remove(i);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 诊断小工具
+
+    /** 拿 adapter 自己的 getItemViewType 算一下我们那一项的类型，只用于记日志。 */
+    private static Integer viewTypeOf(Object adapter, int position) {
+        try {
+            Method method = HostMenuInjector.methodInHierarchy(
+                    adapter.getClass(), "getItemViewType", new Class<?>[]{int.class});
+            if (method == null) {
+                return null;
+            }
+            method.setAccessible(true);
+            Object value = method.invoke(adapter, position);
+            return value instanceof Integer ? (Integer) value : null;
+        } catch (Throwable error) {
+            HostMenuInjector.log("读 getItemViewType 失败 ← " + error);
+            return null;
+        }
+    }
+
+    private static void notifyChanged(Object adapter) {
+        try {
+            Method method = HostMenuInjector.methodInHierarchy(
+                    adapter.getClass(), "notifyDataSetChanged", new Class<?>[0]);
+            if (method == null) {
+                HostMenuInjector.log("adapter 没有 notifyDataSetChanged，列表可能不刷新");
+                return;
+            }
+            method.setAccessible(true);
+            method.invoke(adapter);
+        } catch (Throwable error) {
+            HostMenuInjector.log("notifyDataSetChanged 失败 ← " + error);
+        }
+    }
+
+    private static void logMethodOnce(Method method) {
+        String key = method.getDeclaringClass().getName() + "#" + method.getName();
+        synchronized (LOGGED_METHODS) {
+            if (!LOGGED_METHODS.add(key)) {
+                return;
+            }
+        }
+        HostMenuInjector.log("分享面板入口：宿主调了 " + key);
+    }
+
+    private static void logOnce(String message) {
+        synchronized (LOGGED_METHODS) {
+            if (!LOGGED_METHODS.add("once:" + message)) {
+                return;
+            }
+        }
+        HostMenuInjector.log(message);
+    }
+}
