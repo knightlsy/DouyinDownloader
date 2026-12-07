@@ -290,18 +290,29 @@ final class HostMenuInjector {
         }
         ViewGroup start = contentView instanceof ViewGroup group ? group : (ViewGroup) decor;
 
+        /* 收集所有候选，最后取「子孙 View 最多」的那个，而不是第一个命中的。
+         *
+         * 为什么：BFS 第一个命中的往往是联系人头像行 —— 那一行有 6 个头像，
+         * childCount ≥ 3 就通过了判据，结果注入的行直接压在第一个头像上
+         * （v1.16.13 真机截图就是这个现象）。真正的面板根是整个面板里子孙
+         * 最多的容器：它下面挂着标题、联系人行、底部图标区。
+         */
         java.util.ArrayDeque<ViewGroup> queue = new java.util.ArrayDeque<>();
         java.util.Set<ViewGroup> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         queue.add(start);
         seen.add(start);
+        ViewGroup best = null;
+        int bestScore = -1;
         int visited = 0;
-        while (!queue.isEmpty() && visited < 200) {
+        while (!queue.isEmpty() && visited < 300) {
             ViewGroup current = queue.poll();
             visited++;
             if (current != start && isPanelLike(current)) {
-                log("注入：找到面板内容容器 " + current.getClass().getSimpleName()
-                        + " 子View=" + current.getChildCount());
-                return current;
+                int score = descendants(current, 0);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = current;
+                }
             }
             for (int i = 0; i < current.getChildCount(); i++) {
                 View child = current.getChildAt(i);
@@ -311,8 +322,28 @@ final class HostMenuInjector {
                 }
             }
         }
+        if (best != null) {
+            log("注入：选面板容器 " + best.getClass().getSimpleName()
+                    + " 子View=" + best.getChildCount() + " 子孙=" + bestScore
+                    + "（候选按子孙数取最大）");
+            return best;
+        }
         log("注入：没找到更贴切的面板容器，退回内容层 " + start.getClass().getSimpleName());
         return start;
+    }
+
+    /** 数一个容器下面一共有多少个 View（含自己），用来判断「谁才是面板根」。 */
+    private static int descendants(ViewGroup group, int depth) {
+        if (depth > 8) {
+            return 1;
+        }
+        int total = 1;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            total += child instanceof ViewGroup childGroup
+                    ? descendants(childGroup, depth + 1) : 1;
+        }
+        return total;
     }
 
     /**
@@ -322,11 +353,33 @@ final class HostMenuInjector {
      * 只认 LinearLayout 会一路找不到、最后退回全屏根容器（就回到「注入到左上角」了）。
      * 横向 LinearLayout 排除掉（那是图标一排，塞竖向的行走不通）。
      */
+    /** 直接子 View 里有没有 TextView（面板的标题/操作名都在直接一层）。 */
+    private static boolean hasDirectText(ViewGroup group) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            if (group.getChildAt(i) instanceof TextView) {
+                return true;
+            }
+        }
+        // 层层包裹的情况放宽一次：子容器里有文字也算
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof ViewGroup childGroup && hasDirectText(childGroup)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isPanelLike(ViewGroup group) {
         if (isListLike(group)) {
             return false;
         }
         if (group.getChildCount() < 3) {
+            return false;
+        }
+        // 面板里一定有文字（标题/联系人名/操作名）。纯头像行没有直接 TextView
+        // 子 View，靠这条再滤掉一层。
+        if (!hasDirectText(group)) {
             return false;
         }
         if (group instanceof LinearLayout
