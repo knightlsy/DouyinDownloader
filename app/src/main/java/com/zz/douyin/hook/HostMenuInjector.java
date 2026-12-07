@@ -1,0 +1,536 @@
+package com.zz.douyin.hook;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.res.TypedArray;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.List;
+
+import com.zz.douyin.HookLog;
+
+/**
+ * 把我们自己的菜单行注入到抖音自己的面板里 —— 通用工具。
+ *
+ * ## 为什么必须注入而不是自己弹悬浮层
+ *
+ * 抖音评论长按弹窗是**独立 window 的全屏遮罩**。我们的悬浮按钮挂在
+ * Activity 的 decorView 上，和它不在同一个 window，层级必然更低，
+ * 位置怎么调都会被盖住（v1.16.8 已经试过挪到右侧上部，治不了根）。
+ * 唯一的出路是把自己的 View 塞进宿主面板自己的 ViewGroup 里，
+ * 和它的菜单项并列 —— 这样层级天然正确。
+ *
+ * ## 三条硬规矩（照 Doula 2.2 的 ShareToolsRepair 抄）
+ *
+ * 1. **不 inflate 宿主布局**：把自己的 View 加到宿主容器的父里
+ *    （{@code View.getParent() → ViewGroup.addView}）。
+ * 2. **幂等**：用 {@code findViewById(自己的锚点 id) == null} 判断是否已注入，
+ *    面板/列表复用时不会加出第二份。
+ * 3. **去重**：倒序移除同 id 的旧行（面板复用会留下上一轮的残影）。
+ *
+ * ## 锚点 id 与资源
+ *
+ * 锚点 id 用 {@link View#generateViewId()}（进程内唯一、不与宿主资源 id 冲突）。
+ * **行本身完全用代码构造**（TextView + GradientDrawable），不 inflate 模块自己的
+ * 布局、不碰模块资源 —— libxposed 下模块与宿主的资源 id 会冲突，
+ * {@code ModuleResourceAccess.ensure()} 那套我们没有，纯代码构造最稳。
+ *
+ * ## 字段与方法一律按形状找，不写死名字
+ *
+ * 抖音每个大版本都会混淆字段名/方法名。字段按「非静态 + 类型是 View/ViewGroup
+ * 及其子类」匹配（{@link #findViewField}），方法按「候选名 × 参数类型 × 返回类型」
+ * 校验（{@link #methodInHierarchy} + {@link #shapeProblem}）。全部对不上就记一条
+ * 日志说清楚试过什么，绝不猜。
+ *
+ * ## 日志
+ *
+ * HookLog 每秒只放 20 条（I/D 12 条）。这里所有诊断都走 W 级（默认转发），
+ * 并且本类自己限速到每秒 3 条 + 3 秒内同内容去重 + 超限计数汇总，
+ * 面板打开是低频事件，不会把配额吃光。
+ */
+final class HostMenuInjector {
+
+    /** 日志 tag：App 侧日志页按它把注入诊断聚在一起。 */
+    static final String LOG_TAG = "MenuInject";
+
+    /** 我们自己行的 tag（双重保险：id 之外再按 tag 认）。 */
+    static final String ROW_TAG = "douyin-menu-row";
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final int MAX_LOG_PER_SECOND = 3;
+    private static final long LOG_WINDOW_MS = 1_000L;
+    private static final long DEDUPE_MS = 3_000L;
+    /** 兜底文字色：抖音浅色面板的正文色。 */
+    private static final int DEFAULT_TEXT_COLOR = 0xFF161823;
+
+    private static long windowStart;
+    private static int sent;
+    private static int suppressed;
+    private static String lastMessage = "";
+    private static long lastMessageAt;
+
+    private HostMenuInjector() {
+    }
+
+    // ---------------------------------------------------------------- 日志
+
+    /** 一条注入诊断：W 级（默认转发）、限速、去重。 */
+    static synchronized void log(String message) {
+        if (message == null || message.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (message.equals(lastMessage) && now - lastMessageAt < DEDUPE_MS) {
+            return;
+        }
+        if (now - windowStart >= LOG_WINDOW_MS) {
+            windowStart = now;
+            sent = 0;
+            if (suppressed > 0) {
+                HookLog.w(LOG_TAG, "注入诊断限流：上一秒有 " + suppressed
+                        + " 条被丢弃（本类每秒上限 " + MAX_LOG_PER_SECOND + " 条）");
+                suppressed = 0;
+            }
+        }
+        if (sent >= MAX_LOG_PER_SECOND) {
+            suppressed++;
+            return;
+        }
+        sent++;
+        lastMessage = message;
+        lastMessageAt = now;
+        HookLog.w(LOG_TAG, message);
+    }
+
+    static void runOnMain(Runnable task) {
+        MAIN.post(task);
+    }
+
+    /**
+     * 延后一点再跑一遍。
+     *
+     * 面板的 View 在 onCreate / onViewCreated 那一刻常常还没 attach（拿不到父容器），
+     * 评论区弹窗的根 View 也可能还没进 window。注入本身幂等 + 每次重新绑定，
+     * 所以补一次延后重试是安全的。
+     */
+    static void runOnMainDelayed(Runnable task, long delayMillis) {
+        MAIN.postDelayed(task, delayMillis);
+    }
+
+    // ---------------------------------------------------------------- 形状匹配
+
+    /** 一次字段形状匹配的结果：成功带 field，失败带分类原因。 */
+    static final class FieldMatch {
+        final Field field;
+        /** null 表示成功；否则是「没有候选 / 字段歧义」这类原因。 */
+        final String failure;
+        final int candidates;
+
+        FieldMatch(Field field, String failure, int candidates) {
+            this.field = field;
+            this.failure = failure;
+            this.candidates = candidates;
+        }
+
+        String describe() {
+            if (field != null) {
+                return field.getName() + ':' + field.getType().getName();
+            }
+            return failure == null ? "未知原因" : failure;
+        }
+    }
+
+    /**
+     * 按形状找「承载 View 的字段」：非静态，且类型是 View/ViewGroup 及其子类。
+     *
+     * 与 Doula 的 {@code HostMembers.panelField} 同一套判据（含「字段类型是接口
+     * 且 View 实现了它」这一支）。**唯一一个才算命中**，多个就报歧义 ——
+     * Fragment 这类基类往往同时有 mView / mContainer，歧义是常态，
+     * 所以调用方必须准备好退回「生命周期给的 View」那条路。
+     */
+    static FieldMatch findViewField(Class<?> owner) {
+        if (owner == null) {
+            return new FieldMatch(null, "宿主对象为空", 0);
+        }
+        Field found = null;
+        int matched = 0;
+        StringBuilder names = new StringBuilder();
+        for (Class<?> type = owner; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                Class<?> fieldType = field.getType();
+                boolean viewLike = View.class.isAssignableFrom(fieldType)
+                        || (fieldType.isInterface()
+                        && fieldType.isAssignableFrom(View.class));
+                if (!viewLike) {
+                    continue;
+                }
+                matched++;
+                if (names.length() < 140) {
+                    if (names.length() > 0) {
+                        names.append(',');
+                    }
+                    names.append(field.getName())
+                            .append(':')
+                            .append(fieldType.getSimpleName());
+                }
+                if (found == null) {
+                    found = field;
+                }
+            }
+        }
+        if (matched == 0) {
+            return new FieldMatch(null, "没有 View/ViewGroup 类型的非静态字段", 0);
+        }
+        if (matched > 1) {
+            return new FieldMatch(null,
+                    "字段歧义（" + matched + " 个候选 " + names + "）", matched);
+        }
+        try {
+            found.setAccessible(true);
+        } catch (RuntimeException denied) {
+            return new FieldMatch(null, "字段不可访问: " + found.getName(), matched);
+        }
+        return new FieldMatch(found, null, matched);
+    }
+
+    /** 在类继承链上找声明的方法（子类没有就往父类找）。找不到返回 null。 */
+    static Method methodInHierarchy(Class<?> owner, String name, Class<?>[] parameters) {
+        for (Class<?> type = owner; type != null; type = type.getSuperclass()) {
+            try {
+                return type.getDeclaredMethod(name, parameters);
+            } catch (NoSuchMethodException | SecurityException absent) {
+                // 继续往父类找
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 方法形状校验：非静态、非抽象、非原生，且返回类型符合预期。
+     *
+     * @return null 表示形状正确；否则是「方法不存在 / 是静态 / 返回类型不符」这类原因
+     */
+    static String shapeProblem(Method method, Class<?> expectedReturn) {
+        if (method == null) {
+            return "方法不存在";
+        }
+        int modifiers = method.getModifiers();
+        if (Modifier.isStatic(modifiers)) {
+            return "是静态方法";
+        }
+        if (Modifier.isAbstract(modifiers)) {
+            return "是抽象方法";
+        }
+        if (Modifier.isNative(modifiers)) {
+            return "是原生方法";
+        }
+        if (expectedReturn != null && method.getReturnType() != expectedReturn) {
+            return "返回类型是 " + method.getReturnType().getName()
+                    + "，期望 " + expectedReturn.getName();
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- 容器与注入
+
+    /** View 的父容器，不是 ViewGroup 就是 null。 */
+    static ViewGroup parentGroup(View view) {
+        if (view == null) {
+            return null;
+        }
+        Object parent = view.getParent();
+        return parent instanceof ViewGroup group ? group : null;
+    }
+
+    /** 列表/滚动类容器不能直接塞子 View（会破坏它们的布局语义）。 */
+    static boolean isListLike(View view) {
+        String name = view.getClass().getName();
+        return name.contains("RecyclerView")
+                || name.contains("ScrollView")
+                || name.contains("ViewPager")
+                || name.contains("ListView");
+    }
+
+    /**
+     * 幂等注入一行，返回**容器里真正生效的那一行**。
+     *
+     * 已有同 id 的行就不重复 addView（面板/列表复用时不会加出第二份），
+     * 并倒序清掉同 id 的多余旧行。调用方拿到返回值后必须再
+     * {@link #bind} 一次 —— 复用出来的旧行里装的还是上一条数据的点击监听。
+     *
+     * @return 容器里的那一行（已有的或刚加的）
+     */
+    static View attach(ViewGroup container, View row, int anchorId) {
+        View target = container.findViewById(anchorId);
+        if (target == null) {
+            ViewGroup.LayoutParams params = layoutParamsFor(container);
+            if (params == null) {
+                container.addView(row);
+            } else {
+                container.addView(row, params);
+            }
+            target = row;
+        }
+        // 倒序清掉同 id 的旧行（面板复用会留下上一轮的残影）
+        for (int index = container.getChildCount() - 1; index >= 0; index--) {
+            View child = container.getChildAt(index);
+            if (child != target && child.getId() == anchorId) {
+                container.removeViewAt(index);
+            }
+        }
+        return target;
+    }
+
+    /**
+     * 把文案和点击监听重新绑到行上（每次注入都要调一遍）。
+     *
+     * 只认 TextView 子项（第一个子项是分隔线，跳过）；多出来的旧子项置为 GONE，
+     * 免得上一次有 2 个入口、这一次只有 1 个时留下一个点了没反应的僵尸项。
+     */
+    static void bind(
+            View row,
+            List<CharSequence> labels,
+            List<View.OnClickListener> listeners
+    ) {
+        if (!(row instanceof ViewGroup group)) {
+            return;
+        }
+        int index = 0;
+        for (int child = 0; child < group.getChildCount(); child++) {
+            View view = group.getChildAt(child);
+            if (!(view instanceof TextView item)) {
+                continue;
+            }
+            if (index < labels.size() && index < listeners.size()) {
+                item.setText(labels.get(index));
+                item.setOnClickListener(listeners.get(index));
+                item.setVisibility(View.VISIBLE);
+            } else {
+                item.setVisibility(View.GONE);
+            }
+            index++;
+        }
+    }
+
+    private static ViewGroup.LayoutParams layoutParamsFor(ViewGroup container) {
+        if (container instanceof LinearLayout) {
+            return new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+        }
+        if (container instanceof FrameLayout) {
+            // 我们的行是宿主根 View 的兄弟：贴底才不会盖住面板内容
+            return new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM
+            );
+        }
+        // 认不出的容器用它的默认 LayoutParams
+        return null;
+    }
+
+    // ---------------------------------------------------------------- 行的构造
+
+    /**
+     * 纯代码构造一行菜单项（不碰模块资源）。
+     *
+     * @param labels      每个菜单项的文案
+     * @param listeners   与 labels 一一对应的点击处理
+     * @param textColor   文字色（优先抄宿主面板里已有的 TextView，见 {@link #hostTextColor}）
+     * @param textSizePx  文字大小（像素；<=0 表示用 15sp）
+     */
+    static LinearLayout buildRow(
+            Context context,
+            int anchorId,
+            List<CharSequence> labels,
+            List<View.OnClickListener> listeners,
+            int textColor,
+            float textSizePx
+    ) {
+        LinearLayout row = new LinearLayout(context);
+        row.setId(anchorId);
+        row.setTag(ROW_TAG);
+        row.setOrientation(LinearLayout.VERTICAL);
+
+        View divider = new View(context);
+        divider.setBackgroundColor(withAlpha(textColor, 0.12f));
+        row.addView(divider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(context, 1)
+        ));
+
+        int count = Math.min(labels.size(), listeners.size());
+        for (int index = 0; index < count; index++) {
+            TextView item = new TextView(context);
+            item.setText(labels.get(index));
+            item.setTextColor(textColor);
+            if (textSizePx > 0f) {
+                item.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx);
+            } else {
+                item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+            }
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setMinHeight(dp(context, 48));
+            item.setPadding(dp(context, 16), dp(context, 10), dp(context, 16), dp(context, 10));
+            item.setClickable(true);
+            item.setFocusable(true);
+            Drawable press = pressBackground(context);
+            if (press != null) {
+                item.setBackground(press);
+            }
+            item.setOnClickListener(listeners.get(index));
+            row.addView(item, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            ));
+        }
+        return row;
+    }
+
+    /** 借用宿主主题的按压反馈（纯框架 API，拿不到就留透明）。 */
+    private static Drawable pressBackground(Context context) {
+        try {
+            TypedArray array = context.obtainStyledAttributes(
+                    new int[]{android.R.attr.selectableItemBackground}
+            );
+            Drawable drawable = array.getDrawable(0);
+            array.recycle();
+            return drawable;
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    /**
+     * 文字色优先抄宿主面板里已有的 TextView —— 它的颜色在当前面板上必然可读，
+     * 比我们猜深色/浅色靠谱。找不到再看容器背景亮度，最后才用兜底色。
+     */
+    static int hostTextColor(ViewGroup container) {
+        int fromSibling = findTextColor(container, 3);
+        if (fromSibling != 0) {
+            return fromSibling;
+        }
+        int background = backgroundColor(container);
+        if (background != 0 && Color.alpha(background) > 0
+                && luminance(background) < 0.4f) {
+            return Color.WHITE;
+        }
+        return DEFAULT_TEXT_COLOR;
+    }
+
+    /** 文字大小抄宿主（像素），找不到返回 0（调用方退化成 15sp）。 */
+    static float hostTextSize(ViewGroup container) {
+        TextView found = findTextView(container, 3);
+        if (found == null) {
+            return 0f;
+        }
+        try {
+            float size = found.getTextSize();
+            return size > 0f ? size : 0f;
+        } catch (Throwable ignored) {
+            return 0f;
+        }
+    }
+
+    private static TextView findTextView(View view, int depth) {
+        if (view instanceof TextView textView) {
+            return textView;
+        }
+        if (!(view instanceof ViewGroup group) || depth <= 0) {
+            return null;
+        }
+        for (int index = 0; index < group.getChildCount(); index++) {
+            TextView found = findTextView(group.getChildAt(index), depth - 1);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static int findTextColor(View view, int depth) {
+        TextView found = findTextView(view, depth);
+        if (found == null) {
+            return 0;
+        }
+        try {
+            return found.getCurrentTextColor();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int backgroundColor(View view) {
+        try {
+            Drawable background = view.getBackground();
+            if (background instanceof ColorDrawable colorDrawable) {
+                return colorDrawable.getColor();
+            }
+            if (background instanceof GradientDrawable gradientDrawable) {
+                Integer color = gradientDrawable.getColor();
+                return color == null ? 0 : color;
+            }
+        } catch (Throwable ignored) {
+            // 拿不到背景色就当没有
+        }
+        return 0;
+    }
+
+    private static float luminance(int color) {
+        return (0.299f * Color.red(color)
+                + 0.587f * Color.green(color)
+                + 0.114f * Color.blue(color)) / 255f;
+    }
+
+    private static int withAlpha(int color, float alpha) {
+        int a = Math.round(Color.alpha(color) * alpha);
+        return (color & 0x00FFFFFF) | (a << 24);
+    }
+
+    // ---------------------------------------------------------------- 小工具
+
+    static int dp(Context context, int value) {
+        try {
+            return (int) TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP,
+                    value,
+                    context.getResources().getDisplayMetrics()
+            );
+        } catch (Throwable unavailable) {
+            return value;
+        }
+    }
+
+    /** 从任意 Context 里剥出 Activity（面板的 Context 常常是 ContextThemeWrapper）。 */
+    static Activity activityOf(Context context) {
+        for (Context base = context; base instanceof ContextWrapper;
+                base = ((ContextWrapper) base).getBaseContext()) {
+            if (base instanceof Activity activity) {
+                return activity;
+            }
+        }
+        return context instanceof Activity activity ? activity : null;
+    }
+}

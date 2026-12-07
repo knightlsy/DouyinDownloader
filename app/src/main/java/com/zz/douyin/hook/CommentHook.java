@@ -183,6 +183,28 @@ final class CommentHook {
         } catch (Throwable error) {
             markUnavailable(module, "装载过程抛异常: " + error);
         }
+        /* 注入到抖音自己的菜单（评论长按弹窗 + 分享面板）。
+         *
+         * 与上面的悬浮按钮是**两条独立通路**：悬浮按钮保留不动，注入链路万一在
+         * 某个宿主版本上挂不上，用户至少还有原来的入口；反过来悬浮按钮被抖音的
+         * 全屏遮罩盖住时，注入这条路是唯一能用的。
+         *
+         * 放在 installInternal 之后单独 try：RecyclerView 那条路失败（available=false）
+         * 不应该连累注入 —— 注入器自己会重新探测评论对象，不依赖 RecyclerView。
+         *
+         * 分享面板注入器也搭这里装载：它需要 module + ClassLoader，而这两个只有
+         * install() 拿得到；改 DouyinModule 不在本次允许改动的范围内。
+         */
+        try {
+            CommentMenuInjector.install(module, loader, prefs);
+        } catch (Throwable error) {
+            HookLog.w(LOG_TAG, "评论弹窗注入装载失败: " + error);
+        }
+        try {
+            SharePanelInjector.install(module, loader, prefs);
+        } catch (Throwable error) {
+            HookLog.w(LOG_TAG, "分享面板注入装载失败: " + error);
+        }
     }
 
     private static void installInternal(DouyinModule module, ClassLoader loader) {
@@ -668,6 +690,49 @@ final class CommentHook {
      */
     static Media extractMedia(Object comment) {
         return toMedia(CommentMediaProbe.scan(comment));
+    }
+
+    // ---------------------------------------------------------------- 给注入器用
+    //
+    // 评论长按弹窗里的注入行（CommentMenuInjector）复用这里的探测结果和下载链路，
+    // 不重写任何一段逻辑。
+
+    /** 注入点用：最近一次长按抓到的媒体快照（没抓过就是 null）。 */
+    static Media latestSnapshot() {
+        return snapshot;
+    }
+
+    /** 注入点用：最近一次长按抓到的宿主评论对象（弱引用，可能已被回收）。 */
+    static Object latestItem() {
+        return currentItem.get();
+    }
+
+    /** 注入点用：最近一次长按抓取的时刻（uptimeMillis），没抓过就是 0。 */
+    static long latestCaptureAt() {
+        return lastCaptureAt;
+    }
+
+    /** 注入点用：对任意评论对象跑一遍现有探测。 */
+    static Media mediaOf(Object comment) {
+        return extractMedia(comment);
+    }
+
+    /** 注入点用：评论下载开关 —— 与悬浮按钮共用同一个门控。 */
+    static boolean commentDownloadEnabled() {
+        return enabled();
+    }
+
+    /**
+     * 注入点用：走现有下载链路（去重键、Toast、CommentMediaDownloader 都在里面）。
+     *
+     * 拿不到 Activity 就只记日志：宁可什么都不做，也不要在注入入口上静默失败。
+     */
+    static void requestDownload(Activity activity, Media media, boolean images) {
+        if (activity == null) {
+            HookLog.w(LOG_TAG, "注入入口点击：拿不到 Activity，下载已取消");
+            return;
+        }
+        startDownload(activity, media, images);
     }
 
     /** 字段类型清单：每个类只打一次，这是下次写死反射路径唯一需要的输入。 */
