@@ -257,6 +257,10 @@ final class SharePanelInjector {
                 HostMenuInjector.hostTextSize(container)
         );
         View target = HostMenuInjector.attach(container, row, ROW_ID);
+        if (target == null) {
+            logOnce("分享面板注入失败：容器不可注入（详见前面的注入日志）");
+            return;
+        }
         // 面板复用时容器里已经有行：必须重新绑定，否则点下去下的是上一个作品
         HostMenuInjector.bind(target, labels, listeners);
         int childCount = target instanceof ViewGroup group ? group.getChildCount() : -1;
@@ -343,7 +347,10 @@ final class SharePanelInjector {
                         + match.describe() + " ← " + error);
             }
             if (value instanceof View fieldView) {
-                ViewGroup parent = HostMenuInjector.parentGroup(fieldView);
+                // 用 climbToInjectable 而不是 parentGroup：承载 View 的父容器经常是
+                // RecyclerView（"分享给"那一排头像），往里 addView 会被 LayoutManager
+                // 重排掉，表现就是注入的行看不见、被原来的内容挡住。
+                ViewGroup parent = HostMenuInjector.climbToInjectable(fieldView);
                 if (parent != null) {
                     HostMenuInjector.log("分享面板承载字段=" + match.describe()
                             + " → 容器=" + parent.getClass().getName());
@@ -366,7 +373,7 @@ final class SharePanelInjector {
             }
             root = decor;
         }
-        ViewGroup parent = HostMenuInjector.parentGroup(root);
+        ViewGroup parent = HostMenuInjector.climbToInjectable(root);
         if (parent != null) {
             return parent;
         }

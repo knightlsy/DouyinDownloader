@@ -246,6 +246,10 @@ final class CommentMenuInjector {
                 HostMenuInjector.hostTextSize(container)
         );
         View target = HostMenuInjector.attach(container, row, ROW_ID);
+        if (target == null) {
+            logOnce("评论长按菜单注入失败：容器不可注入（详见前面的注入日志）");
+            return;
+        }
         // 面板复用时容器里已经有行：必须重新绑定，否则点下去下的是上一条评论
         HostMenuInjector.bind(target, labels, listeners);
         int childCount = target instanceof ViewGroup group ? group.getChildCount() : -1;
@@ -318,7 +322,7 @@ final class CommentMenuInjector {
                         + match.describe() + " ← " + error);
             }
             if (value instanceof View fieldView) {
-                ViewGroup parent = HostMenuInjector.parentGroup(fieldView);
+                ViewGroup parent = HostMenuInjector.climbToInjectable(fieldView);
                 if (parent != null) {
                     HostMenuInjector.log("评论弹窗承载字段=" + match.describe()
                             + " → 容器=" + parent.getClass().getName());
@@ -336,7 +340,7 @@ final class CommentMenuInjector {
                     + "字段路径也不通");
             return null;
         }
-        ViewGroup parent = HostMenuInjector.parentGroup(root);
+        ViewGroup parent = HostMenuInjector.climbToInjectable(root);
         if (parent != null) {
             return parent;
         }

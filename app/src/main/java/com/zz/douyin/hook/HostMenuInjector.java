@@ -262,6 +262,36 @@ final class HostMenuInjector {
         return parent instanceof ViewGroup group ? group : null;
     }
 
+    /**
+     * 从某个 View 往上爬，找到**第一个能塞子 View 的容器**。
+     *
+     * 为什么需要它：分享面板里「分享给」那一排头像是 RecyclerView，承载 View 的
+     * 父容器往往就是它。直接往里 addView 是无效的 —— RecyclerView 的子 View 由
+     * LayoutManager 和 Adapter 管理，每次 layout 会把非 adapter 的子 View 重排掉，
+     * 表现就是注入的行「加进去了但看不见 / 被原来的内容挡住」。
+     *
+     * 所以要跳过所有列表类容器，一直在祖先链上找到第一个普通的 ViewGroup
+     * （通常是面板的垂直 LinearLayout），往那里塞才真的显示得出来。
+     *
+     * @return 可注入的容器；爬到顶都没有就返回 null（调用方应放弃并记日志）
+     */
+    static ViewGroup climbToInjectable(View start) {
+        View current = start;
+        for (int depth = 0; current != null && depth < 12; depth++) {
+            Object parent = current.getParent();
+            if (!(parent instanceof ViewGroup group)) {
+                return null;
+            }
+            if (!isListLike(group)) {
+                return group;
+            }
+            log("注入：跳过列表容器 " + group.getClass().getSimpleName() + "（第 "
+                    + (depth + 1) + " 层），继续往上找");
+            current = group;
+        }
+        return null;
+    }
+
     /** 列表/滚动类容器不能直接塞子 View（会破坏它们的布局语义）。 */
     static boolean isListLike(View view) {
         String name = view.getClass().getName();
@@ -283,12 +313,25 @@ final class HostMenuInjector {
     static View attach(ViewGroup container, View row, int anchorId) {
         View target = container.findViewById(anchorId);
         if (target == null) {
+            if (isListLike(container)) {
+                // 走到这里说明容器选错了（climbToInjectable 本该拦住）
+                log("注入放弃：最终容器仍是列表类 " + container.getClass().getName());
+                return null;
+            }
             ViewGroup.LayoutParams params = layoutParamsFor(container);
             if (params == null) {
-                container.addView(row);
+                container.addView(row, 0);
             } else {
-                container.addView(row, params);
+                // 插到最前面而不是追加到末尾：追加会被容器末尾的内容挤出去，
+                // 尤其在固定高度或可滚动的面板里，行会直接落在可视区之外。
+                container.addView(row, 0, params);
             }
+            // 后加的子 View 在某些自定义容器里会被已有内容盖住，抬到最前并重排
+            row.bringToFront();
+            container.requestLayout();
+            container.invalidate();
+            log("注入完成：容器=" + container.getClass().getSimpleName()
+                    + " 原有子View=" + (container.getChildCount() - 1));
             target = row;
         }
         // 倒序清掉同 id 的旧行（面板复用会留下上一轮的残影）
@@ -340,12 +383,22 @@ final class HostMenuInjector {
             );
         }
         if (container instanceof FrameLayout) {
-            // 我们的行是宿主根 View 的兄弟：贴底才不会盖住面板内容
-            return new FrameLayout.LayoutParams(
+            /* 贴顶，不是贴底。
+             *
+             * 原来给的是 Gravity.BOTTOM —— FrameLayout 里会把行压到容器最底下，
+             * 而分享面板/长按面板底部本来就是它自己的按钮区，行直接叠在那上面，
+             * 真机上看起来就是「注入的东西被原来的挡住了」。
+             *
+             * 改贴顶，并留一点上边距避免顶到状态栏/标题。宁可稍微盖住面板顶部，
+             * 也不能让用户根本看不见这一行。
+             */
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM
+                    Gravity.TOP
             );
+            params.topMargin = 8;
+            return params;
         }
         // 认不出的容器用它的默认 LayoutParams
         return null;
