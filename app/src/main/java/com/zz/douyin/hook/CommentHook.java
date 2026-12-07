@@ -766,12 +766,25 @@ final class CommentHook {
     /** 悬浮入口按钮：非模态，不挡抖音自己的长按面板（视觉复用暂停下载按钮的模式）。 */
     private static void showSaveButton(Activity activity, Media media) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            HookLog.w(LOG_TAG, "按钮没显示：Activity 已结束或为空");
             return;
         }
         View decor = activity.getWindow().getDecorView();
-        if (!(decor instanceof FrameLayout container)) {
+        /* 这里原本写的是 instanceof FrameLayout，不是就静默 return。
+         *
+         * 那等于把「探测成功但按钮不出现」做成了无声失败：真机上看到的就是
+         * 数据全抓到了、按钮没有、日志里也一个字都没有，完全无从下手。
+         *
+         * 实际上往里加一个悬浮 View 只需要 ViewGroup，FrameLayout 的 LayoutParams
+         * 可以退化成 ViewGroup.MarginLayoutParams。这里放宽到 ViewGroup，并且
+         * 无论成败都留一条日志。
+         */
+        if (!(decor instanceof ViewGroup)) {
+            HookLog.w(LOG_TAG, "按钮没显示：DecorView 不是 ViewGroup（实际 "
+                    + decor.getClass().getName() + "）");
             return;
         }
+        ViewGroup container = (ViewGroup) decor;
 
         removeSaveButton();
         TextView button = new TextView(activity);
@@ -794,10 +807,9 @@ final class CommentHook {
             showChooser(activity);
         });
 
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+        ViewGroup.MarginLayoutParams params = new ViewGroup.MarginLayoutParams(
                 dp(decor, 52),
-                dp(decor, 52),
-                Gravity.BOTTOM | Gravity.END
+                dp(decor, 52)
         );
         // 悬在评论输入框上方：太低会被输入法顶掉，太高盖住评论内容
         params.bottomMargin = dp(decor, 150);
@@ -807,6 +819,9 @@ final class CommentHook {
         saveButton = new WeakReference<>(button);
         hideButton = CommentHook::removeSaveButton;
         MAIN.postDelayed(hideButton, BUTTON_TTL_MS);
+        HookLog.w(LOG_TAG, "下载按钮已显示：图片 " + media.imageCandidates.size()
+                + " 张、语音 " + media.audioCandidates.size() + " 条"
+                + "；" + (BUTTON_TTL_MS / 1000) + " 秒后自动收起（找不到就是没显示出来）");
     }
 
     private static void removeSaveButton() {
