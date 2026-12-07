@@ -515,11 +515,9 @@ final class HostMenuInjector {
             } catch (Throwable ignored) {
                 // 没有 copy 构造器就退回默认参数
             }
-            try {
-                return container.generateLayoutParams(source);
-            } catch (Throwable ignored) {
-                // 继续下面的兜底
-            }
+            // 注意：ViewGroup 没有 generateLayoutParams(LayoutParams) 这个方法
+            // （只有 generateLayoutParams(AttributeSet) 和 generateDefaultLayoutParams），
+            // 所以这里不能靠它兜底，直接继续下一轮循环/最后兜底。
         }
         return null;
     }
