@@ -164,6 +164,41 @@ final class HostMenuInjector {
      * Fragment 这类基类往往同时有 mView / mContainer，歧义是常态，
      * 所以调用方必须准备好退回「生命周期给的 View」那条路。
      */
+    /**
+     * 给候选字段打分：越像「面板根容器」分越高。
+     *
+     * mDecor 直接 0 分排除 —— 那是 Dialog 的全屏 DecorView，往里塞任何东西都会
+     * 跑到屏幕边缘（前面几版正是栽在这上面）。
+     */
+    private static int fieldScore(java.lang.reflect.Field field, Class<?> fieldType) {
+        if ("mDecor".equals(field.getName())) {
+            return 0;
+        }
+        if (fieldType.getName().contains("ConstraintLayout")) {
+            return 100;
+        }
+        if (LinearLayout.class.isAssignableFrom(fieldType)) {
+            return 90;
+        }
+        if (FrameLayout.class.isAssignableFrom(fieldType)) {
+            return 80;
+        }
+        if (isListLikeType(fieldType.getName())) {
+            return 5;
+        }
+        if (ViewGroup.class.isAssignableFrom(fieldType)) {
+            return 70;
+        }
+        return 10;
+    }
+
+    private static boolean isListLikeType(String className) {
+        return className.contains("RecyclerView")
+                || className.contains("ScrollView")
+                || className.contains("ViewPager")
+                || className.contains("ListView");
+    }
+
     static FieldMatch findViewField(Class<?> owner) {
         if (owner == null) {
             return new FieldMatch(null, "宿主对象为空", 0);
@@ -202,8 +237,58 @@ final class HostMenuInjector {
             return new FieldMatch(null, "没有 View/ViewGroup 类型的非静态字段", 0);
         }
         if (matched > 1) {
-            return new FieldMatch(null,
-                    "字段歧义（" + matched + " 个候选 " + names + "）", matched);
+            /* 多候选时不要直接放弃 —— 按类型挑最像「面板根容器」的那个。
+             *
+             * 真机日志里 DialogPanel 有 9 个 View 字段：
+             *   B:View f:View g:ViewGroup h:ViewGroup i:RecyclerView
+             *   j:RecyclerView k:ConstraintLayout n:View mDecor:View
+             * 其中 k 才是面板根，mDecor 是 Dialog 的全屏 DecorView（必须排除），
+             * 两个 RecyclerView 是联系人行之类的列表。原来一报歧义就返回 null，
+             * 只能退回 Dialog decor 再靠 BFS 猜，绕了一大圈。
+             */
+            Field best = null;
+            int bestScore = -1;
+            boolean tie = false;
+            for (Class<?> type = owner; type != null && type != Object.class;
+                    type = type.getSuperclass()) {
+                for (Field field : type.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> fieldType = field.getType();
+                    boolean viewLike = View.class.isAssignableFrom(fieldType)
+                            || (fieldType.isInterface()
+                            && fieldType.isAssignableFrom(View.class));
+                    if (!viewLike) {
+                        continue;
+                    }
+                    int score = fieldScore(field, fieldType);
+                    if (score <= 0) {
+                        continue;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = field;
+                        tie = false;
+                    } else if (score == bestScore) {
+                        tie = true;
+                    }
+                }
+            }
+            if (best == null) {
+                return new FieldMatch(null,
+                        "字段歧义且没有可用容器（" + matched + " 个候选 " + names + "）", matched);
+            }
+            if (tie) {
+                return new FieldMatch(null,
+                        "字段歧义：最高分并列（" + matched + " 个候选 " + names + "）", matched);
+            }
+            try {
+                best.setAccessible(true);
+            } catch (RuntimeException denied) {
+                return new FieldMatch(null, "字段不可访问: " + best.getName(), matched);
+            }
+            return new FieldMatch(best, null, matched);
         }
         try {
             found.setAccessible(true);
@@ -575,8 +660,52 @@ final class HostMenuInjector {
         return null;
     }
 
+    /**
+     * 给 ConstraintLayout 造一套带约束的 LayoutParams。
+     *
+     * 这是最后一块拼图：ConstraintLayout 的子 View **必须有约束**，一个约束都没有
+     * 的话它会被摆到 (0,0)，也就是左上角 —— 真机日志证实容器就是 ConstraintLayout
+     * （子View=6），而注入的行一直出现在左上角/压着头像，正是这个原因。
+     *
+     * 用反射而不是编译期依赖 androidx.constraintlayout：hook 层是纯 Java，
+     * 不希望为一个 LayoutParams 引入整个库。
+     *
+     * 约束方案：左右贴父容器 + 贴底。贴底是为了不压住「分享给」标题和联系人行。
+     */
+    private static ViewGroup.LayoutParams constraintLayoutParams(int width) {
+        try {
+            Class<?> paramsClass = Class.forName(
+                    "androidx.constraintlayout.widget.ConstraintLayout$LayoutParams");
+            Object params = paramsClass.getConstructor(int.class, int.class)
+                    .newInstance(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+            // PARENT_ID 在 ConstraintLayout 里是常量 -1
+            String[] anchors = {"leftToLeft", "rightToRight", "bottomToBottom"};
+            for (String anchor : anchors) {
+                try {
+                    paramsClass.getField(anchor).setInt(params, -1);
+                } catch (Throwable ignored) {
+                    // 某个约束设不上不影响其它
+                }
+            }
+            return (ViewGroup.LayoutParams) params;
+        } catch (Throwable error) {
+            log("注入：ConstraintLayout 参数构造失败 ← " + error);
+            return null;
+        }
+    }
+
     private static ViewGroup.LayoutParams layoutParamsFor(ViewGroup container) {
-        // 先抄兄弟节点，保证布局类型和宿主一致。
+        // ConstraintLayout 必须先走约束方案：抄兄弟节点拿到的参数虽然类型对，
+        // 但如果是靠宿主自己的约束定位置的，复制过来的参数没有对应约束，
+        // 子 View 仍然会跑到左上角。
+        if (container.getClass().getName().contains("ConstraintLayout")) {
+            ViewGroup.LayoutParams constrained =
+                    constraintLayoutParams(ViewGroup.LayoutParams.MATCH_PARENT);
+            if (constrained != null) {
+                return constrained;
+            }
+        }
+        // 其次抄兄弟节点，保证布局类型和宿主一致。
         //
         // 注意**不要**硬改 width：ConstraintLayout 的 LayoutParams 只有配上约束才有
         // 宽度，把它改成 MATCH_PARENT 但没有 left/right 约束，结果是宽度变 0（整行消失）。
