@@ -85,7 +85,8 @@ final class SharePanelInjector {
     };
 
     /** 面板 View 还没 attach 时补一次的重试延迟。 */
-    private static final long RETRY_DELAY_MS = 300L;
+    /** 面板 View 到位后的重试梯度（毫秒）。底部 RecyclerView 填充慢，得多等几轮。 */
+    private static final long[] RETRY_DELAYS_MS = {300L, 900L, 1800L, 3000L};
 
     private static Class<?> awemeClass;
     private static Class<?> commentDialogClass;
@@ -187,9 +188,14 @@ final class SharePanelInjector {
                             }
                             final View captured = root;
                             HostMenuInjector.runOnMain(() -> inject(self, captured));
-                            // 面板的 View 这时可能还没 attach：补一次延后重试（幂等）
-                            HostMenuInjector.runOnMainDelayed(
-                                    () -> inject(self, captured), RETRY_DELAY_MS);
+                            /* 底部那排操作按钮是 RecyclerView，回调这一刻往往还没
+                             * 填充完（childCount=0），扫不到它就只能退回顶部联系人区。
+                             * 这里按梯度多试几次，每次都幂等：能插就插，已存在就跳过。
+                             */
+                            for (long delay : RETRY_DELAYS_MS) {
+                                HostMenuInjector.runOnMainDelayed(
+                                        () -> inject(self, captured), delay);
+                            }
                         } catch (Throwable error) {
                             HostMenuInjector.log("分享面板注入回调异常：" + error);
                         }
