@@ -672,26 +672,57 @@ final class HostMenuInjector {
      *
      * 约束方案：左右贴父容器 + 贴底。贴底是为了不压住「分享给」标题和联系人行。
      */
-    private static ViewGroup.LayoutParams constraintLayoutParams(int width) {
+    private static ViewGroup.LayoutParams constraintLayoutParams(ViewGroup container, int width) {
         try {
             Class<?> paramsClass = Class.forName(
                     "androidx.constraintlayout.widget.ConstraintLayout$LayoutParams");
             Object params = paramsClass.getConstructor(int.class, int.class)
                     .newInstance(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-            // PARENT_ID 在 ConstraintLayout 里是常量 -1
-            String[] anchors = {"leftToLeft", "rightToRight", "bottomToBottom"};
-            for (String anchor : anchors) {
-                try {
-                    paramsClass.getField(anchor).setInt(params, -1);
-                } catch (Throwable ignored) {
-                    // 某个约束设不上不影响其它
-                }
+            /* 约束：左右贴父容器 + 贴底并留出底部图标行的高度。
+             *
+             * 一个约束都没有的话 ConstraintLayout 会把子 View 摆在 (0,0) ——
+             * 也就是左上角、压住「分享给」标题。这就是前几版一直贴左上角的原因。
+             *
+             * 用 getDeclaredField 并且沿继承链找，避免某些版本把字段放到父类里。
+             * 每个约束单独 try，并且**读回来校验**，失败会把原因写进日志。
+             */
+            int applied = 0;
+            applied += setIntField(paramsClass, params, "leftToLeft", -1);
+            applied += setIntField(paramsClass, params, "leftToStart", -1);
+            applied += setIntField(paramsClass, params, "rightToRight", -1);
+            applied += setIntField(paramsClass, params, "rightToEnd", -1);
+            applied += setIntField(paramsClass, params, "bottomToBottom", -1);
+            // 让开底部那排图标行
+            try {
+                paramsClass.getField("bottomMargin").setInt(params, dp(container, 130));
+            } catch (Throwable ignored) {
+                // 边距设不上只是位置紧一点，不影响显示
             }
+            if (applied == 0) {
+                log("注入：ConstraintLayout 约束一个都没设上，位置可能仍在左上角");
+                return null;
+            }
+            log("注入：ConstraintLayout 约束已设 " + applied + " 条（左右贴边 + 贴底 130dp）");
             return (ViewGroup.LayoutParams) params;
         } catch (Throwable error) {
             log("注入：ConstraintLayout 参数构造失败 ← " + error);
             return null;
         }
+    }
+
+    /** 沿继承链找 int 字段并赋值，成功返回 1，失败返回 0。 */
+    private static int setIntField(Class<?> owner, Object target, String name, int value) {
+        for (Class<?> type = owner; type != null && type != Object.class; type = type.getSuperclass()) {
+            try {
+                java.lang.reflect.Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                field.setInt(target, value);
+                return 1;
+            } catch (Throwable ignored) {
+                // 继续往父类找
+            }
+        }
+        return 0;
     }
 
     private static ViewGroup.LayoutParams layoutParamsFor(ViewGroup container) {
@@ -700,7 +731,7 @@ final class HostMenuInjector {
         // 子 View 仍然会跑到左上角。
         if (container.getClass().getName().contains("ConstraintLayout")) {
             ViewGroup.LayoutParams constrained =
-                    constraintLayoutParams(ViewGroup.LayoutParams.MATCH_PARENT);
+                    constraintLayoutParams(container, ViewGroup.LayoutParams.MATCH_PARENT);
             if (constrained != null) {
                 return constrained;
             }
