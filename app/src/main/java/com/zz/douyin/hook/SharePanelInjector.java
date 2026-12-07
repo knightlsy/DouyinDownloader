@@ -91,9 +91,6 @@ final class SharePanelInjector {
     };
 
     /** 面板 View 还没 attach 时补一次的重试延迟。 */
-    /** 面板 View 到位后的重试梯度（毫秒）。底部 RecyclerView 填充慢，得多等几轮。 */
-    private static final long[] RETRY_DELAYS_MS = {300L, 900L, 1800L, 3000L};
-
     private static Class<?> awemeClass;
     private static Class<?> commentDialogClass;
     private static volatile boolean installed;
@@ -202,15 +199,13 @@ final class SharePanelInjector {
                                 root = view;
                             }
                             final View captured = root;
-                            HostMenuInjector.runOnMain(() -> inject(self, captured));
-                            /* 底部那排操作按钮是 RecyclerView，回调这一刻往往还没
-                             * 填充完（childCount=0），扫不到它就只能退回顶部联系人区。
-                             * 这里按梯度多试几次，每次都幂等：能插就插，已存在就跳过。
+                            /* 只调一次。注入已经由 {@link ShareFunctionEntry} 在
+                             * ShareFunctionAdapter.setData 里完成（真机已验证一次成功），
+                             * 这里只是保留「模块是否启用 / 是不是评论弹窗」这类判断。
+                             * 原来那套 300/900/1800/3000ms 的梯度重试是给扫 View 树用的，
+                             * 现在只会空转，删掉以省配额。
                              */
-                            for (long delay : RETRY_DELAYS_MS) {
-                                HostMenuInjector.runOnMainDelayed(
-                                        () -> inject(self, captured), delay);
-                            }
+                            HostMenuInjector.runOnMain(() -> inject(self, captured));
                         } catch (Throwable error) {
                             HostMenuInjector.log("分享面板注入回调异常：" + error);
                         }
@@ -232,7 +227,7 @@ final class SharePanelInjector {
         inject(host, root, false);
     }
 
-    /** {@code rescan} 为 true 时多记一条「布局完成后重扫」的诊断。 */
+    /** 注入判断。{@code rescan} 参数保留只为兼容调用点，已不再使用。 */
     private static void inject(Object host, View root, boolean rescan) {
         if (host == null || !installed) {
             return;
@@ -245,11 +240,15 @@ final class SharePanelInjector {
             return;
         }
 
-        ViewGroup container = resolveContainer(host, root);
-        if (container == null) {
-            return;
-        }
-
+        /* 这里不再做任何 View 树扫描或 dump。
+         *
+         * 真正的入口由 {@link ShareFunctionEntry} 走 ShareFunctionAdapter 的数据注入，
+         * 真机已验证一次成功（日志：setData 命中 list=ArrayList size=15 →
+         * 克隆 DownloadFunction → 15→16 getItemViewType=2）。
+         *
+         * 之前那套「扫容器 / 找底部操作行 / dump 视图树 / 布局后重扫」全部废弃：
+         * 它们每秒吃掉 3 条诊断配额，把真正有用的日志挤成「限流丢弃 N 条」。
+         */
         Object aweme = resolveAweme(host);
         if (aweme == null && !looksLikeSharePanel(host)) {
             logOnce("分享面板注入跳过：面板里没有作品对象，类名也不带 share（"
@@ -265,38 +264,7 @@ final class SharePanelInjector {
             return;
         }
 
-        /* 从这一版起，这里**一个 addView 都不做**。
-         *
-         * 往 View 树里插自造控件这条路已经试了十几版，真机结果是压标题、压联系人头像、
-         * 跑到屏幕左上角，最后一版直接让分享面板闪退（往 ConstraintLayout 里插一个
-         * 没有完整约束的自造行）。真正的入口改由 {@link ShareFunctionEntry} 走
-         * ShareFunctionAdapter 的数据注入；这里只保留候选行扫描和视图树 dump，
-         * 它们对判断宿主结构还有用。
-         */
-        HostMenuInjector.ActionRowMatch match = HostMenuInjector.findActionRow(container);
-        if (rescan) {
-            HostMenuInjector.log("分享面板：布局完成后重扫，候选 " + match.candidates + " 个"
-                    + (match.row == null ? "（仍未找到底部操作行）" : "（已找到）"));
-        } else {
-            logOnce("分享面板视图树诊断：候选行=" + match.candidates
-                    + " 找到底部操作行=" + (match.row != null)
-                    + " 未布局=" + match.unlaidOut
-                    + " 作品=" + describe(snapshot));
-        }
-        if (match.row == null) {
-            // 把容器整棵树报出来，下次照真实结构写，不再猜
-            HostMenuInjector.dumpTree(container, "分享面板");
-        }
-        if (match.unlaidOut > 0) {
-            // 面板还没 layout：真实坐标全是 0，只能等布局完成再扫一遍
-            scheduleRescan(host, root, container);
-        }
     }
-
-    /** 每个容器已经重扫过几次（面板生命周期方法会反复回调，不能无限挂监听）。 */
-    private static final java.util.Map<ViewGroup, Integer> RESCAN_ATTEMPTS =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-    private static final int MAX_RESCANS = 6;
 
     /**
      * 面板还没 layout 时挂一个布局完成监听，布局好了再扫一遍。
@@ -306,41 +274,6 @@ final class SharePanelInjector {
      * 「布局真的完成时」再扫，命中率高得多。监听是一次性的：触发即摘，
      * 还没找到就由 {@link #inject} 里的 {@code unlaidOut} 再挂一次。
      */
-    private static void scheduleRescan(Object host, View root, ViewGroup container) {
-        Integer done = RESCAN_ATTEMPTS.get(container);
-        int attempts = done == null ? 0 : done;
-        if (attempts >= MAX_RESCANS) {
-            logOnce("分享面板：布局重扫已达上限 " + MAX_RESCANS + " 次，放弃找底部操作行");
-            return;
-        }
-        RESCAN_ATTEMPTS.put(container, attempts + 1);
-        try {
-            ViewTreeObserver observer = container.getViewTreeObserver();
-            if (observer == null || !observer.isAlive()) {
-                HostMenuInjector.log("分享面板：容器布局监听不可用，只能靠延时重试");
-                return;
-            }
-            observer.addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
-                @Override
-                public void onGlobalLayout() {
-                    try {
-                        ViewTreeObserver own = container.getViewTreeObserver();
-                        if (own != null && own.isAlive()) {
-                            own.removeOnGlobalLayoutListener(this);
-                        }
-                    } catch (Throwable ignored) {
-                        // 监听器已随窗口销毁
-                    }
-                    inject(host, root, true);
-                }
-            });
-            HostMenuInjector.log("分享面板：底部操作行还没布局，已挂布局完成监听（第 "
-                    + (attempts + 1) + "/" + MAX_RESCANS + " 次）");
-        } catch (Throwable error) {
-            HostMenuInjector.log("分享面板：挂布局监听失败 ← " + error);
-        }
-    }
-
     private static String describe(FeedContentTracker.Snapshot snapshot) {
         if (snapshot == null) {
             return "null";
@@ -406,82 +339,6 @@ final class SharePanelInjector {
 
     // ---------------------------------------------------------------- 容器
 
-    private static ViewGroup resolveContainer(Object host, View root) {
-        // 顺手问一下宿主暴露了哪些集合（找 getShareFunction(): Set 那类方法）
-        if (!probedCollections) {
-            probedCollections = true;
-            try {
-                HostMenuInjector.probeCollectionGetters(host);
-            } catch (Throwable error) {
-                HostMenuInjector.log("集合探测失败：" + error);
-            }
-        }
-        HostMenuInjector.FieldMatch match =
-                HostMenuInjector.findViewField(host.getClass());
-        if (match.field != null) {
-            Object value = null;
-            try {
-                value = match.field.get(host);
-            } catch (Throwable error) {
-                HostMenuInjector.log("分享面板承载字段读取失败 "
-                        + match.describe() + " ← " + error);
-            }
-            if (value instanceof View fieldView) {
-                // 用 climbToInjectable 而不是 parentGroup：承载 View 的父容器经常是
-                // RecyclerView（"分享给"那一排头像），往里 addView 会被 LayoutManager
-                // 重排掉，表现就是注入的行看不见、被原来的内容挡住。
-                ViewGroup parent = HostMenuInjector.climbToInjectable(fieldView);
-                if (parent != null) {
-                    // 再往下钻穿「唯一子」的壳层。真机日志里 k:ConstraintLayout 的
-                    // childCount=1，它是外壳，面板本体在它唯一的子里面。
-                    ViewGroup content = HostMenuInjector.descendToContent(parent);
-                    HostMenuInjector.log("分享面板承载字段=" + match.describe()
-                            + " → 容器=" + content.getClass().getName()
-                            + " 子View=" + content.getChildCount()
-                            + (content == parent ? "" : "（钻穿 " + parent.getClass().getSimpleName() + "）"));
-                    return content;
-                }
-                logOnce("分享面板承载字段 " + match.describe()
-                        + " 还没有父容器（View 未 attach），改用生命周期给的 View");
-            }
-        } else {
-            logOnce("分享面板承载字段没找到：" + match.describe());
-        }
-
-        if (root == null) {
-            /* DialogPanel 是 Dialog 而不是 Fragment：onCreate 时它的 View 还没建。
-             *
-             * 这里**不能**把 Dialog 的 DecorView 当作容器直接注入 —— DecorView 是全屏
-             * 的 FrameLayout，往里 addView 的结果就是那一行跑到屏幕左上角，和分享面板
-             * 本身毫无关系（v1.16.11 真机就是这个现象）。必须从 DecorView 往下钻，
-             * 找到面板自己的内容容器。
-             */
-            View decor = dialogDecor(host);
-            if (decor == null) {
-                logOnce("分享面板拿不到 View：生命周期入口没给到，字段路径和 Dialog decor 都不通");
-                return null;
-            }
-            ViewGroup panel = HostMenuInjector.findPanelContainer(decor);
-            if (panel != null) {
-                return panel;
-            }
-            root = decor;
-        }
-        ViewGroup parent = HostMenuInjector.climbToInjectable(root);
-        if (parent != null) {
-            return parent;
-        }
-        if (root instanceof ViewGroup group && !HostMenuInjector.isListLike(group)) {
-            // 走到这里说明 root 本身就是可注入容器；但要排除它是全屏根容器的情况
-            ViewGroup panel = HostMenuInjector.findPanelContainer(group);
-            if (panel != null && panel != group) {
-                return panel;
-            }
-            return group;
-        }
-        logOnce("分享面板容器不是 ViewGroup：root=" + root.getClass().getName());
-        return null;
-    }
 
     // ---------------------------------------------------------------- 作品对象
 
