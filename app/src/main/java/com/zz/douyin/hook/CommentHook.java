@@ -1009,10 +1009,17 @@ final class CommentHook {
                 return;
             }
             sent++;
-            HookLog.i(LOG_TAG, message);
+            /* 用 W 级而不是 I 级。
+             *
+             * 日志默认关闭时 I/D 不转发，只有 W/E 始终转发（见 HookLog.enqueue）。
+             * 评论诊断恰恰是「出问题才需要看」的东西 —— 走 I 级的话，用户不去
+             * 设置里开日志就永远看不到，等于白做。它本来也不是正常流水，
+             * 只在长按评论时产生，且这里每秒最多 3 条、有缓冲合并，量可控。
+             */
+            HookLog.w(LOG_TAG, message);
             while (sent < BUDGET_PER_WINDOW && !DEFERRED.isEmpty()) {
                 sent++;
-                HookLog.i(LOG_TAG, DEFERRED.poll());
+                HookLog.w(LOG_TAG, DEFERRED.poll());
             }
         }
     }

@@ -193,7 +193,14 @@ object LogStore {
     /** 带级别和来源的完整入口。 */
     @JvmStatic
     fun log(level: Level, source: Source, tag: String, msg: String) {
-        if (!enabled) return
+        /* 开关只管详细日志（DEBUG/INFO）。WARN/ERROR 始终记录。
+         *
+         * 日志默认关闭是为了不给普通用户持续产生数据，但如果连错误也不记，
+         * 出问题时就真的什么都没了 —— 得先想起去开开关、再重现一遍才有东西看。
+         * 警告和错误正常使用几乎不产生，留着它们等于自带一个「最近出过什么问题」
+         * 的记录，成本极低。
+         */
+        if (!enabled && level < Level.WARN) return
         append(level, source, tag, msg)
     }
 

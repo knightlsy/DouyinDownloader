@@ -54,15 +54,13 @@ public final class HookLogReceiver extends BroadcastReceiver {
         if (batch == null || batch.isEmpty()) {
             return;
         }
-        /* 双保险：App 侧日志已关就直接丢。
+        /* 这里不再按开关丢弃。
          *
-         * hook 侧正常会在开关关闭时停发（HookLog.enqueue 拦掉了），但那个开关是
-         * 从远程偏好读的、有 30 秒刷新延迟。这里再判一次，避免关掉日志后还有
-         * 一小段时间的广播被写进盘 —— 用户关了就是不想再产生数据。
+         * 原来这里是双保险（防止开关同步延迟窗口内还往盘上写），但级别过滤必须
+         * 在解析每条日志之后才能做 —— 在批次入口按总开关一刀切会把 W/E 也拦掉。
+         * 现在由 HookLog.enqueue 统一按级别控制：开关关着时只放行 W/E。
+         * 交给 LogStore.log(level, ...) 再判一次级别即可。
          */
-        if (!LogStore.INSTANCE.isEnabled()) {
-            return;
-        }
 
         final PendingResult pending = goAsync();
         try {

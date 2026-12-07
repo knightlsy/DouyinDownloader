@@ -255,8 +255,15 @@ public final class HookLog {
 
     /** 非阻塞入队。队列满就丢，丢的条数算进下一个窗口的汇总。 */
     private static void enqueue(Entry entry) {
-        // 开关关着就连队都不入 —— 这里是调用方线程，只读一个 volatile，零成本
-        if (!forwardEnabled) {
+        /* 开关只控详细日志（I/D）。**警告和错误始终转发**。
+         *
+         * 理由：日志默认关是为了不给普通用户产生大量数据，但「出问题时一条都
+         * 没有」等于把排查能力一起关掉了 —— 用户就得先开开关、再重现一遍。
+         * W/E 本来量就少（正常使用几乎不产生），而且正是排查要用的。
+         */
+        // level 是 char（'D'/'I'/'W'/'E'），不能跟 Log.WARN（int 5）比大小 ——
+        // 按 ASCII 比的话 'D'=68 也大于 5，判断会整个失效。显式判字符。
+        if (!forwardEnabled && entry.level != 'W' && entry.level != 'E') {
             return;
         }
         if (appContext == null) {
