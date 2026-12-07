@@ -86,7 +86,14 @@ final class CommentHook {
     /** 长按期间手指允许移动的距离（dp），超过就算拖动/滚动。 */
     private static final float TOUCH_SLOP_DP = 10f;
     /** 悬浮入口按钮的存活时间：长按面板是瞬态 UI，用户没点就走了的话按钮要自己撤。 */
-    private static final long BUTTON_TTL_MS = 12_000L;
+    /* 20 秒。
+     *
+     * 长按之后抖音自己的菜单会先弹出来盖住我们的按钮，用户得先把它关掉才看得见 ——
+     * 12 秒里扣掉这一段剩不了多少。20 秒够「先关菜单、再看清、再点」。
+     */
+    private static final long BUTTON_TTL_MS = 20_000L;
+    /** 长按判定命中后再等这么久才显示按钮，让宿主自己的长按菜单先出来。 */
+    private static final long MENU_SETTLE_MS = 300L;
     /** 两次抓取之间的最小间隔，防止连续长按把主线程占满。 */
     private static final long CAPTURE_MIN_INTERVAL_MS = 250L;
     /** 「没识别到媒体」的提示最多这么久一次：不能因为用户连按就刷屏。 */
@@ -541,7 +548,13 @@ final class CommentHook {
         currentItem = new WeakReference<>(item);
         snapshot = media;
         // 抓取已在主线程（触控回调），但保险起见仍走 post：避免在宿主手势栈里弹 UI
-        MAIN.post(() -> showSaveButton(activity, media));
+        /* 延迟一点再显示，让抖音自己的长按菜单先弹完。
+         *
+         * 原来 450ms 就弹，比宿主的长按阈值（500ms）还早 —— 结果是我们的按钮先出现、
+         * 抖音菜单随后盖上来，看起来像按钮被吃掉。现在晚 300ms 出场，顺序反过来：
+         * 用户先看到抖音菜单，再看清右侧出现的下载按钮。
+         */
+        MAIN.postDelayed(() -> showSaveButton(activity, media), MENU_SETTLE_MS);
     }
 
     /**
@@ -807,13 +820,40 @@ final class CommentHook {
             showChooser(activity);
         });
 
-        ViewGroup.MarginLayoutParams params = new ViewGroup.MarginLayoutParams(
-                dp(decor, 52),
-                dp(decor, 52)
-        );
-        // 悬在评论输入框上方：太低会被输入法顶掉，太高盖住评论内容
-        params.bottomMargin = dp(decor, 150);
-        params.rightMargin = dp(decor, 12);
+        /* 位置：右侧中部，不用底部。
+         *
+         * 原来放 bottomMargin=150dp（底部、输入框上方），但抖音长按评论弹出的菜单
+         * 本身就是从底部上来的，直接把按钮盖住 —— 用户看到的现象就是「长按了，
+         * 抖音菜单出来了，下载按钮没了」。
+         *
+         * 改成竖直居中贴右边：抖音菜单占下半屏，按钮在中部偏侧，互不遮挡，
+         * 而且拇指够得着。52dp 的圆离右边缘 10dp，不压住评论区的操作按钮。
+         */
+        int buttonSize = dp(decor, 52);
+        ViewGroup.LayoutParams params;
+        if (container instanceof FrameLayout) {
+            // DecorView 正常就是 FrameLayout，gravity 必须用它的 LayoutParams 才有
+            FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                    buttonSize,
+                    buttonSize,
+                    Gravity.END | Gravity.TOP
+            );
+            flp.rightMargin = dp(decor, 10);
+            // 距顶 180dp ≈ 屏幕上部四分之一处。抖音的长按菜单是全屏遮罩 + 底部
+            // 面板，遮罩期间我们的按钮必然在最底层（同一 window 内改不了层级），
+            // 所以位置的意义是「菜单关掉之后能立刻看见」而不是「盖在菜单上面」。
+            // 放这里：底部面板够不着，评论列表也没被大面积挡住。
+            flp.topMargin = dp(decor, 180);
+            params = flp;
+        } else {
+            // 兜底：非 FrameLayout 的容器没有 gravity 概念，只能靠 margin 推，
+            // 这时贴在右侧靠上位置，至少不会被底部菜单压住
+            ViewGroup.MarginLayoutParams mlp =
+                    new ViewGroup.MarginLayoutParams(buttonSize, buttonSize);
+            mlp.rightMargin = dp(decor, 10);
+            mlp.topMargin = dp(decor, 180);
+            params = mlp;
+        }
         container.addView(button, params);
         button.bringToFront();
         saveButton = new WeakReference<>(button);
