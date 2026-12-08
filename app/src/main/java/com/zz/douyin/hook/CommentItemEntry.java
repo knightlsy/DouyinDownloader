@@ -1,6 +1,7 @@
 package com.zz.douyin.hook;
 
 import android.app.Activity;
+import android.os.Handler;
 import android.os.Looper;
 import android.widget.Toast;
 
@@ -104,12 +105,22 @@ final class CommentItemEntry {
     private static final String DIALOG_FRAGMENT_NAME =
             "androidx.fragment.app.DialogFragment";
 
-    /** 图标下面那行字。 */
-    private static final String TITLE_IMAGES = "下载评论图片";
-    private static final String TITLE_AUDIO = "下载评论语音";
+    /** 图标下面那行字（4 字，和同排的「收藏」「举报」更协调）。 */
+    private static final String TITLE_IMAGES = "下载图片";
+    private static final String TITLE_AUDIO = "下载语音";
     /** 宿主用来区分项的 tag，用自己的保证不和宿主任何一项撞上。 */
     private static final String TAG_IMAGES = "zz_douyin_comment_images";
     private static final String TAG_AUDIO = "zz_douyin_comment_audio";
+
+    /** 挑模板用：标题命中这些词的图标天然适合「下载」。 */
+    private static final String[] HINTS_DOWNLOAD = {"下载", "保存", "相册"};
+    /** 挑模板用：次一档。 */
+    private static final String[] HINTS_IMAGE = {"图片", "收藏"};
+
+    /** 一个 panel 最多收集多少个候选（那一排只有 6~8 项，纯粹防失控）。 */
+    private static final int MAX_CANDIDATES = 32;
+    /** 诊断里候选标题串的最大长度，别把日志撑爆。 */
+    private static final int MAX_TITLE_LOG = 160;
 
     /** 拦截器里「这个方法我们不管，转发给模板」的哨兵。 */
     private static final Object NOT_HANDLED = new Object();
@@ -125,6 +136,7 @@ final class CommentItemEntry {
     private static Class<?> itemModelClass;
     private static Class<?> commentClass;
     private static Method addMethod;
+    private static Handler mainHandler;
     private static volatile boolean installed;
 
     /** 我们自己造出来的项（弱引用 + 身份比较，不泄漏、不误判）。 */
@@ -136,19 +148,43 @@ final class CommentItemEntry {
     /** 这个 PanelModel 实例已经处理过了：LIZ 每加一项都会进来一次。 */
     private static final Map<Object, Boolean> PROCESSED =
             Collections.synchronizedMap(new WeakHashMap<>());
+    /** 正在收集候选、还没注入的 panel：key 是 PanelModel 实例（弱引用，不泄漏）。 */
+    private static final Map<Object, Pending> PENDING =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private CommentItemEntry() {
     }
 
-    /** 我们自己的一个项：记着它是图片还是语音入口。 */
+    /** 我们自己的一个项：记着它是图片还是语音入口，以及它克隆自哪个宿主项。 */
     private static final class Entry {
         final WeakReference<Object> ref;
+        final WeakReference<Object> template;
         final boolean images;
 
-        Entry(Object instance, boolean images) {
+        Entry(Object instance, Object template, boolean images) {
             this.ref = new WeakReference<>(instance);
+            this.template = new WeakReference<>(template);
             this.images = images;
         }
+    }
+
+    /** 宿主注册的候选模板：记着它进的是哪个槽位、标题是什么。 */
+    private static final class Candidate {
+        final Object key;
+        final Object item;
+        final String title;
+
+        Candidate(Object key, Object item, String title) {
+            this.key = key;
+            this.item = item;
+            this.title = title;
+        }
+    }
+
+    /** 一个还没注入的 panel：候选池 + 是否已经排期。 */
+    private static final class Pending {
+        final List<Candidate> candidates = new ArrayList<>();
+        boolean scheduled;
     }
 
     // ---------------------------------------------------------------- 装载
@@ -184,6 +220,14 @@ final class CommentItemEntry {
         addMethod = add;
 
         try {
+            mainHandler = new Handler(Looper.getMainLooper());
+        } catch (Throwable error) {
+            // 拿不到 Handler 也能跑：onHostAddItem 里会退回「立刻注入」的旧行为
+            mainHandler = null;
+            HostMenuInjector.log("评论面板注入：主线程 Handler 不可用，退回立刻注入 ← " + error);
+        }
+
+        try {
             mod.hook(add)
                     .setId("douyin-comment-item-add")
                     .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
@@ -214,7 +258,14 @@ final class CommentItemEntry {
 
     // ---------------------------------------------------------------- 宿主加了一项之后
 
-    private static void onHostAddItem(Object panel, Object key, Object template) {
+    /**
+     * 宿主每注册一项都会进来一次。这里**只收集候选**，不立刻注入。
+     *
+     * <p>原因：注入要克隆一个模板项，而模板决定图标/尺寸/样式 —— 第一项到达时后面的项
+     * 还不知道，只能拿「转发评论到日常」那个循环箭头当模板（图标是错的）。所以改成：
+     * 先把这一批全记进 {@link #PENDING}，等宿主注册完再挑一个图标本来就搭的模板。
+     */
+    private static void onHostAddItem(Object panel, Object key, Object item) {
         if (!ImmersiveUi.isModuleEnabled()) {
             return;
         }
@@ -230,14 +281,123 @@ final class CommentItemEntry {
             return;
         }
 
-        Object comment = resolveComment(template);
-        if (comment == null) {
-            logOnce("评论面板未注入：模板项里拿不到评论对象（模板="
-                    + template.getClass().getName() + "）");
+        boolean schedule = false;
+        try {
+            synchronized (PENDING) {
+                Pending pending = PENDING.get(panel);
+                if (pending == null) {
+                    pending = new Pending();
+                    PENDING.put(panel, pending);
+                }
+                if (pending.candidates.size() < MAX_CANDIDATES) {
+                    pending.candidates.add(new Candidate(key, item, hostTitle(item)));
+                }
+                if (!pending.scheduled) {
+                    pending.scheduled = true;
+                    schedule = true;
+                }
+            }
+        } catch (Throwable error) {
+            HostMenuInjector.log("评论面板候选收集异常，退回立刻注入 ← " + error);
+            injectNow(panel, "候选收集失败");
             return;
         }
+        if (schedule) {
+            scheduleInject(panel);
+        }
+    }
+
+    /**
+     * 把注入排到主线程队列**最前面**。
+     *
+     * <p>宿主注册是在主线程里连续调 LIZ 的，当前这条消息跑完时这一批就结束了，
+     * 候选池是全的 —— 所以这一轮我们能拿到全部候选。
+     *
+     * <p>为什么用 {@code postAtFrontOfQueue} 而不是 {@code post}：宿主自己 post 的
+     * 「渲染面板」任务还在队列里，排到队尾就可能晚于渲染 —— 注入的那一项赶不上这一轮
+     * 渲染，**整项都不显示**，比图标不对更糟。抢到队首就不会。
+     *
+     * <p>只排一次，不反复等：万一宿主把这一批拆成多条消息注册，我们这一轮拿到的候选
+     * 池不完整，也照样注入（挑不到就退回第一项 = 现在的行为），绝不因为等而错过渲染。
+     */
+    private static void scheduleInject(Object panel) {
+        Handler handler = mainHandler;
+        if (handler == null) {
+            // 拿不到 Handler：退回旧行为，立刻用第一个项当模板（图标照旧，但不会更差）
+            injectNow(panel, "没有主线程 Handler");
+            return;
+        }
+        try {
+            handler.postAtFrontOfQueue(() -> onScheduled(panel));
+        } catch (Throwable error) {
+            HostMenuInjector.log("评论面板注入排期失败，退回立刻注入 ← " + error);
+            injectNow(panel, "排期失败");
+        }
+    }
+
+    private static void onScheduled(Object panel) {
+        try {
+            if (Boolean.TRUE.equals(PROCESSED.get(panel))) {
+                PENDING.remove(panel);
+                return;
+            }
+        } catch (Throwable error) {
+            HostMenuInjector.log("评论面板排期回调异常 ← " + error);
+            return;
+        }
+        injectNow(panel, null);
+    }
+
+    /**
+     * 真正注入：从候选池里挑一个图标搭的模板，走原来的克隆 + 注册链路。
+     *
+     * @param deferNote 非 null 表示没能排期、退回「立刻注入」，只用于诊断
+     */
+    private static void injectNow(Object panel, String deferNote) {
+        Pending pending;
+        try {
+            synchronized (PENDING) {
+                pending = PENDING.remove(panel);
+            }
+        } catch (Throwable error) {
+            HostMenuInjector.log("评论面板候选池读取异常 ← " + error);
+            return;
+        }
+        if (pending == null || pending.candidates.isEmpty()) {
+            return;
+        }
+        List<Candidate> candidates = pending.candidates;
+        Candidate fallback = candidates.get(0);
+
+        Candidate chosen = fallback;
+        String reason;
+        try {
+            TemplateChoice choice = pickTemplate(candidates);
+            chosen = choice.candidate;
+            reason = choice.reason;
+        } catch (Throwable error) {
+            chosen = fallback;
+            reason = "挑模板失败，退回第一项 ← " + error;
+        }
+        HostMenuInjector.log("评论面板选模板：标题=「" + titleOrUnknown(chosen)
+                + "」 类=" + chosen.item.getClass().getName()
+                + " 槽位=" + chosen.key
+                + " 理由=" + reason
+                + " 候选=" + candidates.size() + " 项"
+                + (deferNote == null ? "" : "（" + deferNote + "）"));
+
+        Object comment;
         CommentHook.Media media;
         try {
+            comment = resolveComment(chosen.item);
+            if (comment == null) {
+                comment = resolveComment(fallback.item);
+            }
+            if (comment == null) {
+                logOnce("评论面板未注入：候选模板里都拿不到评论对象（模板="
+                        + chosen.item.getClass().getName() + "）");
+                return;
+            }
             media = CommentHook.mediaOf(comment);
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板未注入：探测媒体失败 ← " + error);
@@ -251,20 +411,176 @@ final class CommentItemEntry {
         PROCESSED.put(panel, Boolean.TRUE);
 
         int added = 0;
-        if (media.hasImages()) {
-            added += injectOne(panel, key, template, true) ? 1 : 0;
+        if (media.hasImages() && injectWithFallback(panel, chosen, fallback, true)) {
+            added++;
         }
-        if (media.hasAudio()) {
-            added += injectOne(panel, key, template, false) ? 1 : 0;
+        if (media.hasAudio() && injectWithFallback(panel, chosen, fallback, false)) {
+            added++;
         }
         HostMenuInjector.log("评论面板注入" + (added > 0 ? "成功" : "失败")
-                + "：模板=" + template.getClass().getName()
-                + " 槽位=" + key
+                + "：模板=" + chosen.item.getClass().getName()
+                + " 槽位=" + chosen.key
                 + " 加了 " + added + " 项"
                 + " 图片=" + media.imageCandidates.size()
                 + " 语音=" + media.audioCandidates.size()
                 + " 评论=" + comment.getClass().getName());
     }
+
+    /** 先用挑中的模板；克隆/注册失败就退回第一项（保底，行为不比原来差）。 */
+    private static boolean injectWithFallback(
+            Object panel, Candidate chosen, Candidate fallback, boolean images
+    ) {
+        try {
+            if (injectOne(panel, chosen.key, chosen.item, images)) {
+                return true;
+            }
+        } catch (Throwable error) {
+            HostMenuInjector.log("评论面板注入异常（首选模板）← " + error);
+        }
+        if (fallback == null || fallback.item == chosen.item) {
+            return false;
+        }
+        HostMenuInjector.log("评论面板注入：首选模板不可用，退回第一项「"
+                + titleOrUnknown(fallback) + "」");
+        try {
+            return injectOne(panel, fallback.key, fallback.item, images);
+        } catch (Throwable error) {
+            HostMenuInjector.log("评论面板注入异常（退回第一项）← " + error);
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------- 挑模板
+
+    private static final class TemplateChoice {
+        final Candidate candidate;
+        final String reason;
+
+        TemplateChoice(Candidate candidate, String reason) {
+            this.candidate = candidate;
+            this.reason = reason;
+        }
+    }
+
+    /**
+     * 挑模板：标题含「下载/保存/相册」优先，其次「图片/收藏」，都没有就退回第一项。
+     * 同分取先注册的那个（严格大于才替换）。
+     */
+    private static TemplateChoice pickTemplate(List<Candidate> candidates) {
+        Candidate best = null;
+        int bestScore = 0;
+        String bestWord = null;
+        for (Candidate candidate : candidates) {
+            String title = candidate.title;
+            if (title == null || title.isEmpty()) {
+                continue;
+            }
+            if (!renders(candidate.item)) {
+                // 宿主自己都不渲染这一项（ChannelModel.g 是渲染开关），拿它当模板会连累我们
+                continue;
+            }
+            int score = scoreOf(title);
+            if (score > bestScore) {
+                bestScore = score;
+                best = candidate;
+                bestWord = matchedWord(title, score);
+                if (score >= 2) {
+                    break;
+                }
+            }
+        }
+        if (best != null) {
+            return new TemplateChoice(best, "标题含「" + bestWord + "」，图标最搭");
+        }
+        return new TemplateChoice(candidates.get(0), "候选里没有图标搭的项，退回第一项");
+    }
+
+    private static int scoreOf(String title) {
+        for (String word : HINTS_DOWNLOAD) {
+            if (title.contains(word)) {
+                return 2;
+            }
+        }
+        for (String word : HINTS_IMAGE) {
+            if (title.contains(word)) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    private static String matchedWord(String title, int score) {
+        String[] words = score >= 2 ? HINTS_DOWNLOAD : HINTS_IMAGE;
+        for (String word : words) {
+            if (title.contains(word)) {
+                return word;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 这一项宿主会不会渲染：读 ChannelModel 的 boolean 字段 g（渲染开关）。
+     *
+     * <p>优先读 {@code channelModelClass} 上声明的那个 —— 子类里同名字段含义可能完全不同，
+     * 误读会把好模板排除掉。读不到就当会渲染（宁可少一层保险，也不误杀候选）。
+     */
+    private static boolean renders(Object item) {
+        try {
+            Field base = channelModelClass == null ? null
+                    : channelModelClass.getDeclaredField("g");
+            if (base != null && base.getType() == boolean.class) {
+                base.setAccessible(true);
+                return base.getBoolean(item);
+            }
+        } catch (Throwable ignored) {
+            // 基类上没有这个字段：往下按继承链找
+        }
+        try {
+            for (Class<?> type = item.getClass(); type != null && type != Object.class;
+                    type = type.getSuperclass()) {
+                for (Field field : type.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())
+                            || field.getType() != boolean.class
+                            || !"g".equals(field.getName())) {
+                        continue;
+                    }
+                    field.setAccessible(true);
+                    return field.getBoolean(item);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 读不到就按「会渲染」处理，不因此排除候选
+        }
+        return true;
+    }
+
+    /** 读宿主项的标题（getTitle）。读不到返回 null —— 只影响挑选，不影响注入。 */
+    private static String hostTitle(Object item) {
+        try {
+            Method getter = HostMenuInjector.methodInHierarchy(
+                    item.getClass(), "getTitle", new Class<?>[0]);
+            if (getter == null || Modifier.isStatic(getter.getModifiers())
+                    || !CharSequence.class.isAssignableFrom(getter.getReturnType())) {
+                return null;
+            }
+            getter.setAccessible(true);
+            Object value = getter.invoke(item);
+            return value == null ? null : value.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String titleOrUnknown(Candidate candidate) {
+        String title = candidate.title;
+        return title == null || title.isEmpty() ? "读不到标题" : clip(title);
+    }
+
+    private static String clip(String text) {
+        return text.length() <= MAX_TITLE_LOG ? text : text.substring(0, MAX_TITLE_LOG) + "…";
+    }
+
 
     private static boolean injectOne(
             Object panel, Object key, Object template, boolean images
@@ -273,7 +589,7 @@ final class CommentItemEntry {
         if (ours == null) {
             return false;
         }
-        remember(ours, images);
+        remember(ours, template, images);
         installHooks(template);
         try {
             addMethod.setAccessible(true);
@@ -440,7 +756,9 @@ final class CommentItemEntry {
                             if (value != NOT_HANDLED) {
                                 return value;
                             }
-                            return delegate(method, template, chain.getArgs());
+                            // 模板按**实例**取：这个方法只会被 hook 一次（HOOKED 去重），
+                            // 闭包里那个模板是第一次注入时的，早就过期了。
+                            return delegate(method, templateOf(self, template), chain.getArgs());
                         } catch (Throwable error) {
                             HostMenuInjector.log("评论面板入口代理异常 " + method.getName()
                                     + " ← " + error);
@@ -692,14 +1010,26 @@ final class CommentItemEntry {
 
     // ---------------------------------------------------------------- 身份登记
 
-    private static void remember(Object ours, boolean images) {
+    private static void remember(Object ours, Object template, boolean images) {
         synchronized (OURS) {
             pruneTracked();
             if (OURS.size() >= MAX_TRACKED) {
                 OURS.remove(0);
             }
-            OURS.add(new Entry(ours, images));
+            OURS.add(new Entry(ours, template, images));
         }
+    }
+
+    /** 这一项克隆自哪个模板实例；拿不到就退回 hook 时捕获的那个。 */
+    private static Object templateOf(Object self, Object captured) {
+        Entry entry = entryOf(self);
+        if (entry != null) {
+            Object template = entry.template.get();
+            if (template != null) {
+                return template;
+            }
+        }
+        return captured;
     }
 
     private static Entry entryOf(Object candidate) {
