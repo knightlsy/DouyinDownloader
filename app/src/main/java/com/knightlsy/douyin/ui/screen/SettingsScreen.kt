@@ -219,6 +219,10 @@ fun SettingsScreen(
             var commentDownload by remember {
                 mutableStateOf(FilterPreferences.DEFAULT_COMMENT_DOWNLOAD)
             }
+            // 暂停提示：ImmersiveUi 在首次确认用户暂停时弹一次使用提示（默认开）
+            var pauseHintEnabled by remember {
+                mutableStateOf(FilterPreferences.DEFAULT_PAUSE_HINT_ENABLED)
+            }
             var videoQuality by remember { mutableStateOf(FilterPreferences.DEFAULT_VIDEO_QUALITY) }
             var qualityDialogOpen by remember { mutableStateOf(false) }
             // 续火花：独立偏好组（spark），只读它自己的总开关键。
@@ -244,6 +248,7 @@ fun SettingsScreen(
                     val dtc = prefs?.let { FilterPreferences.readDoubleTapComments(it) }
                     val hfc = prefs?.let { FilterPreferences.readHideFluxComponents(it) }
                     val cdl = prefs?.let { FilterPreferences.readCommentDownload(it) }
+                    val ph = prefs?.let { FilterPreferences.readPauseHintEnabled(it) }
                     val vq = prefs?.let { FilterPreferences.readVideoQuality(it) }
                     // 续火花在另一组远程偏好里，和 content_filter 不共用
                     val sparkPrefs = XposedServiceBridge.prefs(SparkPreferences.NAME)
@@ -267,6 +272,7 @@ fun SettingsScreen(
                             dtc?.let { doubleTapComments = it }
                             hfc?.let { hideFluxComponents = it }
                             cdl?.let { commentDownload = it }
+                            ph?.let { pauseHintEnabled = it }
                             vq?.let { videoQuality = it }
                         }
                         // 独立于 moduleEnabled：spark 组读不到只影响它自己那一行
@@ -576,6 +582,19 @@ fun SettingsScreen(
                                 FilterPreferences.KEY_COMMENT_DOWNLOAD,
                                 enabled,
                             )
+                        },
+                    )
+                    RowDivider()
+                    // 暂停提示：ImmersiveUi 首次确认用户暂停时弹一次 Toast，告诉用户
+                    // 下载入口在分享面板底部。默认开；关掉后暂停不再弹提示。
+                    SettingsSwitchRow(
+                        title = "暂停时显示使用提示",
+                        description = "关闭后暂停视频不再弹提示",
+                        checked = pauseHintEnabled,
+                        enabled = bridgeConnected,
+                        onChange = { enabled ->
+                            pauseHintEnabled = enabled
+                            writeModulePref(FilterPreferences.KEY_PAUSE_HINT_ENABLED, enabled)
                         },
                     )
                     RowDivider()

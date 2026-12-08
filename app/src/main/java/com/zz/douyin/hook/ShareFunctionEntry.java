@@ -284,12 +284,23 @@ final class ShareFunctionEntry {
             return;
         }
 
+        /* 插到第 0 位，让「下载」排在面板最前面。
+         *
+         * 用户反馈排在最后一项不好找（底部那排可能有 15 项，得往右滑）。
+         * 宿主对这个 List 只做渲染，顺序由数据决定，所以插头部是安全的。
+         */
         try {
-            list.add(wrapper);
-        } catch (Throwable error) {
-            HostMenuInjector.log("setData：往宿主 List 里 add 失败（"
-                    + listClass + "）← " + error);
-            return;
+            list.add(0, wrapper);
+        } catch (Throwable unsupported) {
+            // 少数 List 实现不支持按下标插入，退回追加
+            try {
+                list.add(wrapper);
+                HostMenuInjector.log("setData：宿主 List 不支持按下标插入，已改为追加到末尾");
+            } catch (Throwable error) {
+                HostMenuInjector.log("setData：往宿主 List 里 add 失败（"
+                        + listClass + "）← " + error);
+                return;
+            }
         }
 
         Integer viewType = viewTypeOf(adapter, list.size() - 1);

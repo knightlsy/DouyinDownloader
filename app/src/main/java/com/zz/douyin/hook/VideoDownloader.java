@@ -3,6 +3,7 @@ package com.zz.douyin.hook;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -62,7 +63,8 @@ final class VideoDownloader {
     });
     private static final Set<String> ACTIVE =
             Collections.synchronizedSet(new HashSet<>());
-    private static AlertDialog chooser;
+    /** 当前打开的下载选项弹窗（玻璃弹窗或降级的 AlertDialog）。 */
+    private static Dialog chooser;
 
     private VideoDownloader() {
     }
@@ -100,29 +102,63 @@ final class VideoDownloader {
         }
 
         dismissChooser();
+        String title = photo ? "下载当前图文" : "下载当前内容";
+        // 优先走苹果风毛玻璃弹窗；构造/模糊任何一步失败都退回原来的 AlertDialog，
+        // 跑在抖音进程里，绝不能因为外观把下载入口弄没了。
+        Dialog glass = null;
+        try {
+            glass = GlassChooser.show(activity, title, labels, which ->
+                    onKindPicked(activity, snapshot, refresher, kinds, images, which));
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "glass chooser unavailable, fallback to AlertDialog", error);
+        }
+        if (glass != null) {
+            chooser = glass;
+            chooser.setOnDismissListener(dialog -> { if (chooser == dialog) chooser = null; });
+            return;
+        }
+
         chooser = new AlertDialog.Builder(activity)
-                .setTitle(photo ? "下载当前图文" : "下载当前内容")
+                .setTitle(title)
                 .setItems(labels.toArray(new String[0]), (dialog, which) -> {
-                    Kind kind = kinds.get(which);
-                    if (kind == Kind.IMAGE && images > 1) {
-                        // 多于一张先让用户勾选：图文动辄十几张，
-                        // 全下之后还得回相册删掉不要的
-                        dialog.dismiss();
-                        ImagePickerDialog.show(
-                                activity,
-                                snapshot.imageUrls(),
-                                picked -> download(
-                                        activity, snapshot, Kind.IMAGE, refresher, picked
-                                )
-                        );
-                    } else {
-                        download(activity, snapshot, kind, refresher, null);
-                    }
+                    // 与玻璃弹窗一致：先收起自己再走下载/选图逻辑
+                    // （AlertDialog 虽然点完会自动 dismiss，但那是在回调返回之后，
+                    //   会把选图弹窗压在还没收起的自己下面）
+                    dialog.dismiss();
+                    onKindPicked(activity, snapshot, refresher, kinds, images, which);
                 })
                 .setNegativeButton("取消", null)
                 .create();
         chooser.setOnDismissListener(dialog -> { if (chooser == dialog) chooser = null; });
         chooser.show();
+    }
+
+    /**
+     * 选中某一项后的分支。玻璃弹窗与降级的 AlertDialog 共用同一份，
+     * 保证「点哪一项走哪条下载逻辑」在任何外观下都一样。
+     */
+    private static void onKindPicked(
+            Activity activity,
+            FeedContentTracker.Snapshot snapshot,
+            SnapshotSupplier refresher,
+            List<Kind> kinds,
+            int images,
+            int which
+    ) {
+        Kind kind = kinds.get(which);
+        if (kind == Kind.IMAGE && images > 1) {
+            // 多于一张先让用户勾选：图文动辄十几张，
+            // 全下之后还得回相册删掉不要的
+            ImagePickerDialog.show(
+                    activity,
+                    snapshot.imageUrls(),
+                    picked -> download(
+                            activity, snapshot, Kind.IMAGE, refresher, picked
+                    )
+            );
+        } else {
+            download(activity, snapshot, kind, refresher, null);
+        }
     }
 
     static void dismissChooser() {

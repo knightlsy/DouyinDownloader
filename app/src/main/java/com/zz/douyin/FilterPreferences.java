@@ -69,6 +69,17 @@ public final class FilterPreferences {
      */
     public static final String KEY_COMMENT_DOWNLOAD = "comment_download";
 
+    /*
+     * 暂停视频时的一次性使用提示（ImmersiveUi.maybeShowPauseHint）。
+     *
+     * 放 content_filter 这一组的原因和 KEY_LOG_ENABLED 一样：hook 跑在抖音进程，
+     * 只能读远程偏好，App 私有偏好读不到。
+     *
+     * 默认 true：提示只在进程内弹一次，关掉它的用户必须是自己主动关的，
+     * 不能因为「拿不到偏好」就静默不弹（读不到 ≠ 用户关掉）。
+     */
+    public static final String KEY_PAUSE_HINT_ENABLED = "pause_hint_enabled";
+
     /** 清晰度选项：跟随抖音自动调整。 */
     public static final String QUALITY_AUTO = "auto";
     /** 清晰度选项：始终选择可用档位中最高的。 */
@@ -93,6 +104,9 @@ public final class FilterPreferences {
 
     /** 评论区媒体下载：新功能默认关，愿意用的人自己开。 */
     public static final boolean DEFAULT_COMMENT_DOWNLOAD = false;
+
+    /** 暂停提示：默认开，行为与「读不到偏好」时的容错一致（null → true）。 */
+    public static final boolean DEFAULT_PAUSE_HINT_ENABLED = true;
 
     private FilterPreferences() {
     }
@@ -188,6 +202,22 @@ public final class FilterPreferences {
                 && preferences.getBoolean(
                 KEY_COMMENT_DOWNLOAD,
                 DEFAULT_COMMENT_DOWNLOAD
+        );
+    }
+
+    /**
+     * 暂停提示开关。
+     *
+     * preferences == null 时返回 true —— 照抄 readModuleEnabled / readImmersiveEnabled
+     * 的容错：onPackageReady 阶段远程偏好可能整个拿不到（safeRemotePrefs 失败即 null），
+     * 那时既不能误关（用户没关过）也不能误开一个用户明确关掉的功能，而这一项的
+     * 默认值本来就是 true，所以「读不到」按默认走。
+     */
+    public static boolean readPauseHintEnabled(SharedPreferences preferences) {
+        return preferences == null
+                || preferences.getBoolean(
+                KEY_PAUSE_HINT_ENABLED,
+                DEFAULT_PAUSE_HINT_ENABLED
         );
     }
 

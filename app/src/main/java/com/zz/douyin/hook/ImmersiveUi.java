@@ -2,25 +2,19 @@ package com.zz.douyin.hook;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
-import android.graphics.Color;
 import android.graphics.Rect;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
-import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
-import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.RelativeLayout;
-import android.widget.TextView;
 import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
@@ -78,11 +72,12 @@ final class ImmersiveUi {
     private static volatile boolean moduleEnabled = true;
     private static volatile boolean blockDoubleTap;
     private static volatile boolean immersiveEnabled = true;
-    // 首次使用引导：两个标志各只允许弹一次 Toast，避免每次暂停都骚扰用户。
+    // 首次使用引导：只允许弹一次 Toast，避免每次暂停都骚扰用户。
     // 只在进程内记一次（不写 SharedPreferences：抖音进程对模块偏好是只读桥接，
     // 写回去会引入跨进程写风险，静态标志已满足「首次提示」语义）。
-    private static volatile boolean downloadHintShown;
-    private static volatile boolean landscapeHintShown;
+    private static volatile boolean pauseHintShown;
+    /** 暂停提示开关（content_filter 组的 pause_hint_enabled），默认 true。 */
+    private static volatile boolean pauseHintEnabled = true;
     private static SharedPreferences immersivePreferences;
     private static final SharedPreferences.OnSharedPreferenceChangeListener
             PREFERENCE_LISTENER = (preferences, key) -> {
@@ -108,8 +103,6 @@ final class ImmersiveUi {
     private static String touchDownObservedAid;
     private static Object touchDownEngine;
     private static int touchDownEngineState;
-    private static WeakReference<TextView> downloadButton =
-            new WeakReference<>(null);
     private static long lastHandledTouchDownTime;
     private static long contentCheckNotBefore;
     private static long contentCheckUntil;
@@ -317,6 +310,8 @@ final class ImmersiveUi {
         showDanmaku = com.zz.douyin.FilterPreferences.readShowDanmaku(preferences);
         openCommentsOnDoubleTap =
                 com.zz.douyin.FilterPreferences.readDoubleTapComments(preferences);
+        pauseHintEnabled =
+                com.zz.douyin.FilterPreferences.readPauseHintEnabled(preferences);
         MAIN.post(() -> {
             if (changed) {
                 touchGestureToken++;
@@ -327,7 +322,6 @@ final class ImmersiveUi {
                 Log.i(DouyinModule.TAG, "module enabled=" + moduleEnabled);
             }
             if (!moduleEnabled) {
-                removeDownloadButton();
                 VideoDownloader.dismissChooser();
                 // 选图 Dialog 之前没人收：它持有 Activity，用户选图时按返回/切后台
                 // 就留下一个 leaked window 和一份吊住的 Activity 引用
@@ -364,7 +358,6 @@ final class ImmersiveUi {
         MAIN.post(() -> {
             Activity current = active.get();
             if (current == activity) {
-                removeDownloadButton();
                 VideoDownloader.dismissChooser();
                 restoreAll(current);
                 active.clear();
@@ -516,7 +509,6 @@ final class ImmersiveUi {
                 return;
             }
             if (PlaybackState.confirmUserPlaying(resumeIntentEngine)) {
-                removeDownloadButton();
                 scheduleScan(0L);
                 return;
             }
@@ -563,7 +555,7 @@ final class ImmersiveUi {
                     );
             if (confirmedPause) {
                 restoreAll(activity, decor);
-                showDownloadButton(activity, decor);
+                maybeShowPauseHint(activity);
                 return;
             }
             if (attemptsLeft > 1) {
@@ -622,7 +614,6 @@ final class ImmersiveUi {
                 return;
             }
             if (playing) {
-                removeDownloadButton();
                 scheduleScan(0L);
             } else {
                 long token = PlaybackState.generation();
@@ -632,7 +623,7 @@ final class ImmersiveUi {
                         Activity currentActivity = activeActivity();
                         View currentDecor = activeDecor(currentActivity);
                         restoreAll(currentActivity, currentDecor);
-                        showDownloadButton(currentActivity, currentDecor);
+                        maybeShowPauseHint(currentActivity);
                     }
                 }, 720L);
             }
@@ -682,7 +673,6 @@ final class ImmersiveUi {
         Activity activity = activeActivity();
         View decor = activeDecor(activity);
         if (!moduleEnabled) {
-            removeDownloadButton();
             restoreAll(activity, decor);
             scheduleScan(500L);
             return;
@@ -696,10 +686,7 @@ final class ImmersiveUi {
         }
         if (isLandscapeFeed(activity)) {
             // Leave the landscape long-video page completely native.
-            removeDownloadButton();
             restoreAll(activity, decor);
-            // 横屏页没有下载按钮：只提示一次，说明回到竖屏暂停即可用。
-            maybeShowLandscapeHint(activity);
             scheduleScan(300L);
             return;
         }
@@ -729,12 +716,10 @@ final class ImmersiveUi {
 
         if (!keepUiHidden) {
             restoreAll(activity, decor);
-            showDownloadButton(activity, decor);
             scheduleScan(SCAN_INTERVAL_MS);
             return;
         }
 
-        removeDownloadButton();
         if (commentsOpenedAt > 0L) {
             long openedFor = SystemClock.uptimeMillis() - commentsOpenedAt;
             boolean opening = openedFor < 1_200L;
@@ -863,114 +848,19 @@ final class ImmersiveUi {
     }
 
     /**
-     * 普通视频要「暂停」后才出现下载按钮；图文没有暂停状态（只有背景音乐），
-     * 识别为图文并恢复完整界面时就允许保存图片。
+     * 首次使用引导：第一次确认用户暂停时，提示下载入口在哪（分享面板底部的「下载」）。
+     *
+     * <p>只弹一次；pause_hint_enabled 关掉时不弹，且**不消耗**这一次机会 ——
+     * 用户之后重新打开开关仍能看得到提示。读不到偏好时按默认（开）处理，
+     * 见 {@link com.zz.douyin.FilterPreferences#readPauseHintEnabled}。
      */
-    private static boolean canDownload() {
-        return PlaybackState.isContentAvailable()
-                && (PlaybackState.isUserPaused() || PlaybackState.isPhotoContent());
-    }
-
-    private static void showDownloadButton(Activity activity, View decor) {
-        if (!moduleEnabled || activity == null
-                || isLandscapeFeed(activity)
-                || decor == null
-                || !canDownload()
-                // 播放中一律不显示。
-                // 原来这里没有播放态守卫 —— scanOnce 里「!keepUiHidden 就 show」的那个
-                // 条件是「沉浸式是否收起 UI」，跟播放与否无关，于是播放过程中也会把
-                // 按钮拉起来，和 onPlaybackState 里 playing 时的 remove 形成拉锯。
-                // 按钮的语义是「暂停了才能下载」，所以在这里兜住。
-                || PlaybackState.isPlaying()
-                || !(decor instanceof FrameLayout container)) {
-            removeDownloadButton();
+    private static void maybeShowPauseHint(Activity activity) {
+        if (!pauseHintEnabled || pauseHintShown || activity == null) {
             return;
         }
-
-        TextView current = downloadButton.get();
-        if (current != null && current.getParent() == container) {
-            current.setVisibility(View.VISIBLE);
-            current.bringToFront();
-            // 按钮已可见：首次到达这里时给一次使用引导。
-            maybeShowFirstDownloadHint(activity);
-            return;
-        }
-        removeDownloadButton();
-
-        int size = dp(decor, 52);
-        int verticalGap = dp(decor, 10);
-        int rightMargin = dp(decor, 4);
-        TextView button = new TextView(activity);
-        button.setText("↓\n下载");
-        button.setTextColor(Color.WHITE);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        button.setGravity(Gravity.CENTER);
-        button.setIncludeFontPadding(false);
-        button.setContentDescription("下载当前视频、音频或图片");
-        button.setClickable(true);
-        button.setFocusable(true);
-        button.setElevation(dp(decor, 6));
-
-        GradientDrawable background = new GradientDrawable();
-        background.setShape(GradientDrawable.OVAL);
-        background.setColor(0x73000000);
-        background.setStroke(dp(decor, 1), 0x66FFFFFF);
-        button.setBackground(background);
-        button.setOnClickListener(ignored -> {
-            if (!moduleEnabled || !canDownload()) {
-                removeDownloadButton();
-                return;
-            }
-            Activity currentActivity = activeActivity();
-            View currentDecor = activeDecor(currentActivity);
-            FeedContentTracker.Snapshot snapshot =
-                    FeedContentTracker.current(currentDecor);
-            VideoDownloader.chooseDownload(
-                    currentActivity,
-                    snapshot,
-                    () -> FeedContentTracker.current(currentDecor)
-            );
-        });
-
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                size,
-                size,
-                Gravity.TOP | Gravity.END
-        );
-        params.topMargin = resolveDownloadButtonTop(decor, size, verticalGap);
-        params.rightMargin = rightMargin;
-        container.addView(button, params);
-        button.bringToFront();
-        downloadButton = new WeakReference<>(button);
-        // 位置是固定的比例值，不依赖抖音布局，所以不需要延迟重算。
-        // 原来这里 postDelayed(120ms) 重算一次，本意是等布局稳定 ——
-        // 但抖音的布局变更往往更晚，这一次重算照样拿到旧值，反而掩盖了问题。
-        Log.i(DouyinModule.TAG,
-                "pause download button shown: top=" + params.topMargin);
-        // 新建按钮成功挂载：同样是「首次成功 showDownloadButton」的到达点。
-        maybeShowFirstDownloadHint(activity);
-    }
-
-    /**
-     * 首次使用引导：模块生效后第一次让用户看到下载按钮时，提示触发方式
-     * （先暂停）。只弹一次；被 isPlaying() 挡掉的路径不调用本方法。
-     */
-    private static void maybeShowFirstDownloadHint(Activity activity) {
-        if (downloadHintShown || activity == null) {
-            return;
-        }
-        downloadHintShown = true;
+        pauseHintShown = true;
         postHintToast(activity,
-                "抖音下载器：暂停视频后，右侧会出现↓按钮，可下载视频/音频/图片");
-    }
-
-    /** 横屏长视频页没有下载按钮，首次进入时提示一次替代方案。 */
-    private static void maybeShowLandscapeHint(Activity activity) {
-        if (landscapeHintShown || activity == null) {
-            return;
-        }
-        landscapeHintShown = true;
-        postHintToast(activity, "横屏视频不支持下载按钮，竖屏暂停后可用");
+                "抖音下载器：下载入口在分享面板底部的「下载」按钮");
     }
 
     /**
@@ -990,134 +880,6 @@ final class ImmersiveUi {
         } catch (Throwable error) {
             Log.w(DouyinModule.TAG, "hint toast post failed", error);
         }
-    }
-
-    private static void removeDownloadButton() {
-        TextView button = downloadButton.get();
-        if (button != null) {
-            HIDDEN.remove(button);
-            button.setOnClickListener(null);
-            if (button.getParent() instanceof ViewGroup parent) {
-                parent.removeView(button);
-            }
-        }
-        downloadButton.clear();
-    }
-
-    /**
-     * 下载按钮的纵向位置：屏幕高度 30% 处，也就是右侧头像/作者信息的上方。
-     *
-     * 【为什么不再探测抖音自己的右侧栏】
-     * 原来靠 findActiveRightMenuTop / findRightActionTop 去抓
-     * FeedRightScaleView（右侧操作栏）或头像按钮组的实际 top，再把按钮放在它上方。
-     * 问题是**暂停那一刻抖音的布局往往还没稳定**：抓到的常是某一层的中间态
-     * （比如头像自己的 top 或操作栏容器的 top），按钮就被算到了头像上；
-     * 加进容器后只 postDelayed 120ms 重算一次，而抖音的布局变更往往更晚，
-     * 这一次重算仍然拿到旧值 —— 表现就是「错位到头像，必须重新暂停再播放才归位」。
-     *
-     * 暂停时右侧栏的最终位置在各机型上差异不大（都从屏高 35%~42% 起），
-     * 固定 30% 就稳定落在头像上方，而且完全不依赖布局时序。
-     * 上下留 18%~45% 的夹紧，避免极端分辨率下跑到屏幕外。
-     */
-    private static int resolveDownloadButtonTop(View decor, int size, int gap) {
-        int height = decor.getHeight();
-        if (height <= 0) {
-            return 0;
-        }
-        int desired = Math.round(height * 0.30f);
-        int minimum = Math.round(height * 0.18f);
-        int maximum = Math.max(minimum, Math.round(height * 0.45f));
-        return Math.max(minimum, Math.min(maximum, desired));
-    }
-
-    private static int findActiveRightMenuTop(
-            View view,
-            int rootLeft,
-            int rootTop,
-            int rootWidth,
-            int rootHeight
-    ) {
-        int best = Integer.MAX_VALUE;
-        if ("com.ss.android.ugc.aweme.feed.ui.FeedRightScaleView"
-                .equals(view.getClass().getName())
-                && view.isAttachedToWindow()
-                && view.isShown()
-                && view.getAlpha() > 0.1f) {
-            Rect visible = new Rect();
-            if (view.getGlobalVisibleRect(visible)
-                    && visible.centerX() >= rootLeft + Math.round(rootWidth * 0.72f)
-                    && visible.top >= rootTop + Math.round(rootHeight * 0.25f)
-                    && visible.height() >= Math.round(rootHeight * 0.30f)) {
-                best = visible.top;
-            }
-        }
-        if (view instanceof ViewGroup group) {
-            for (int i = 0; i < group.getChildCount(); i++) {
-                best = Math.min(
-                        best,
-                        findActiveRightMenuTop(
-                                group.getChildAt(i),
-                                rootLeft,
-                                rootTop,
-                                rootWidth,
-                                rootHeight
-                        )
-                );
-            }
-        }
-        return best;
-    }
-
-    private static int findRightActionTop(
-            View view,
-            int rootLeft,
-            int rootTop,
-            int rootWidth,
-            int rootHeight
-    ) {
-        int best = Integer.MAX_VALUE;
-        if (view != downloadButton.get()
-                && view.getVisibility() == View.VISIBLE
-                && view.isShown()
-                && view.getAlpha() > 0.1f
-                && (view.isClickable() || view.getContentDescription() != null)) {
-            Rect visible = new Rect();
-            if (view.getGlobalVisibleRect(visible)) {
-                int centerX = visible.centerX();
-                int maxWidth = Math.min(rootWidth / 4, dp(view, 104));
-                int maxHeight = dp(view, 128);
-                if (centerX >= rootLeft + Math.round(rootWidth * 0.78f)
-                        && visible.top >= rootTop + Math.round(rootHeight * 0.30f)
-                        && visible.bottom <= rootTop + Math.round(rootHeight * 0.95f)
-                        && visible.width() > 0
-                        && visible.width() <= maxWidth
-                        && visible.height() > 0
-                        && visible.height() <= maxHeight) {
-                    best = visible.top;
-                }
-            }
-        }
-        if (view instanceof ViewGroup group) {
-            for (int i = 0; i < group.getChildCount(); i++) {
-                best = Math.min(
-                        best,
-                        findRightActionTop(
-                                group.getChildAt(i),
-                                rootLeft,
-                                rootTop,
-                                rootWidth,
-                                rootHeight
-                        )
-                );
-            }
-        }
-        return best;
-    }
-
-    private static int dp(View view, int value) {
-        return Math.round(
-                value * view.getResources().getDisplayMetrics().density
-        );
     }
 
     private static View resolveLargestWindowRoot() {
