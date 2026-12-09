@@ -129,6 +129,14 @@ public final class DouyinModule extends XposedModule {
                 }
         );
         /*
+         * Feed 长按面板的「下载」项。走宿主 Kiwi 模块树，跟评论面板那套完全不同，
+         * 实现在 FeedLongPressPanelEntry 里。找不到宿主类时只记日志，不影响其它子系统。
+         */
+        installSubsystem(
+                "feed long press panel",
+                () -> FeedLongPressPanelEntry.install(this, param.getClassLoader())
+        );
+        /*
          * 续火花。独立偏好组（spark），配置项由 App 侧通过 XposedServiceBridge.prefs("spark") 写入。
          *
          * 这个子系统只在抖音主进程里装：它要 hook Activity.onResume 来判断
