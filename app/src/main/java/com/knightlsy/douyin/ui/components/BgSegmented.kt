@@ -1,7 +1,6 @@
 package com.knightlsy.douyin.ui.components
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -46,16 +45,17 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * 分段滑块统一弹簧：临界阻尼（无过冲）。
+ * 分段滑块主体弹簧：直接用 theme 层 token [BgMotion.segBodySpring]。
  *
- * apple-design §4：默认 UI 临界阻尼，只有动量交互（flick / throw）才给过冲。
- * 切换分段是点击触发、没有动量，故不用 [BgMotion.segBodySpring] 的 0.72 过冲档，
- * 在调用处覆盖为 1f（theme 层修正工厂默认后可换回 token）。
+ * 改前：调用处用 liquidSpring 裸参数覆盖 dampingRatio = 1f —— 那是因为 theme
+ * 层工厂默认还是 0.72 过冲档时的补丁。现在 segBodySpring 已修正为临界阻尼
+ * （apple-design §4：点选无动量，默认不过冲），本地覆盖就是重复 token 的工作，
+ * 换回 token，改手感只动 BgMotion 一处。
+ *
+ * 可打断性（apple-design §3）：滑块位移走 Animatable.animateTo —— 它恒从
+ * 当前「展示值」起算并保留当前速度，快速连点重定向时不会刹停归零，无需额外处理。
  */
-private val SegMoveSpec = BgMotion.liquidSpring<Float>(
-    dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMediumLow,
-)
+private val SegMoveSpec = BgMotion.segBodySpring<Float>()
 
 /**
  * 带拖尾滑块的段控件（规范 ①：拖尾型液体）。

@@ -1,10 +1,10 @@
 package com.knightlsy.douyin.ui.components
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -52,6 +52,7 @@ import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 
 /* ═══════════════════════════════════════════════════════
    细线
@@ -118,17 +119,15 @@ fun BgProgressLine(
    ═══════════════════════════════════════════════════════ */
 
 /**
- * 勾选框的临界阻尼弹簧（apple-design §4：勾选是点击触发、没有动量，默认不过冲）。
- * theme 层 checkSpring 默认 0.50 过冲档修正前，在调用处覆盖为 1f。
+ * 勾选框弹簧：直接用 theme 层 token [BgMotion.checkSpring]。
+ *
+ * 改前：调用处用 liquidSpring 裸参数覆盖 dampingRatio = 1f —— theme 层
+ * checkSpring 默认还是 0.50 强弹档时的补丁。现在工厂已修正为临界阻尼
+ * （apple-design §4：勾选是点击触发、没有动量，强弹过冲属于装饰性弹跳），
+ * 本地覆盖换成 token，改手感只动 BgMotion 一处。
  */
-private val CheckCornerSpec = BgMotion.liquidSpring<Dp>(
-    dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMedium,
-)
-private val CheckScaleSpec = BgMotion.liquidSpring<Float>(
-    dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMedium,
-)
+private val CheckCornerSpec = BgMotion.checkSpring<Dp>()
+private val CheckScaleSpec = BgMotion.checkSpring<Float>()
 
 /**
  * 方角勾选框（选中时方→圆）。
@@ -137,8 +136,10 @@ private val CheckScaleSpec = BgMotion.liquidSpring<Float>(
  * 但外层用 44dp 的透明触摸区包住 —— 视觉不变，可点面积达标。
  *
  * 动效（规范 ⑤）：圆角 9dp→50%（方形变圆）、背景 透明→强调绿、
- * 勾号 scale(0)→scale(1)，全部临界阻尼（apple-design §4：点击无动量，
- * 过冲属于装饰性弹跳；theme 层修正 checkSpring 默认档前的调用处覆盖）。
+ * 勾号 scale(0)→scale(1)。形变（圆角/勾号缩放）走临界阻尼 spring
+ * （apple-design §4：点击无动量，过冲属于装饰性弹跳），弹簧参数取自
+ * theme 层 token [BgMotion.checkSpring]；reduced-motion 时形变 snapTo
+ * 终值（§14），颜色过渡保留 tween（非位移，§14 允许）。
  *
  * 按下反馈走 [Modifier.pressable]（pointer-down 即缩放，不裸 clickable）。
  *
@@ -153,17 +154,30 @@ fun BgCheckBox(
     onToggle: () -> Unit,
 ) {
     val c = LocalBgColors.current
+    val reduced = rememberReducedMotion()
     // 圆角：规范写「9dp → 50%」。17dp 的框上 9dp 圆角正好被钳到一半尺寸
     // （即 50% 圆），所以选中目标取 9dp、非选中保持现行方角 r1，视觉即「方形变圆」
+    //
+    // reduced-motion（apple-design §14）：改前无论系统设置如何圆角都走 spring
+    // 过渡 —— 方→圆是形变（位移类），reduced 时必须直达终值，不能只缩短时长。
+    // 这里改用 snap()：一步到位；底色/描边的颜色过渡保留（非位移，§14 允许）。
     val corner by animateDpAsState(
         targetValue = if (checked) BgMotion.CHECK_CORNER_ROUND else BgRadius.r1,
-        animationSpec = CheckCornerSpec,
+        animationSpec = if (reduced) snap<Dp>() else CheckCornerSpec,
         label = "bgCheckCorner",
     )
     // 勾号 scale(0)→scale(1)。remember 捕获初值：首帧已选中的不播「弹出」
+    //
+    // reduced-motion（apple-design §14）：改前勾号缩放没有适配 —— scale 是
+    // 形变，系统「移除动画」开启时必须 snapTo 终值，不能 animateTo。
     val checkScale = remember { Animatable(if (checked) 1f else 0f) }
-    LaunchedEffect(checked) {
-        checkScale.animateTo(if (checked) 1f else 0f, CheckScaleSpec)
+    LaunchedEffect(checked, reduced) {
+        val target = if (checked) 1f else 0f
+        if (reduced) {
+            checkScale.snapTo(target)
+        } else {
+            checkScale.animateTo(target, CheckScaleSpec)
+        }
     }
     // 颜色补间走 CHECK_MS，和形变同步起落，避免「形状到了颜色还没到」的生硬切换。
     // 选中底色按色彩语义用强调绿（选中），不再借用主 CTA 的橙 —— 一色一义
@@ -287,9 +301,17 @@ fun BgPrimaryButton(
         label = "primaryShadow",
     )
     // 高光扫过：每次按下从 0 跑到 1，一次性动画（省电，也不干扰阅读）
+    //
+    // reduced-motion（apple-design §14）：改前系统「移除动画」开启时扫过照播
+    // —— 它是纯装饰的空间位移，reduced 时应直接跳过而不是缩短时长。
+    // snapTo(1f) 即终值：draw 阶段只在 0 < f < 1 时画高光，等于整个不画。
     val sweep = remember { Animatable(0f) }
-    LaunchedEffect(pressed) {
-        if (pressed) {
+    val reduced = rememberReducedMotion()
+    LaunchedEffect(pressed, reduced) {
+        if (!pressed) return@LaunchedEffect
+        if (reduced) {
+            sweep.snapTo(1f)
+        } else {
             sweep.snapTo(0f)
             sweep.animateTo(1f, BgMotion.highlightSweepSpec())
         }

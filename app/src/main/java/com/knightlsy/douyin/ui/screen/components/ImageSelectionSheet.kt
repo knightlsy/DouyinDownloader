@@ -2,6 +2,7 @@ package com.knightlsy.douyin.ui.screen.components
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -35,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -54,8 +56,10 @@ import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
+import com.knightlsy.douyin.ui.theme.REDUCED_MOTION_MS
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /** 下拉关闭的位移阈值：拖过这段距离松手，投影落点已经越过「关」的锚点。 */
@@ -66,6 +70,12 @@ private val DragDismissVelocity = 800.dp
 
 /** §6 惯性投影的衰减率 —— Apple 设计流体界面示例代码里的 decelerationRate ≈ 0.998。 */
 private const val DragProjectionDecay = 0.998f
+
+/**
+ * §12 materialize 的缩放起点：0.96 → 1.0 的极小形变，让浮层读作「一层材质到达」
+ * 而不是一次透明度变化。区间收在 0.94〜1.0 内，再小就是浮夸。
+ */
+private const val MaterializeScaleFrom = 0.96f
 
 /**
  * 图集下载前的选图浮层。
@@ -110,6 +120,43 @@ fun ImageSelectionSheet(
     val dragY = remember { Animatable(0f) }
     var panelHeightPx by remember { mutableStateOf(1f) }
 
+    // ── 浮层进出场（apple-design §12 materialize + §7 空间一致性 + §14 reduced-motion）──
+    // 原来浮层没有任何进出场动画：Dialog 一弹出来面板就硬切在屏上，关掉又是硬切消失。
+    // 现在补一对「materialize」：scale 0.96→1.0（spring，§3 可打断）+ 透明度
+    // tween(BgMotion.ENTER_MS)，transformOrigin 锚在底边（§7：面板从底部弹出，
+    // 就从底边长出来；退出反向缩回底边，弹出从哪来就回哪去）。
+    // 两个值都走 graphicsLayer 在 draw 阶段读（见下方 modifier），动画期间不重组。
+    // §14 reduced-motion：去掉 scale，只留 ≤80ms 的透明度。
+    val sheetAlpha = remember { Animatable(0f) }
+    val sheetScale = remember { Animatable(MaterializeScaleFrom) }
+    var closing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) {
+            sheetScale.snapTo(1f)
+            sheetAlpha.animateTo(1f, tween(REDUCED_MOTION_MS))
+        } else {
+            launch { sheetScale.animateTo(1f, BgMotion.liquidSpring()) }
+            sheetAlpha.animateTo(1f, tween(BgMotion.ENTER_MS))
+        }
+    }
+
+    // 关闭走与进场同一条路（§7）：反向 materialize，播完再摘除组合。
+    // closing 防重入 —— 退场进行中再点遮罩/取消不允许重启动画。
+    fun dismissAnimated(after: () -> Unit = onDismiss) {
+        if (closing) return
+        closing = true
+        scope.launch {
+            if (reducedMotion) {
+                sheetAlpha.animateTo(0f, tween(REDUCED_MOTION_MS))
+            } else {
+                launch { sheetScale.animateTo(MaterializeScaleFrom, BgMotion.liquidSpring()) }
+                sheetAlpha.animateTo(0f, tween(BgMotion.EXIT_MS))
+            }
+            after()
+        }
+    }
+
     suspend fun settleDrag(velocity: Float) {
         // §6 惯性投影：project(v) = (v/1000) · d/(1-d)，取投影落点最近的锚点
         val projected = dragY.value +
@@ -121,12 +168,17 @@ fun ImageSelectionSheet(
                 dragY.snapTo(panelHeightPx)
                 onDismiss()
             } else {
-                // 带着松手速度滑出屏幕（速度交接，无接缝），动画结束再摘除组合
-                dragY.animateTo(
-                    panelHeightPx + 200f,
-                    BgMotion.liquidSpring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
-                    initialVelocity = velocity,
-                )
+                // §7：拖拽关闭走它自己的路径 —— 面板带着松手速度滑出屏幕（§5 速度交接，
+                // 无接缝），遮罩与面板同步淡出（sheetAlpha 喂给外层 graphicsLayer），
+                // 两组动画并发跑完再摘除组合，避免遮罩「啪」地消失。
+                coroutineScope {
+                    launch { sheetAlpha.animateTo(0f, tween(BgMotion.EXIT_MS)) }
+                    dragY.animateTo(
+                        panelHeightPx + 200f,
+                        BgMotion.liquidSpring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium),
+                        initialVelocity = velocity,
+                    )
+                }
                 onDismiss()
             }
         } else {
@@ -178,10 +230,14 @@ fun ImageSelectionSheet(
         Box(
             Modifier
                 .fillMaxSize()
+                // 遮罩和面板一起淡入淡出（§12）：alpha 挂在最外层、draw 阶段读值，
+                // 动画期间不重组；scale 不能放这里 —— 整屏缩放会露边，只缩面板。
+                .graphicsLayer { alpha = sheetAlpha.value }
                 .background(Color.Black.copy(alpha = 0.5f))
                 // 全屏遮罩不能用 pressable 的默认缩放（整屏缩放会露边），
                 // pressedScale = 1f 只保留「去掉 ripple、点击在 down 时接管」的语义。
-                .pressable(onClick = onDismiss, pressedScale = 1f),
+                // 关闭走 dismissAnimated：反向 materialize（§7 同路径退场）。
+                .pressable(onClick = { dismissAnimated() }, pressedScale = 1f),
             contentAlignment = Alignment.BottomCenter,
         ) {
             Column(
@@ -189,8 +245,17 @@ fun ImageSelectionSheet(
                     .fillMaxWidth()
                     .fillMaxHeight(0.88f)
                     .onSizeChanged { panelHeightPx = it.height.toFloat().coerceAtLeast(1f) }
-                    // translationY 走 graphicsLayer：拖拽全程 1:1 跟手，不触发 measure/layout
-                    .graphicsLayer { translationY = dragY.value }
+                    // 形变全走 graphicsLayer（draw 阶段读值，动画期间不重组）：
+                    // translationY —— 拖拽全程 1:1 跟手，不触发 measure/layout；
+                    // scaleX/scaleY —— §12 materialize 的 0.96→1.0，transformOrigin
+                    // 锚在底边（§7：面板从底部弹出，就从底边长出来、退场缩回底边）；
+                    // alpha 不在这里 —— 它挂在外层 Box，遮罩和面板一起淡，避免双重透明。
+                    .graphicsLayer {
+                        translationY = dragY.value
+                        scaleX = sheetScale.value
+                        scaleY = sheetScale.value
+                        transformOrigin = TransformOrigin(0.5f, 1f)
+                    }
                     .clip(
                         RoundedCornerShape(
                             topStart = BgRadius.r4,
@@ -314,7 +379,7 @@ fun ImageSelectionSheet(
                             .height(46.dp)
                             // pressable 放在 clip/background 之前：按压缩放把底色一起带上，
                             // 否则只有文字缩、色块不缩，看着像坏了
-                            .pressable(onClick = onDismiss)
+                            .pressable(onClick = { dismissAnimated() })
                             .clip(RoundedCornerShape(BgRadius.r2))
                             .background(c.raise),
                         contentAlignment = Alignment.Center,
@@ -332,7 +397,11 @@ fun ImageSelectionSheet(
                             .pressable(
                                 onClick = {
                                     if (selected.isNotEmpty()) {
-                                        onConfirm(selected.sorted().map { collection.imageUrls[it] })
+                                        // §7：先播退场（反向 materialize）再交回调用方，
+                                        // 让确认的关闭也沿进来的同一条路退出
+                                        dismissAnimated {
+                                            onConfirm(selected.sorted().map { collection.imageUrls[it] })
+                                        }
                                     }
                                 },
                                 enabled = selected.isNotEmpty(),

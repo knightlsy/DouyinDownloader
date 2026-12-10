@@ -6,6 +6,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.snap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
@@ -49,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.BuildConfig
@@ -62,10 +65,13 @@ import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.components.pressFeedbackOnly
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.ui.theme.LocalThemeReveal
+import com.knightlsy.douyin.ui.theme.REDUCED_MOTION_MS
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -1001,10 +1007,23 @@ private fun Disclosure(
     visible: Boolean,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val reduced = rememberReducedMotion()
     AnimatedVisibility(
         visible = visible,
-        enter = expandVertically(animationSpec = tween(260)) + fadeIn(tween(200)),
-        exit = shrinkVertically(animationSpec = tween(220)) + fadeOut(tween(120)),
+        enter = if (reduced) {
+            // §14：系统「移除动画」时去掉位移，只留 ≤80ms 的透明度微过渡
+            fadeIn(tween(REDUCED_MOTION_MS))
+        } else {
+            // §3：用户点开的展开区可反复开关 —— spring 从当前值续接，
+            // 展开中途反向收起不跳变、不重定向速度归零
+            expandVertically(BgMotion.liquidSpring()) + fadeIn(tween(BgMotion.ENTER_MS))
+        },
+        exit = if (reduced) {
+            fadeOut(tween(REDUCED_MOTION_MS))
+        } else {
+            // §7 空间一致性：垂直展开进来，就垂直收起出去，进出同一条路径
+            shrinkVertically(BgMotion.liquidSpring()) + fadeOut(tween(BgMotion.EXIT_MS))
+        },
     ) {
         Column(content = content)
     }
@@ -1204,8 +1223,14 @@ private fun BgSettingSwitch(
     onChange: (Boolean) -> Unit,
 ) {
     val c = LocalBgColors.current
+    val reduced = rememberReducedMotion()
+    // 拨杆是用户点触发的位移：spring 从当前值续接（§3 可打断）、临界阻尼不过冲
+    //（§4 默认档，与原默认 spring 参数一致）。§14：系统「移除动画」时 snap()
+    // 直接到位，位移不参与动画；开关本身无透明度过渡。
+    val knobSpec: AnimationSpec<Dp> = if (reduced) snap<Dp>() else BgMotion.liquidSpring<Dp>()
     val knobStart by animateDpAsState(
         targetValue = if (checked) 23.dp else 3.dp,
+        animationSpec = knobSpec,
         label = "knobStart",
     )
     // 按压缩放挂在 graphicsLayer 上，按下期间不触发重组。

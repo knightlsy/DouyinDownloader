@@ -8,7 +8,6 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -33,6 +32,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.IntOffset
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.theme.BgRadius
@@ -197,7 +197,6 @@ fun AppNavigation(mainViewModel: MainViewModel) {
         AnimatedContent(
             targetState = currentScreen,
             transitionSpec = {
-                val duration = 350
                 // 方向跟随点击方向：目标页序号比当前页大 = 往右走（新页从右滑入），
                 // 比当前页小 = 往左走（新页从左滑入）。
                 //
@@ -238,23 +237,23 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                 } else when {
                     initialState == "settings" && isChildScreen(targetState) -> {
                         // push：子页全幅从右滑入，父页以 25% 视差向左让位
-                        enter = slideInHorizontally(tween(duration)) { it }
-                        exit = slideOutHorizontally(tween(duration)) { fullWidth ->
+                        enter = slideInHorizontally(PageSlideSpring) { it }
+                        exit = slideOutHorizontally(PageSlideSpring) { fullWidth ->
                             -(fullWidth * PUSH_PARALLAX).roundToInt()
                         }
                     }
                     targetState == "settings" && isChildScreen(initialState) -> {
                         // pop：取反 —— 子页全幅滑出，父页从 25% 视差位置滑回原位。
                         // 进出同一条路径（苹果 §7 空间一致性）。
-                        enter = slideInHorizontally(tween(duration)) { fullWidth ->
+                        enter = slideInHorizontally(PageSlideSpring) { fullWidth ->
                             -(fullWidth * PUSH_PARALLAX).roundToInt()
                         }
-                        exit = slideOutHorizontally(tween(duration)) { it }
+                        exit = slideOutHorizontally(PageSlideSpring) { it }
                     }
                     else -> {
                         // 同层 Tab 切换：维持纯水平平移，方向跟随点击方向
-                        enter = slideInHorizontally(tween(duration)) { if (forward) it else -it }
-                        exit = slideOutHorizontally(tween(duration)) { if (forward) -it else it }
+                        enter = slideInHorizontally(PageSlideSpring) { if (forward) it else -it }
+                        exit = slideOutHorizontally(PageSlideSpring) { if (forward) -it else it }
                     }
                 }
                 (enter togetherWith exit).using(SizeTransform(clip = false))
@@ -396,6 +395,18 @@ private fun headerSubtitle(screen: String): String = when (screen) {
     "spark" -> "打开抖音时自动续火花"
     else -> ""
 }
+
+/**
+ * 页面转场 spring。
+ *
+ * 原来用 tween(350)：固定时长意味着用户快速连点 Tab / 返回时，每次都要重新
+ * 计满 350ms，画面像在追一个迟到的指令；中途反向时初速度归零，出现速度断崖
+ * （苹果 §3 brick wall）。spring 从当前值与当前速度续接，反向自然弯过去。
+ *
+ * 临界阻尼 1.0：点按与返回都没有动量，过冲是装饰性弹跳（§4）。
+ * 与 [TabIndicatorSpring] 同档参数 —— 同一次导航动作的两个表现，节奏必须一致。
+ */
+private val PageSlideSpring = BgMotion.liquidSpring<IntOffset>()
 
 /**
  * Tab 指示条与文字共用的动画参数。

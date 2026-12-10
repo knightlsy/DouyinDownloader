@@ -6,6 +6,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.heightIn
@@ -63,8 +64,11 @@ import com.knightlsy.douyin.ui.screen.components.TaskCard
 import com.knightlsy.douyin.ui.screen.components.VideoPlayerDialog
 import com.knightlsy.douyin.ui.screen.components.VideoPreviewCard
 import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
+import com.knightlsy.douyin.ui.theme.REDUCED_MOTION_MS
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 // TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
 //  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -253,10 +257,26 @@ fun MainScreen(
 
             // 预览
             item {
+                // 解析预览随 contentInfo 反复出现/消失，不是一次性 Toast：
+                // §3 要求可重复触发的过渡可打断 —— spring 从当前值续接，中途反向不跳变。
+                val reduced = rememberReducedMotion()
                 AnimatedVisibility(
                     visible = uiState.contentInfo != null,
-                    enter = fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 8 },
-                    exit = fadeOut(tween(160)),
+                    enter = if (reduced) {
+                        // §14：系统「移除动画」时去掉位移，只留 ≤80ms 的透明度微过渡
+                        fadeIn(tween(REDUCED_MOTION_MS))
+                    } else {
+                        // §4：点按触发、无动量 —— 临界阻尼不过冲（liquidSpring 默认档）
+                        fadeIn(tween(BgMotion.ENTER_MS)) +
+                            slideInVertically(BgMotion.liquidSpring()) { it / 8 }
+                    },
+                    exit = if (reduced) {
+                        fadeOut(tween(REDUCED_MOTION_MS))
+                    } else {
+                        // §7 空间一致性：从下方滑入就从下方滑出，进出同一条路径
+                        fadeOut(tween(BgMotion.EXIT_MS)) +
+                            slideOutVertically(BgMotion.liquidSpring()) { it / 8 }
+                    },
                 ) {
                     Column {
                         Spacer(Modifier.height(20.dp))
