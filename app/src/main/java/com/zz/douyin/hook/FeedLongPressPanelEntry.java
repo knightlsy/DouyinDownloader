@@ -75,13 +75,13 @@ final class FeedLongPressPanelEntry {
             groupClass = Class.forName(GROUP_MODULE, false, loader);
             downloadClass = Class.forName(DOWNLOAD_MODULE, false, loader);
         } catch (Throwable absent) {
-            HostMenuInjector.log("长按面板注入不可用：宿主类不存在（版本可能变了）← " + absent);
+            HookFailure.record(HookFailure.TARGET_ABSENT, "LongPressPanelConfigGroupModule 或 LppDownloadModule 不存在", absent);
             return;
         }
 
         final Method listBuilder = findListBuilder(groupClass);
         if (listBuilder == null) {
-            HostMenuInjector.log("长按面板注入不可用：LJJIJ() 没找到");
+            HookFailure.record(HookFailure.METHOD_ABSENT, "LongPressPanelConfigGroupModule.LJJIJ()", null);
             return;
         }
         try {
@@ -94,16 +94,16 @@ final class FeedLongPressPanelEntry {
                         try {
                             appendOurs(chain.getThisObject(), downloadClass, result);
                         } catch (Throwable error) {
-                            HostMenuInjector.log("长按面板注入失败，保持宿主原样 ← " + error);
+                            HookFailure.record(HookFailure.PARSE_FAILED, "FeedLongPressPanelEntry.appendOurs", error);
                         }
                         return result;
                     });
         } catch (Throwable error) {
-            HostMenuInjector.log("hook 长按面板 LJJIJ 失败 ← " + error);
+            HookFailure.record(HookFailure.METHOD_ABSENT, "hook LJJIJ 失败", error);
             return;
         }
 
-        final Method visibility = findSingleArg(downloadClass, "LJIL");
+        final Method visibility = findSingleArg(downloadClass, "LJIL", int.class);
         if (visibility != null) {
             final Class<?> visibilityReturn = visibility.getReturnType();
             try {
@@ -119,18 +119,18 @@ final class FeedLongPressPanelEntry {
                                     return zeroOf(visibilityReturn);
                                 }
                             } catch (Throwable error) {
-                                HostMenuInjector.log("长按面板可见性判断异常，交回宿主 ← " + error);
+                                HookFailure.record(HookFailure.PARSE_FAILED, "FeedLongPressPanelEntry.visibility", error);
                             }
                             return chain.proceed();
                         });
             } catch (Throwable error) {
-                HostMenuInjector.log("hook 长按面板 LJIL 失败 ← " + error);
+                HookFailure.record(HookFailure.METHOD_ABSENT, "hook LJIL 失败", error);
             }
         } else {
-            HostMenuInjector.log("长按面板：LJIL 没找到，图文场景可能不显示下载项");
+            HookFailure.record(HookFailure.METHOD_ABSENT, "LppDownloadModule.LJIL 不存在", null);
         }
 
-        final Method click = findSingleArg(downloadClass, "LJJIJIIJIL");
+        final Method click = findSingleArg(downloadClass, "LJJIJIIJIL", void.class);
         if (click != null) {
             try {
                 module.hook(click)
@@ -146,15 +146,15 @@ final class FeedLongPressPanelEntry {
                                     return null;   // void 方法：返回 null 表示已处理
                                 }
                             } catch (Throwable error) {
-                                HostMenuInjector.log("长按面板下载点击异常，交回宿主 ← " + error);
+                                HookFailure.record(HookFailure.PARSE_FAILED, "FeedLongPressPanelEntry.onOurClick", error);
                             }
                             return chain.proceed();
                         });
             } catch (Throwable error) {
-                HostMenuInjector.log("hook 长按面板点击失败 ← " + error);
+                HookFailure.record(HookFailure.METHOD_ABSENT, "hook LJJIJIIJIL 失败", error);
             }
         } else {
-            HostMenuInjector.log("长按面板：点击方法没找到，点了不会有反应");
+            HookFailure.record(HookFailure.METHOD_ABSENT, "LppDownloadModule.LJJIJIIJIL 不存在", null);
         }
 
         HostMenuInjector.log("长按面板注入已装载");
@@ -216,7 +216,7 @@ final class FeedLongPressPanelEntry {
             // 配置字段：从同列表的宿主项抄一份，避免 presenter 拿到 null。
             Object sibling = hostList.get(0);
             if (!copyField(sibling, ours, "f") || !copyField(sibling, ours, "h")) {
-                HostMenuInjector.log("长按面板项构造放弃：配置字段 f/h 抄不过去");
+                HookFailure.record(HookFailure.FIELD_ABSENT, "LppDownloadModule 配置字段 f/h", null);
                 return null;
             }
 
@@ -229,8 +229,7 @@ final class FeedLongPressPanelEntry {
             Object context = callNoArg(group, "LJIILLIIL");
             Object holder = callNoArg(group, "LJIILL");
             if (params == null || context == null || holder == null) {
-                HostMenuInjector.log("长按面板项构造放弃：接线参数缺失 params=" + (params != null)
-                        + " context=" + (context != null) + " holder=" + (holder != null));
+                HookFailure.record(HookFailure.FIELD_ABSENT, "LppDownloadModule 接线参数 params 为 null", null);
                 return null;
             }
             callOneArg(ours, "LJJIIZI", params);
@@ -239,12 +238,12 @@ final class FeedLongPressPanelEntry {
 
             // 写完读回：任何一项没落进去，这个项点起来就是空指针，宁可不注入。
             if (!OUR_ID.equals(readField(ours, "g")) || readField(ours, "d") == null) {
-                HostMenuInjector.log("长按面板项构造放弃：接线字段没写进去");
+                HookFailure.record(HookFailure.FIELD_ABSENT, "LppDownloadModule 接线字段 g/d", null);
                 return null;
             }
             return ours;
         } catch (Throwable error) {
-            HostMenuInjector.log("长按面板项构造失败 ← " + error);
+            HookFailure.record(HookFailure.PARSE_FAILED, "FeedLongPressPanelEntry.buildItem", error);
             return null;
         }
     }
@@ -257,7 +256,7 @@ final class FeedLongPressPanelEntry {
         Object aweme = params == null ? null : readField(params, "a");
         Context context = contextOf(self);
         if (context == null) {
-            HostMenuInjector.log("长按面板下载点击：拿不到 Context");
+            HookFailure.record(HookFailure.EMPTY_RESULT, "长按面板点击拿不到 Context", null);
             return false;
         }
         closePanel(self);
@@ -320,8 +319,7 @@ final class FeedLongPressPanelEntry {
         Object aweme = readField(params, "a");
         if (aweme == null && !warnedAwemeFieldMissing) {
             warnedAwemeFieldMissing = true;
-            HostMenuInjector.log("长按面板：参数里读不到作品字段 a（字段可能改名），"
-                    + "下载项在图文场景将不显示");
+            HookFailure.record(HookFailure.FIELD_ABSENT, "LongPressPanelParams.a（作品字段）", null);
         }
         return aweme != null;
     }
@@ -353,7 +351,17 @@ final class FeedLongPressPanelEntry {
      * 语义从未验证过，宿主版本一变就可能 hook 到一条完全不相干的逻辑（闪退源）。
      * 现在只认单参，多参只记一条 miss，不 hook。
      */
-    private static Method findSingleArg(Class<?> type, String name) {
+    /**
+     * 按名字找单参方法，并校验返回类型。
+     *
+     * <p>只认精确签名（技能第 1 条）：参数个数不对的直接放弃，不做「找不到单参就 hook
+     * 同名多参」的兜底 —— 那种兜底名字对上了但语义不对，会 hook 到一条不相干的逻辑。
+     * 返回类型也要对上：{@code LJIL} 必须返回 int（可见性），点击必须返回 void，
+     * 宿主哪天改了返回类型，我们 hook 上去就是类型不匹配异常。
+     *
+     * @param expectReturn 期望的返回类型；传 null 表示不校验
+     */
+    private static Method findSingleArg(Class<?> type, String name, Class<?> expectReturn) {
         boolean sawOtherArity = false;
         for (Method method : type.getDeclaredMethods()) {
             if (!name.equals(method.getName())) {
@@ -363,12 +371,18 @@ final class FeedLongPressPanelEntry {
                 sawOtherArity = true;
                 continue;
             }
+            if (expectReturn != null && method.getReturnType() != expectReturn) {
+                HookFailure.record(HookFailure.FIELD_TYPE,
+                        "LongPressPanel." + name + " 返回类型不符（实际 "
+                                + method.getReturnType().getSimpleName() + "）", null);
+                continue;
+            }
             method.setAccessible(true);
             return method;
         }
         if (sawOtherArity) {
-            HostMenuInjector.log("长按面板：" + name + " 没有单参版本（只有多参），"
-                    + "签名未验证，跳过不 hook");
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    "LongPressPanel." + name + " 没有单参版本（只有多参）", null);
         }
         return null;
     }
