@@ -3,16 +3,10 @@ package com.zz.douyin.hook;
 import android.app.Activity;
 import android.content.Context;
 import android.view.View;
-
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 
 /**
  * Feed 长按面板（图文/视频长按弹出的那一排操作）注入「下载」项。
@@ -60,13 +54,15 @@ final class FeedLongPressPanelEntry {
     /** 注入项的 id，写进 AbsModule.g。带前缀，不和宿主自己的 id 撞。 */
     private static final String OUR_ID = "zz_douyin_download";
 
-    /** 已经处理过的面板：LJJIJ 每个配置分组各调一次，同一面板会进来多次。 */
-    private static final Set<Object> HANDLED =
-            Collections.newSetFromMap(new IdentityHashMap<>());
-
-    /** 我们造出来的项实例。拦截 LJIL / 点击时靠它认身份，WeakReference 不憋住面板。 */
-    private static final Map<Object, WeakReference<Object>> OURS =
-            Collections.synchronizedMap(new IdentityHashMap<>());
+    /**
+     * 判「这一项是不是我们造的」只认 id 字段，不再维护静态集合。
+     *
+     * <p>历史问题：原来用 {@code Set<Object> HANDLED}（IdentityHashMap 强引用）
+     * 记录已处理面板、用 {@code Map<Object, WeakReference>} 记录我们的项，两者的
+     * <b>key 都是强引用</b> —— 每打开一次长按面板就永久留下一个 panel / item 实例，
+     * 弱引用形同虚设。现在改成「读 item.g 比对 id」，零静态状态、零泄漏。
+     */
+    private static volatile boolean warnedAwemeFieldMissing;
 
     private FeedLongPressPanelEntry() {
     }
@@ -176,20 +172,26 @@ final class FeedLongPressPanelEntry {
         if (list.isEmpty()) {
             return;
         }
-        synchronized (HANDLED) {
-            if (!HANDLED.add(group)) {
-                return;
-            }
-        }
         if (!ImmersiveUi.isModuleEnabled()) {
             return;
         }
-        // 宿主自己已经放了这个下载项（视频场景常见），不重复加。
+        boolean hostHasOwn = false;
         for (Object item : list) {
-            if (item != null && downloadClass.isInstance(item)) {
-                HostMenuInjector.log("长按面板：宿主已有下载项，跳过注入");
+            if (item == null) {
+                continue;
+            }
+            if (OUR_ID.equals(readField(item, "g"))) {
+                // LJJIJ 每个配置分组各调一次，同一面板会进来多次：已经加过就不再重复。
                 return;
             }
+            if (downloadClass.isInstance(item)) {
+                hostHasOwn = true;
+            }
+        }
+        // 宿主自己已经放了这个下载项（视频场景常见），不重复加。
+        if (hostHasOwn) {
+            HostMenuInjector.log("长按面板：宿主已有下载项，跳过注入");
+            return;
         }
         Object ours = buildItem(group, downloadClass, list);
         if (ours == null) {
@@ -199,7 +201,12 @@ final class FeedLongPressPanelEntry {
         HostMenuInjector.log("长按面板注入「下载」项成功");
     }
 
-    /** 造一个下载项实例并按宿主的方式接线。任何一步失败返回 null（不注入）。 */
+    /**
+     * 造一个下载项实例并按宿主的方式接线。
+     *
+     * <p>任何一步失败都返回 null（不注入）：半接线状态下的项点起来是空指针，
+     * 比"没有这个项"严重得多。
+     */
     private static Object buildItem(Object group, Class<?> downloadClass, List<Object> hostList) {
         try {
             Constructor<?> constructor = downloadClass.getDeclaredConstructor();
@@ -208,8 +215,10 @@ final class FeedLongPressPanelEntry {
 
             // 配置字段：从同列表的宿主项抄一份，避免 presenter 拿到 null。
             Object sibling = hostList.get(0);
-            copyField(sibling, ours, "f");
-            copyField(sibling, ours, "h");
+            if (!copyField(sibling, ours, "f") || !copyField(sibling, ours, "h")) {
+                HostMenuInjector.log("长按面板项构造放弃：配置字段 f/h 抄不过去");
+                return null;
+            }
 
             // 项 id 用自己的，宿主会拿 g 做埋点和去重。
             setField(ours, "g", OUR_ID);
@@ -217,11 +226,22 @@ final class FeedLongPressPanelEntry {
             // 接线三件套，顺序与 ConfigGroupModule.LJJIJ 内部循环一致：
             //   e = params（LJJIIZI）、b = 上下文（LJJIIJ）、d = 组件持有者（直接写字段）
             Object params = callNoArg(group, "LJIIZILJ");
+            Object context = callNoArg(group, "LJIILLIIL");
+            Object holder = callNoArg(group, "LJIILL");
+            if (params == null || context == null || holder == null) {
+                HostMenuInjector.log("长按面板项构造放弃：接线参数缺失 params=" + (params != null)
+                        + " context=" + (context != null) + " holder=" + (holder != null));
+                return null;
+            }
             callOneArg(ours, "LJJIIZI", params);
-            callOneArg(ours, "LJJIIJ", callNoArg(group, "LJIILLIIL"));
-            setField(ours, "d", callNoArg(group, "LJIILL"));
+            callOneArg(ours, "LJJIIJ", context);
+            setField(ours, "d", holder);
 
-            OURS.put(ours, new WeakReference<>(group));
+            // 写完读回：任何一项没落进去，这个项点起来就是空指针，宁可不注入。
+            if (!OUR_ID.equals(readField(ours, "g")) || readField(ours, "d") == null) {
+                HostMenuInjector.log("长按面板项构造放弃：接线字段没写进去");
+                return null;
+            }
             return ours;
         } catch (Throwable error) {
             HostMenuInjector.log("长按面板项构造失败 ← " + error);
@@ -283,20 +303,27 @@ final class FeedLongPressPanelEntry {
 
     // ------------------------------------------------------------------ 场景判断
 
-    /** 面板参数里有没有作品对象。判不出来就放行，让宿主自己的 visibility 再过滤一次。 */
+    /**
+     * 面板参数里有没有作品对象。
+     *
+     * <p>判不出来一律返回 <b>false</b>：宁可让下载项在少数场景不显示（宿主自己的
+     * visibility 还会再过滤一次），也不能在没作品的面板上放行 —— 点下去就是空指针。
+     */
     private static boolean paramsHasAweme(List<Object> args) {
         if (args == null || args.isEmpty()) {
-            return true;
+            return false;
         }
         Object params = args.get(0);
         if (params == null) {
-            return true;
+            return false;
         }
-        try {
-            return readField(params, "a") != null;
-        } catch (Throwable ignored) {
-            return true;
+        Object aweme = readField(params, "a");
+        if (aweme == null && !warnedAwemeFieldMissing) {
+            warnedAwemeFieldMissing = true;
+            HostMenuInjector.log("长按面板：参数里读不到作品字段 a（字段可能改名），"
+                    + "下载项在图文场景将不显示");
         }
+        return aweme != null;
     }
 
     // ------------------------------------------------------------------ 反射工具
@@ -319,30 +346,36 @@ final class FeedLongPressPanelEntry {
         return null;
     }
 
-    /** 按名字找单参方法。参数类型不写死 —— 混淆后的参数类名跨版本会变。 */
+    /**
+     * 按名字找 <b>单参</b> 方法。参数类型不写死 —— 混淆后的参数类名跨版本会变。
+     *
+     * <p>历史问题：原来找不到单参就退回去 hook 同名 2 参方法。那个 2 参方法的参数
+     * 语义从未验证过，宿主版本一变就可能 hook 到一条完全不相干的逻辑（闪退源）。
+     * 现在只认单参，多参只记一条 miss，不 hook。
+     */
     private static Method findSingleArg(Class<?> type, String name) {
-        Method fallback = null;
+        boolean sawOtherArity = false;
         for (Method method : type.getDeclaredMethods()) {
             if (!name.equals(method.getName())) {
                 continue;
             }
-            int count = method.getParameterTypes().length;
-            if (count == 1) {
-                method.setAccessible(true);
-                return method;
+            if (method.getParameterTypes().length != 1) {
+                sawOtherArity = true;
+                continue;
             }
-            if (count == 2 && fallback == null) {
-                fallback = method;
-            }
+            method.setAccessible(true);
+            return method;
         }
-        if (fallback != null) {
-            fallback.setAccessible(true);
+        if (sawOtherArity) {
+            HostMenuInjector.log("长按面板：" + name + " 没有单参版本（只有多参），"
+                    + "签名未验证，跳过不 hook");
         }
-        return fallback;
+        return null;
     }
 
+    /** 认身份只读 id 字段：既不用静态集合，也就不会憋住宿主的项实例。 */
     private static boolean isOurs(Object candidate) {
-        return candidate != null && OURS.containsKey(candidate);
+        return candidate != null && OUR_ID.equals(readField(candidate, "g"));
     }
 
     private static Object zeroOf(Class<?> type) {
@@ -396,11 +429,30 @@ final class FeedLongPressPanelEntry {
         }
     }
 
-    private static void copyField(Object from, Object to, String name) {
-        Object value = readField(from, name);
-        if (value != null) {
-            setField(to, name, value);
+    /**
+     * 把一个字段从一个实例抄到另一个实例。
+     *
+     * @return 字段存在且写入成功为 true；字段不存在 / 写入抛异常为 false。
+     *         调用方靠这个返回值决定是否放弃注入 —— 半抄过来的项渲染时会空指针。
+     */
+    private static boolean copyField(Object from, Object to, String name) {
+        if (from == null || to == null) {
+            return false;
         }
+        for (Class<?> type = from.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            try {
+                Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                setField(to, name, field.get(from));
+                return true;
+            } catch (NoSuchFieldException ignored) {
+                // 往父类找
+            } catch (Throwable error) {
+                return false;
+            }
+        }
+        return false;
     }
 
     private static Object callNoArg(Object owner, String name) {

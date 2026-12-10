@@ -10,6 +10,7 @@ import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedModule;
 import com.zz.douyin.HookLog;
@@ -20,6 +21,27 @@ public final class DouyinModule extends XposedModule {
     static final String TARGET_PACKAGE = "com.ss.android.ugc.aweme";
     private static final Set<ClassLoader> INSTALLED_LOADERS =
             Collections.newSetFromMap(new WeakHashMap<>());
+    /** 回调失败的「只报一次」存档，避免高频路径刷屏。 */
+    private static final Set<String> LOGGED_FAILURES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    /**
+     * 拦截器里的回调隔离。
+     *
+     * <p>这是硬要求：拦截器抛异常时 {@code chain.proceed()} 不会被调用，宿主那次
+     * onResume / 触摸分发就断了 —— 表现成「抖音点了没反应」或「回到前台白屏」。
+     * 所有「我们自己的」回调都必须走这里，宿主原生流程永远照跑。
+     */
+    private void isolate(String where, Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, where + " 回调失败", error);
+            if (LOGGED_FAILURES.add(where)) {
+                HookLog.e(TAG, where + " 回调失败（只记一次）", error);
+            }
+        }
+    }
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -249,11 +271,15 @@ public final class DouyinModule extends XposedModule {
                 .setId("douyin-immersive-activity-touch")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    Activity activity = (Activity) chain.getThisObject();
-                    MotionEvent event = (MotionEvent) chain.getArgs().get(0);
-                    ImmersiveUi.beforeActivityTouch(activity, event);
+                    Object self = chain.getThisObject();
+                    Object first = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
+                    if (!(self instanceof Activity activity)
+                            || !(first instanceof MotionEvent event)) {
+                        return chain.proceed();
+                    }
+                    isolate("activity touch before", () -> ImmersiveUi.beforeActivityTouch(activity, event));
                     Object result = chain.proceed();
-                    ImmersiveUi.onActivityTouch(activity, event);
+                    isolate("activity touch after", () -> ImmersiveUi.onActivityTouch(activity, event));
                     return result;
                 });
     }
@@ -265,28 +291,26 @@ public final class DouyinModule extends XposedModule {
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    Activity activity = (Activity) chain.getThisObject();
+                    Object self = chain.getThisObject();
+                    if (!(self instanceof Activity activity)) {
+                        return result;
+                    }
                     /* 日志通道在这里第一次拿到真正的 Context：
                      * onPackageReady 阶段攒下的启动日志全靠这次补发。
                      * 放在最前面 —— 后面任何一步失败都必须已经留下「Activity 恢复过」的证据。
                      */
-                    HookLog.init(activity.getApplicationContext());
+                    isolate("hook log init", () -> HookLog.init(activity.getApplicationContext()));
                     if (!resumedLogged) {
                         resumedLogged = true;
                         HookLog.i(TAG, "首个 Activity 恢复: "
                                 + activity.getClass().getName() + "（此前暂存的启动日志已补发）");
                     }
-                    ImmersiveUi.onActivityResumed(activity);
+                    isolate("activity resumed", () -> ImmersiveUi.onActivityResumed(activity));
                     /* 续火花借这条 hook 触发，不自己再 hook 一遍 onResume ——
                      * 同一方法重复 hook 会静默失效，整个子系统等于没装。
-                     * 单独 try/catch：续火花出问题不能连累沉浸式 UI。
+                     * 走 isolate：续火花出问题不能连累沉浸式 UI（更不能打断宿主 onResume）。
                      */
-                    try {
-                        SparkRunner.onActivityResumed(activity);
-                    } catch (Throwable t) {
-                        log(Log.WARN, TAG, "spark onResume failed", t);
-                        HookLog.e(TAG, "续火花 onResume 回调抛异常", t);
-                    }
+                    isolate("spark resumed", () -> SparkRunner.onActivityResumed(activity));
                     return result;
                 });
 
@@ -295,7 +319,10 @@ public final class DouyinModule extends XposedModule {
                 .setId("douyin-immersive-activity-pause")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    ImmersiveUi.onActivityPaused((Activity) chain.getThisObject());
+                    Object self = chain.getThisObject();
+                    if (self instanceof Activity activity) {
+                        isolate("activity paused", () -> ImmersiveUi.onActivityPaused(activity));
+                    }
                     return chain.proceed();
                 });
     }
@@ -309,7 +336,11 @@ public final class DouyinModule extends XposedModule {
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    ImmersiveUi.onActivityResumed((Activity) chain.getArgs().get(0));
+                    Object first = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
+                    if (first instanceof Activity activity) {
+                        isolate("instrumentation resumed",
+                                () -> ImmersiveUi.onActivityResumed(activity));
+                    }
                     return result;
                 });
 
@@ -320,7 +351,11 @@ public final class DouyinModule extends XposedModule {
                 .setId("douyin-immersive-instrumentation-pause")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    ImmersiveUi.onActivityPaused((Activity) chain.getArgs().get(0));
+                    Object first = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
+                    if (first instanceof Activity activity) {
+                        isolate("instrumentation paused",
+                                () -> ImmersiveUi.onActivityPaused(activity));
+                    }
                     return chain.proceed();
                 });
     }
@@ -338,7 +373,10 @@ public final class DouyinModule extends XposedModule {
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    ImmersiveUi.onActivityResumed((Activity) chain.getThisObject());
+                    Object self = chain.getThisObject();
+                    if (self instanceof Activity activity) {
+                        isolate("splash created", () -> ImmersiveUi.onActivityResumed(activity));
+                    }
                     return result;
                 });
 
@@ -348,7 +386,10 @@ public final class DouyinModule extends XposedModule {
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object result = chain.proceed();
-                    ImmersiveUi.onActivityResumed((Activity) chain.getThisObject());
+                    Object self = chain.getThisObject();
+                    if (self instanceof Activity activity) {
+                        isolate("splash resumed", () -> ImmersiveUi.onActivityResumed(activity));
+                    }
                     return result;
                 });
 
@@ -357,7 +398,10 @@ public final class DouyinModule extends XposedModule {
                 .setId("douyin-immersive-splash-stop")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    ImmersiveUi.onActivityPaused((Activity) chain.getThisObject());
+                    Object self = chain.getThisObject();
+                    if (self instanceof Activity activity) {
+                        isolate("splash stopped", () -> ImmersiveUi.onActivityPaused(activity));
+                    }
                     return chain.proceed();
                 });
     }
