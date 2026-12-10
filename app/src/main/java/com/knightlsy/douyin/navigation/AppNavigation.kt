@@ -32,6 +32,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.IntOffset
@@ -192,6 +193,15 @@ fun AppNavigation(mainViewModel: MainViewModel) {
         // 系统要求移除动画时，页面切换瞬时完成。这里必须在 Composable 作用域
         // 取（transitionSpec 的 lambda 不是 @Composable，但能捕获这个值）。
         val reducedMotion = rememberReducedMotion()
+        /* 页面状态托管。
+         *
+         * AnimatedContent 只负责「同时保留进出两页的 content 用于动画」，**不做状态保存**
+         * （源码里没有任何 SaveableStateHolder）。页面退出组合后，页面内 rememberSaveable
+         * 的值随之丢失 —— 表现就是从子页面返回时，列表和设置页总是回到顶部。
+         *
+         * 这里按页面名托管：离开时保存滚动位置/展开状态，回来时恢复。
+         */
+        val screenStates = rememberSaveableStateHolder()
         AnimatedContent(
             targetState = currentScreen,
             transitionSpec = {
@@ -261,6 +271,8 @@ fun AppNavigation(mainViewModel: MainViewModel) {
             },
             label = "screen_transition"
         ) { screen ->
+            // 见 screenStates 的说明：按页面名保存 / 恢复滚动位置与展开状态
+            screenStates.SaveableStateProvider(screen) {
             when (screen) {
                 "main" -> MainScreen(
                     viewModel = mainViewModel,
@@ -294,6 +306,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                 )
                 "about" -> AboutScreen()
                 "spark" -> SparkScreen()
+            }
             }
         }
       }
