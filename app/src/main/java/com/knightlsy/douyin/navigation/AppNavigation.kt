@@ -6,8 +6,10 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -124,12 +126,8 @@ private fun isChildScreen(screen: String): Boolean =
 private fun parentOf(screen: String): String =
     if (isChildScreen(screen)) "settings" else "main"
 
-/**
- * push 时旧页向左「让位」的比例（iOS UINavigationController 的视差做法）。
- * 只让位四分之一：新页从右盖上来时，旧页比新页慢，深度感就出来了，
- * 但位移量仍远小于 [BgMotion.MAX_TRANSLATION] 允许的夸张滑动。
- */
-private const val PUSH_PARALLAX = 0.25f
+/* 曾经的 push 视差（父页只退 25%）已废弃：页面是透明的，两页重叠的那段时间
+ * 父页文字会从子页空隙透出来。现在 push/pop 走全幅对开，见 transitionSpec。 */
 
 @Composable
 fun AppNavigation(mainViewModel: MainViewModel) {
@@ -236,24 +234,27 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                     exit = ExitTransition.None
                 } else when {
                     initialState == "settings" && isChildScreen(targetState) -> {
-                        // push：子页全幅从右滑入，父页以 25% 视差向左让位
-                        enter = slideInHorizontally(PageSlideSpring) { it }
-                        exit = slideOutHorizontally(PageSlideSpring) { fullWidth ->
-                            -(fullWidth * PUSH_PARALLAX).roundToInt()
-                        }
+                        /* push：两页全幅对开 —— 父页整页左移出、子页从右侧整页滑入。
+                         *
+                         * 之前这里用的是「父页只退 25%」的视差，本意是制造 iOS push
+                         * 的深度感。但本 App 的页面是**透明**的（背景光斑在最外层
+                         * AppNavigation，不在页面里），两页重叠的那段时间里，父页
+                         * 的文字会从子页的空隙透出来 —— 真机上看到的就是两层内容叠在
+                         * 一起、还有顿挫感。全幅对开时两页严格相邻、永不重叠，
+                         * 透明就不再是问题。
+                         */
+                        enter = slideInHorizontally(PageSlideTween) { it }
+                        exit = slideOutHorizontally(PageSlideTween) { -it }
                     }
                     targetState == "settings" && isChildScreen(initialState) -> {
-                        // pop：取反 —— 子页全幅滑出，父页从 25% 视差位置滑回原位。
-                        // 进出同一条路径（苹果 §7 空间一致性）。
-                        enter = slideInHorizontally(PageSlideSpring) { fullWidth ->
-                            -(fullWidth * PUSH_PARALLAX).roundToInt()
-                        }
-                        exit = slideOutHorizontally(PageSlideSpring) { it }
+                        // pop：上面那条的严格逆过程（§7 空间一致性）。
+                        enter = slideInHorizontally(PageSlideTween) { -it }
+                        exit = slideOutHorizontally(PageSlideTween) { it }
                     }
                     else -> {
-                        // 同层 Tab 切换：维持纯水平平移，方向跟随点击方向
-                        enter = slideInHorizontally(PageSlideSpring) { if (forward) it else -it }
-                        exit = slideOutHorizontally(PageSlideSpring) { if (forward) -it else it }
+                        // 同层 Tab 切换：纯水平平移，方向跟随点击方向
+                        enter = slideInHorizontally(PageSlideTween) { if (forward) it else -it }
+                        exit = slideOutHorizontally(PageSlideTween) { if (forward) -it else it }
                     }
                 }
                 (enter togetherWith exit).using(SizeTransform(clip = false))
@@ -397,16 +398,19 @@ private fun headerSubtitle(screen: String): String = when (screen) {
 }
 
 /**
- * 页面转场 spring。
+ * 页面转场：固定 320ms 的横向平移动画。
  *
- * 原来用 tween(350)：固定时长意味着用户快速连点 Tab / 返回时，每次都要重新
- * 计满 350ms，画面像在追一个迟到的指令；中途反向时初速度归零，出现速度断崖
- * （苹果 §3 brick wall）。spring 从当前值与当前速度续接，反向自然弯过去。
+ * 为什么不是 spring：
+ * - 页面转场没有手势输入，spring 那套「从当前速度续接」的收益拿不到
+ *   （AnimatedContent 每次换 target 都会重建 enter/exit，初速度并不继承）；
+ * - 临界阻尼 spring 的尾段很长（StiffnessMediumLow 沉降到静止要 400~600ms），
+ *   真机上表现为「快到了还在慢慢蹭」的顿挫感；
+ * - 固定时长 + 标准曲线与 iOS push 的观感一致，也可以精确对齐「两页何时
+ *   恰好对开」，避免透明页面在重叠期穿字。
  *
- * 临界阻尼 1.0：点按与返回都没有动量，过冲是装饰性弹跳（§4）。
- * 与 [TabIndicatorSpring] 同档参数 —— 同一次导航动作的两个表现，节奏必须一致。
+ * spring 仍然用在指示条、展开区这些**真正可反复触发、且位移很小**的地方。
  */
-private val PageSlideSpring = BgMotion.liquidSpring<IntOffset>()
+private val PageSlideTween = tween<IntOffset>(320, easing = FastOutSlowInEasing)
 
 /**
  * Tab 指示条与文字共用的动画参数。
