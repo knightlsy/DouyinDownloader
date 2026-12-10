@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.animateItem
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -367,7 +368,14 @@ fun MainScreen(
                 }
 
                 items(tasks, key = { it.id }) { task ->
-                    Column(Modifier.padding(horizontal = BgSpace.gutter, vertical = 4.dp)) {
+                    Column(
+                        Modifier
+                            .padding(horizontal = BgSpace.gutter, vertical = 4.dp)
+                            // §15 列表增删：任务完成 / 移除时相邻卡片平滑让位，新增时淡入。
+                            // 用 spring 而不是固定 tween —— 连续下载时列表会一直变，
+                            // 动画必须能从当前值续接。
+                            .animateItem(placementSpec = BgMotion.liquidSpring())
+                    ) {
                         TaskCard(
                             task = task,
                             onCancel = { viewModel.cancelDownload(task.id) },

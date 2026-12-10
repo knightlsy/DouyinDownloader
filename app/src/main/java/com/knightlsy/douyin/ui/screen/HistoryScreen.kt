@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.animateItem
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
@@ -62,6 +63,7 @@ import com.knightlsy.douyin.ui.components.pressFeedbackOnly
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.screen.components.ImageViewerDialog
 import com.knightlsy.douyin.ui.screen.components.VideoPlayerDialog
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 // TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
 //  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
@@ -328,6 +330,11 @@ fun HistoryScreen(
                         item = item,
                         isSelected = item.id in selectedIds,
                         isSelectMode = isSelectMode,
+                        // §15 列表增删：新记录插到顶部时，下面的卡片平滑下移；
+                        // 删除时上位补齐。key 已按 id 稳定，动画不会错位。
+                        modifier = Modifier.animateItem(
+                            placementSpec = BgMotion.liquidSpring()
+                        ),
                         onClick = {
                             if (isSelectMode) {
                                 viewModel.toggleSelect(item.id)
@@ -471,6 +478,7 @@ fun HistoryItemCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onReparse: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val c = LocalBgColors.current
     val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
@@ -484,7 +492,7 @@ fun HistoryItemCard(
     }
 
     Column(
-        Modifier
+        modifier
             .fillMaxWidth()
             .padding(horizontal = BgSpace.gutter)
     ) {
