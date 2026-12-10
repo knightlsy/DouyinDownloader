@@ -176,6 +176,11 @@ final class CommentMediaProbe {
         Scan scan = new Scan(result);
         scan.object(root, simpleName(root.getClass()), 0, "g0");
         scan.finish();
+        if (result.nodes == 0 || result.urlCount == 0) {
+            // 「扫了但空」是常态（很多评论本来就没媒体）：键固定不含计数，
+            // 靠 HookFailure 去重只报第一次，不会刷屏
+            HookFailure.record(HookFailure.EMPTY_RESULT, "评论媒体扫描无结果");
+        }
         return result;
     }
 
@@ -247,8 +252,9 @@ final class CommentMediaProbe {
                 Object value;
                 try {
                     value = info.field.get(target);
-                } catch (Throwable ignored) {
-                    // 单个字段读不到（隐藏 API 限制/类型不匹配）只跳过这一个
+                } catch (Throwable error) {
+                    // 单个字段读不到（隐藏 API 限制/类型不匹配）：跳过这一个，但要留痕
+                    HookFailure.record(HookFailure.FIELD_ABSENT, "Scan.object#field.get", error);
                     continue;
                 }
                 if (value == null) {
@@ -291,8 +297,9 @@ final class CommentMediaProbe {
             List<?> items;
             try {
                 items = new ArrayList<>(source);
-            } catch (Throwable ignored) {
-                // 宿主自定义集合可能在拷贝时抛异常
+            } catch (Throwable error) {
+                // 宿主自定义集合可能在拷贝时抛异常：整组放弃，但要留痕
+                HookFailure.record(HookFailure.ACCESS_DENIED, "Scan.collection#copy", error);
                 return;
             }
             int limit = Math.min(items.size(), MAX_COLLECTION_ELEMENTS);
@@ -419,8 +426,9 @@ final class CommentMediaProbe {
                 addDecoded(out, entry.optString("main_url"));
                 addDecoded(out, entry.optString("backup_url"));
             }
-        } catch (Throwable ignored) {
-            // 脏 JSON 直接放弃：语音是可选功能，不能因它影响图片
+        } catch (Throwable error) {
+            // 脏 JSON 直接放弃：语音是可选功能，不能因它影响图片，但要留痕
+            HookFailure.record(HookFailure.PARSE_FAILED, "CommentMediaProbe#parseAudioUrls", error);
         }
         return out;
     }
@@ -435,8 +443,9 @@ final class CommentMediaProbe {
                 if (!out.contains(decoded)) {
                     out.add(decoded);
                 }
-            } catch (Throwable ignored) {
-                // 解不了就用原串，交给下载层去试
+            } catch (Throwable error) {
+                // URL 解码失败就用原串兜底，但要留痕
+                HookFailure.record(HookFailure.PARSE_FAILED, "CommentMediaProbe#addDecoded", error);
             }
         }
         if (!out.contains(raw)) {
@@ -472,7 +481,10 @@ final class CommentMediaProbe {
             Field[] declared;
             try {
                 declared = current.getDeclaredFields();
-            } catch (Throwable ignored) {
+            } catch (Throwable error) {
+                // 该层类的字段清单拿不到：跳过这一层，但要留痕
+                HookFailure.record(HookFailure.ACCESS_DENIED,
+                        "CommentMediaProbe.fieldsOf#getDeclaredFields", error);
                 continue;
             }
             for (Field field : declared) {
@@ -481,8 +493,10 @@ final class CommentMediaProbe {
                 }
                 try {
                     field.setAccessible(true);
-                } catch (Throwable ignored) {
-                    // 拿不到访问权就跳过：读不了的字段本来也用不上
+                } catch (Throwable error) {
+                    // 拿不到访问权就跳过：读不了的字段本来也用不上，但要留痕
+                    HookFailure.record(HookFailure.ACCESS_DENIED,
+                            "CommentMediaProbe.fieldsOf#setAccessible", error);
                 }
                 fields.add(new FieldInfo(
                         field,
@@ -504,7 +518,10 @@ final class CommentMediaProbe {
         Annotation[] annotations;
         try {
             annotations = field.getDeclaredAnnotations();
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            // 注解读不出来：等于没有序列化名，识别评分会降级，要留痕
+            HookFailure.record(HookFailure.PARSE_FAILED,
+                    "CommentMediaProbe.serializedName#annotations", error);
             return null;
         }
         for (Annotation annotation : annotations) {
@@ -518,8 +535,10 @@ final class CommentMediaProbe {
                 if (raw instanceof String text && !text.isEmpty()) {
                     return text.toLowerCase(Locale.ROOT);
                 }
-            } catch (Throwable ignored) {
-                // 宿主换了 Gson 运行时：当作没有序列化名
+            } catch (Throwable error) {
+                // 宿主换了 Gson 运行时取不到 value：当作没有序列化名，但要留痕
+                HookFailure.record(HookFailure.PARSE_FAILED,
+                        "CommentMediaProbe.serializedName#value", error);
             }
         }
         return null;
@@ -614,7 +633,10 @@ final class CommentMediaProbe {
             Object value;
             try {
                 value = info.field.get(target);
-            } catch (Throwable ignored) {
+            } catch (Throwable error) {
+                // 候选收集时字段读不到：少收一个候选，但要留痕
+                HookFailure.record(HookFailure.FIELD_ABSENT,
+                        "CommentMediaProbe.collect#field.get", error);
                 continue;
             }
             if (value == null || isScalar(value)) {
@@ -671,8 +693,9 @@ final class CommentMediaProbe {
             if (value instanceof Integer count) {
                 itemCount = count;
             }
-        } catch (Throwable ignored) {
-            // 拿不到 itemCount 也不影响：退化成按大小挑
+        } catch (Throwable error) {
+            // 拿不到 itemCount 也不影响：退化成按大小挑，但要留痕
+            HookFailure.record(HookFailure.METHOD_ABSENT, "Adapter#getItemCount", error);
         }
         List<List<?>> candidates = new ArrayList<>();
         collectLists(adapter, 2, candidates, new int[]{0});
@@ -708,7 +731,10 @@ final class CommentMediaProbe {
             Object value;
             try {
                 value = info.field.get(target);
-            } catch (Throwable ignored) {
+            } catch (Throwable error) {
+                // 找 items 列表时字段读不到：少看一个候选列表，但要留痕
+                HookFailure.record(HookFailure.FIELD_ABSENT,
+                        "CommentMediaProbe.collectLists#field.get", error);
                 continue;
             }
             if (value == null) {
@@ -718,7 +744,10 @@ final class CommentMediaProbe {
                 List<?> snapshot;
                 try {
                     snapshot = new ArrayList<>(collection);
-                } catch (Throwable ignored) {
+                } catch (Throwable copyError) {
+                    // 宿主集合拷贝失败：这个候选列表放弃，但要留痕
+                    HookFailure.record(HookFailure.ACCESS_DENIED,
+                            "CommentMediaProbe.collectLists#copy", copyError);
                     continue;
                 }
                 boolean hasModel = false;
@@ -763,14 +792,18 @@ final class CommentMediaProbe {
                         && seen.add(tag)) {
                     out.add(tag);
                 }
-            } catch (Throwable ignored) {
-                // 个别 View 的 getTag 会抛：跳过这个 View
+            } catch (Throwable error) {
+                // 个别 View 的 getTag 会抛：跳过这个 View，但要留痕
+                HookFailure.record(HookFailure.ACCESS_DENIED, "View#getTag", error);
             }
             for (FieldInfo info : fieldsOf(view.getClass())) {
                 Object value;
                 try {
                     value = info.field.get(view);
-                } catch (Throwable ignored) {
+                } catch (Throwable error) {
+                    // 从 View 字段挖候选时读不到：少收一个候选，但要留痕
+                    HookFailure.record(HookFailure.FIELD_ABSENT,
+                            "CommentMediaProbe.collectFromView#field.get", error);
                     continue;
                 }
                 if (value == null || isScalar(value) || value instanceof Collection

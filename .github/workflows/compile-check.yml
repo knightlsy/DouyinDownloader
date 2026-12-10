@@ -53,6 +53,24 @@ jobs:
           set -o pipefail
           ./gradlew assembleDebug --stacktrace 2>&1 | tee compile.log
 
+      # 单元测试一直没进过 CI，等于不存在：改 A 坏 B 全靠发版后用户撞。
+      # 先跑一轮看看基线能不能全绿，所以暂时 non-blocking —— 绿了以后再改成阻断。
+      - name: Run unit tests (baseline, non-blocking)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee test.log
+
+      - name: Show test summary
+        if: always()
+        run: |
+          {
+            echo "## 单元测试"
+            echo '```'
+            grep -E "tests completed|FAILED|BUILD (SUCCESSFUL|FAILED)" test.log | tail -40 || echo "没有测试输出"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Show errors
         if: failure()
         run: |

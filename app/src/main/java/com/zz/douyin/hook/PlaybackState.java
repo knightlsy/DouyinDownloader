@@ -8,6 +8,7 @@ import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 final class PlaybackState {
     private static final long TRANSITION_GRACE_MS = 2_000L;
@@ -46,6 +47,17 @@ final class PlaybackState {
 
     private static volatile WeakReference<Object> errorPlayer = new WeakReference<>(null);
     private static volatile long errorAt;
+
+    /*
+     * 热路径方法缓存：playbackState / consumeLoopBoundary 在 10Hz 扫描里反复
+     * getMethod，Class.getMethod 每次都是全表线性查找并复制 Method 对象。
+     * 键是「类名#方法名」，宿主类有限，缓存天然有界；找不到也缓存
+     * （METHOD_MISSING 哨兵），避免字段漂移时每次扫描都重新抛一遍。
+     */
+    private static final ConcurrentHashMap<String, Object> METHOD_CACHE =
+            new ConcurrentHashMap<>();
+    /** ConcurrentHashMap 不收 null，用这个哨兵表示「已查过但方法不存在」。 */
+    private static final Object METHOD_MISSING = new Object();
 
     private PlaybackState() {
     }
@@ -368,8 +380,10 @@ final class PlaybackState {
                 completionArmed = true;
             }
             lastPosition = position;
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
-            // Player variants without both timing methods rely on completion callbacks.
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            // 引擎缺 getDuration/getCurrentPlaybackTime 时不再无声退化，记一次（按 key 去重）。
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    "PlaybackState#consumeLoopBoundary", error);
         }
         return false;
     }
@@ -417,9 +431,33 @@ final class PlaybackState {
 
     private static long invokeLong(Object target, String name)
             throws ReflectiveOperationException {
-        Method method = target.getClass().getMethod(name);
+        Method method = resolveMethod(target.getClass(), name);
+        if (method == null) {
+            // 与缓存前行为一致：方法不存在仍抛 NoSuchMethodException，由调用方处理。
+            throw new NoSuchMethodException(target.getClass().getName() + "#" + name);
+        }
         Object value = method.invoke(target);
         return value instanceof Number number ? number.longValue() : -1L;
+    }
+
+    /** 按「类名#方法名」查 public 方法，结果（含不存在）都进缓存。 */
+    private static Method resolveMethod(Class<?> type, String name) {
+        String key = type.getName() + "#" + name;
+        Object cached = METHOD_CACHE.get(key);
+        if (cached instanceof Method method) {
+            return method;
+        }
+        if (cached == METHOD_MISSING) {
+            return null;
+        }
+        try {
+            Method resolved = type.getMethod(name);
+            METHOD_CACHE.putIfAbsent(key, resolved);
+            return resolved;
+        } catch (NoSuchMethodException missing) {
+            METHOD_CACHE.putIfAbsent(key, METHOD_MISSING);
+            return null;
+        }
     }
 
     private static int playbackState(Object player) {
@@ -431,7 +469,9 @@ final class PlaybackState {
             return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE
                     ? (int) value
                     : -1;
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    "PlaybackState#playbackState", error);
             return -1;
         }
     }

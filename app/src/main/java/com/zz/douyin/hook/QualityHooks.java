@@ -186,6 +186,7 @@ final class QualityHooks {
                 hooked += hookEngineEntry(type);
             } catch (ClassNotFoundException ignored) {
                 host.log(Log.DEBUG, DouyinModule.TAG, "engine class absent: " + className);
+                HookFailure.record(HookFailure.TARGET_ABSENT, className + "#hook");
             } catch (Throwable error) {
                 host.log(Log.WARN, DouyinModule.TAG,
                         "quality hook failed for " + className, error);
@@ -200,6 +201,7 @@ final class QualityHooks {
         } catch (ClassNotFoundException error) {
             host.log(Log.WARN, DouyinModule.TAG,
                     "video model class absent: " + VIDEO_MODEL_CLASS);
+            HookFailure.record(HookFailure.TARGET_ABSENT, VIDEO_MODEL_CLASS + "#hook");
         } catch (Throwable error) {
             host.log(Log.WARN, DouyinModule.TAG,
                     "video model hook failed", error);
@@ -212,6 +214,7 @@ final class QualityHooks {
             hooked += hookSimUrlModel(simType);
         } catch (ClassNotFoundException error) {
             host.log(Log.WARN, DouyinModule.TAG, "sim url model absent");
+            HookFailure.record(HookFailure.TARGET_ABSENT, SIM_MODEL_CLASS + "#hook");
         } catch (Throwable error) {
             host.log(Log.WARN, DouyinModule.TAG, "sim url model hook failed", error);
         }
@@ -219,6 +222,12 @@ final class QualityHooks {
         host.log(Log.INFO, DouyinModule.TAG,
                 "installed " + hooked + " video-quality entry hooks (setting="
                         + qualitySetting + ")");
+        if (hooked == 0) {
+            // 引擎与 Sim 层入口全部未命中：钉死完全不会生效，必须显式留痕。
+            host.log(Log.WARN, DouyinModule.TAG,
+                    "TTVideoEngine 全部入口未命中，清晰度钉死不会生效");
+            HookFailure.record(HookFailure.TARGET_ABSENT, "TTVideoEngine 全部入口未命中");
+        }
         dumpLine("INSTALL setting=" + qualitySetting);
     }
 
@@ -272,12 +281,14 @@ final class QualityHooks {
             synchronized (PINNED_SIM) {
                 PINNED_SIM.put(model, Boolean.TRUE);
             }
+            HookFailure.record(HookFailure.FIELD_ABSENT, "SimVideoUrlModel#bitRate");
             return;
         }
         Object raw;
         try {
             raw = bitRateField.get(model);
         } catch (ReflectiveOperationException | RuntimeException error) {
+            HookFailure.record(HookFailure.ACCESS_DENIED, "SimVideoUrlModel#bitRate", error);
             return;
         }
         if (!(raw instanceof List<?> variants) || variants.isEmpty()) {
@@ -318,6 +329,7 @@ final class QualityHooks {
             }
         }
         if (bestHeight <= 0) {
+            checkVariantHeightsOnce(variants);
             return;
         }
 
@@ -869,6 +881,12 @@ final class QualityHooks {
         try {
             return Integer.parseInt(qualitySetting);
         } catch (NumberFormatException ignored) {
+            // 设置串既不是数字也不是 max/auto：钉死会完全不生效，原本零报错。
+            if (!FilterPreferences.QUALITY_AUTO.equals(qualitySetting)) {
+                HookFailure.record(HookFailure.PARSE_FAILED,
+                        "QualityHooks#targetHeight:清晰度设置无效,钉死不会生效 setting="
+                                + qualitySetting);
+            }
             return 0;
         }
     }
@@ -915,6 +933,7 @@ final class QualityHooks {
             }
         }
         if (bestHeight <= 0) {
+            checkVariantHeightsOnce(variants);
             return null;
         }
 
@@ -928,6 +947,27 @@ final class QualityHooks {
             return null;
         }
         return Collections.unmodifiableList(kept);
+    }
+
+    /** 档位高度检查只跑一次的标记：不能每帧扫。 */
+    private static volatile boolean variantHeightsChecked;
+
+    /**
+     * 首次检查档位列表：所有条目高度都解析不出来时告警一次，
+     * 说明分辨率字段名可能已改版，钉死将选不出目标档位。
+     */
+    private static void checkVariantHeightsOnce(List<?> variants) {
+        if (variantHeightsChecked || variants == null || variants.isEmpty()) {
+            return;
+        }
+        variantHeightsChecked = true;
+        for (Object variant : variants) {
+            if (videoHeightOf(variant) > 0) {
+                return;
+            }
+        }
+        HookFailure.record(HookFailure.FIELD_TYPE,
+                "VideoInfo#mVHeight:无法解析任何档位高度,字段名可能已改版");
     }
 
     /** 引擎想要的档位不在钉死集合里时，挑一个同编码、同清晰度的替代品。 */
@@ -1191,12 +1231,17 @@ final class QualityHooks {
     private static Object invokeNoArg(Object instance, String name) {
         Method method = findNoArgMethod(instance.getClass(), name);
         if (method == null) {
+            // 返回 null 会被上层当成「值就是 null」，方法缺失必须留痕。
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    instance.getClass().getName() + "#" + name);
             return null;
         }
         try {
             method.setAccessible(true);
             return method.invoke(instance);
         } catch (ReflectiveOperationException | RuntimeException error) {
+            HookFailure.record(HookFailure.ACCESS_DENIED,
+                    instance.getClass().getName() + "#" + name, error);
             return null;
         }
     }
@@ -1204,12 +1249,16 @@ final class QualityHooks {
     private static Object readField(Object instance, String name) {
         Field field = findField(instance.getClass(), name);
         if (field == null) {
+            HookFailure.record(HookFailure.FIELD_ABSENT,
+                    instance.getClass().getName() + "#" + name);
             return null;
         }
         try {
             field.setAccessible(true);
             return field.get(instance);
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            HookFailure.record(HookFailure.ACCESS_DENIED,
+                    instance.getClass().getName() + "#" + name, error);
             return null;
         }
     }

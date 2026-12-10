@@ -306,6 +306,10 @@ final class FeedContentTracker {
         if (video == null) {
             video = readSerializedField(aweme, "video");
         }
+        // 关键字段诊断：aid/awemeType/video 全空多半是宿主模型整体漂移，
+        // Snapshot 会把视频误判成非视频被上层跳过。HookFailure 按 key 去重，
+        // 固定 key 即每个模型类只报一次，不会随扫描刷屏。
+        reportKeyFieldDrift(type, aid, awemeType, video);
         Object article = readField(type, aweme, "articleInfo");
         if (article == null) {
             article = readSerializedField(aweme, "article_info");
@@ -543,6 +547,41 @@ final class FeedContentTracker {
         if (asyncAdInfo != null) markers.append("async,");
         if (linkAdData != null) markers.append("link,");
         return markers.length() == 0 ? "none" : markers.toString();
+    }
+
+    /**
+     * 快照关键字段（aid / awemeType / video）整体读不到时上报：
+     * 三者全空记 EMPTY_RESULT；模型类上确实查不到这些字段时再记一次 FIELD_ABSENT。
+     * 单个次要字段失败不在这里记（量太大），只盯关键字段。
+     */
+    private static void reportKeyFieldDrift(
+            Class<?> type,
+            String aid,
+            int awemeType,
+            Object video
+    ) {
+        // awemeType 的 -1 是「字段没读到」的兜底值，正常模型不会是它。
+        if (!"unknown".equals(aid) || awemeType != -1 || video != null) {
+            return;
+        }
+        HookFailure.record(HookFailure.EMPTY_RESULT,
+                "FeedContentTracker 快照关键字段全空");
+        if (keyFieldAbsent(type, "aid")
+                || keyFieldAbsent(type, "awemeType")
+                || keyFieldAbsent(type, "video")) {
+            HookFailure.record(HookFailure.FIELD_ABSENT, "FeedContentTracker#snapshot");
+        }
+    }
+
+    /** FIELD_CACHE 里该字段被缓存为 null，说明模型类上查不到这个字段。 */
+    private static boolean keyFieldAbsent(Class<?> type, String name) {
+        Map<String, Field> byName = FIELD_CACHE.get(type);
+        if (byName == null) {
+            return false;
+        }
+        synchronized (byName) {
+            return byName.containsKey(name) && byName.get(name) == null;
+        }
     }
 
     private static Object readField(Class<?> type, Object instance, String name) {
