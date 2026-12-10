@@ -23,6 +23,13 @@ class UpdateChecker(private val context: Context) {
         // 公开给 AboutScreen 复用 —— 那边原来直接问 GitHub 匿名 API，
         // 国内被限流（403）时更新日志整块变空，改为先问这里。
         const val API_URL = "https://douyinapi.knightlsy.cn"
+        /**
+         * 自建代理在线路列表里的名字。
+         *
+         * 这个名字同时是「优先使用」的判据（见 resolveFastest）：自建 Worker 只要能用就直接用，
+         * 不参与和公共镜像的速度竞争。改名要两处一起改。
+         */
+        private const val SELF_HOSTED_NAME = "自建代理"
         // 备选：GitHub Release 列表
         //
         // 用列表接口而不是 /releases/latest：跨版本升级时只看得到最新一版的 body，
@@ -403,6 +410,28 @@ class UpdateChecker(private val context: Context) {
             )
         }
 
+        /* 自建代理优先。
+         *
+         * 域名和 Worker 都是我们自己维护的：内容可控（不会被投毒）、国内线路稳、
+         * 也不依赖公共镜像的存活。它只要能用就直接用，不参与「谁更快」的竞争 ——
+         * 公共镜像速度波动大，为了几十 KB/s 的账面优势去赌一条随时会死的线路不值得。
+         *
+         * 只有自建代理不通（Worker 挂了 / 域名异常）时，才走下面的并发测速兜底。
+         */
+        val selfHosted = candidates.firstOrNull { it.name == SELF_HOSTED_NAME }
+        if (selfHosted != null) {
+            // probeSpeed 是阻塞的 OkHttp 调用，必须离开调用方线程 ——
+            // resolveFastest 常在强制更新弹窗里被主线程协程调用，阻塞会直接卡界面。
+            val kbps = withContext(Dispatchers.IO) { probeSpeed(selfHosted.url) }
+            if (kbps != null) {
+                Log.d(TAG, "Chosen: 自建代理 ${kbps}KB/s（优先，不参与测速竞争）")
+                return@coroutineScope DownloadEndpoint(
+                    selfHosted.name, selfHosted.url, kbps, true
+                )
+            }
+            Log.w(TAG, "自建代理不可用，回退并发测速")
+        }
+
         // 并发测真实速度（不再是首字节延迟）。
         val channel = Channel<DownloadEndpoint>(Channel.UNLIMITED)
         val jobs = candidates.map { cand ->
@@ -473,7 +502,7 @@ class UpdateChecker(private val context: Context) {
         // 自建 Worker 代理：域名自己控，国内一般比 GitHub 直连稳
         val proxy = "https://douyinapi.knightlsy.cn/api/download-apk?url=" +
             java.net.URLEncoder.encode(ghUrl, "UTF-8")
-        list.add(Candidate("自建代理", proxy, true))
+        list.add(Candidate(SELF_HOSTED_NAME, proxy, true))
         // 公共加速镜像（名字取域名，界面上好认是哪条）
         MIRRORS.forEach { mirror ->
             val shortName = mirror.trimEnd('/').substringAfter("//")
