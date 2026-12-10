@@ -3,7 +3,10 @@ name: Build APK
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
+    # 只有正式版 tag（X.Y.0，补丁号归零）才触发发版构建。
+    # 修个 bug 就打 tag 会让 Releases 变成流水账，用户也分不清哪个是稳定版；
+    # 日常改动推分支，需要测试包时手动 dispatch 测试构建。
+    tags: [ 'v*.0' ]
   workflow_dispatch:
 
 jobs:
@@ -107,15 +110,32 @@ jobs:
           name: app-release
           path: app-release*.apk
 
+      - name: Extract release notes for this tag
+        # RELEASE_NOTES.md 是人类维护的更新日志，可能同时留着几个版本的记录。
+        # Release body 只能取「当前 tag 那一节」，否则整份文件会被贴进每个 Release
+        # （历史上就是这样，导致每个 Release 的说明都有几百行）。
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          awk -v ver="## $TAG" '
+            $0 == ver { started=1; print; next }
+            started && /^## / { exit }
+            started { print }
+          ' RELEASE_NOTES.md | sed '/^$/d' > notes_current.md
+          if [ ! -s notes_current.md ]; then
+            echo "::error::RELEASE_NOTES.md 里没有 ## $TAG 这一节 —— 发版前先写好这一版的更新内容"
+            exit 1
+          fi
+          echo "本次 Release 说明："
+          cat notes_current.md
+
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: app-release*.apk
-          # 手写更新日志，手动维护在 RELEASE_NOTES.md。
-          # 之前是写死在这段 YAML 里的 —— 发版时忘了改，用户看到的还是 v1.7 的内容。
-          # 改成 body_path 后，发版只需要改 RELEASE_NOTES.md，版本控制里也有记录。
+          # 只贴当前版本这一节，见上面的 Extract release notes。
           generate_release_notes: false
-          body_path: RELEASE_NOTES.md
+          body_path: notes_current.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
