@@ -1,0 +1,94 @@
+name: Test Build
+
+# 测试构建：出正式签名包，但**不创建 Release**。
+#
+# 发版节奏是「日常测试走这里，攒够了才打 vX.Y.0 走正式发版」。
+# 补丁号不用动：测试包和线上版的 versionCode 关系由发版时统一决定，
+# 这里只要求 versionName/versionCode 已经是「下一个正式版」的值。
+#
+# 用法：Actions → Test Build → Run workflow。
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: '这一版改了什么（可选，只写在本页日志里）'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Restore signing key
+        env:
+          DOUYIN_KEYSTORE_B64: ${{ secrets.DOUYIN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DOUYIN_KEYSTORE_B64" ]; then
+            echo "$DOUYIN_KEYSTORE_B64" | base64 -d > release-key.jks
+          else
+            echo "::error::DOUYIN_KEYSTORE_B64 未配置，测试包将无法使用正式签名"
+            exit 1
+          fi
+
+      - name: Show target version
+        env:
+          # 走 env 而不是直接插进 run 脚本：用户输入不该被 shell 解释。
+          NOTE: ${{ inputs.note }}
+        run: |
+          V=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
+          C=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -1)
+          echo "构建目标：versionName=$V versionCode=$C"
+          echo "### 测试包 versionName=$V / versionCode=$C" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$NOTE" ]; then
+            echo "### 本次改动" >> "$GITHUB_STEP_SUMMARY"
+            echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "### 注意" >> "$GITHUB_STEP_SUMMARY"
+          echo "这是测试包，没有创建 Release。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build release APK
+        env:
+          DOUYIN_SYNC_API_URL: ${{ secrets.DOUYIN_SYNC_API_URL }}
+          DOUYIN_SYNC_API_KEY: ${{ secrets.DOUYIN_SYNC_API_KEY }}
+          DOUYIN_STORE_PASSWORD: ${{ secrets.DOUYIN_STORE_PASSWORD }}
+          DOUYIN_KEY_PASSWORD: ${{ secrets.DOUYIN_KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          ./gradlew assembleRelease --stacktrace 2>&1 | tee build_output.log
+
+      - name: Show compile errors
+        if: failure()
+        run: |
+          {
+            echo "## Build errors"
+            echo '```'
+            grep -E "(^e: |error:|FAILURE|What went wrong)" -A 3 build_output.log | head -120
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rename APK
+        run: |
+          V=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" "app-test-v$V.apk"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-test
+          path: app-test-*.apk
