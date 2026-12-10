@@ -46,14 +46,17 @@ jobs:
           fi
 
       - name: Show target version
+        env:
+          # 走 env 而不是直接插进 run 脚本：用户输入不该被 shell 解释。
+          NOTE: ${{ inputs.note }}
         run: |
           V=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
           C=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -1)
           echo "构建目标：versionName=$V versionCode=$C"
           echo "### 测试包 versionName=$V / versionCode=$C" >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "${{ inputs.note }}" ]; then
+          if [ -n "$NOTE" ]; then
             echo "### 本次改动" >> "$GITHUB_STEP_SUMMARY"
-            echo "${{ inputs.note }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "### 注意" >> "$GITHUB_STEP_SUMMARY"
           echo "这是测试包，没有创建 Release。" >> "$GITHUB_STEP_SUMMARY"
