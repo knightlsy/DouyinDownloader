@@ -2,6 +2,7 @@ package com.zz.douyin.hook;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -106,15 +107,25 @@ final class ImagePickerDialog {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp * 16, dp * 14, dp * 16, dp * 10);
 
+        // 这一对颜色必须自己定，不能交给 TextView 默认色：
+        // 背板用 resolveSurfaceColor 算（抖音没给 colorBackground 时落到浅色 #F7F7F7），
+        // 而 TextView 默认色跟随抖音主题（深色主题 → 浅字），两者来自不同来源，必然冲突。
+        final int surfaceColor = resolveSurfaceColor(activity);
+        final int contentColor = resolveContentColor(surfaceColor);
+        final int secondaryColor = resolveSecondaryColor(surfaceColor);
+        final int accentColor = resolveAccentColor(surfaceColor);
+
         TextView title = new TextView(activity);
         title.setText("选择要下载的图片");
         title.setTextSize(17f);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(contentColor);
         root.addView(title);
 
         final TextView summary = new TextView(activity);
         summary.setTextSize(12f);
         summary.setPadding(0, dp * 3, 0, dp * 8);
+        summary.setTextColor(secondaryColor);
         root.addView(summary);
 
         GridView grid = new GridView(activity);
@@ -141,7 +152,7 @@ final class ImagePickerDialog {
          */
         final Runnable[] refreshRef = new Runnable[1];
         final ImageAdapter adapter = new ImageAdapter(
-                activity, images, selected, cellSize, dp,
+                activity, images, selected, cellSize, dp, accentColor,
                 () -> {
                     Runnable target = refreshRef[0];
                     if (target != null) {
@@ -160,6 +171,7 @@ final class ImagePickerDialog {
 
         TextView toggleAll = new TextView(activity);
         toggleAll.setTextSize(13f);
+        toggleAll.setTextColor(contentColor);
         toggleAll.setPadding(dp * 4, dp * 8, dp * 4, dp * 8);
         actions.addView(toggleAll);
 
@@ -170,12 +182,14 @@ final class ImagePickerDialog {
         TextView cancel = new TextView(activity);
         cancel.setText("取消");
         cancel.setTextSize(14f);
+        cancel.setTextColor(contentColor);
         cancel.setPadding(dp * 14, dp * 10, dp * 14, dp * 10);
         actions.addView(cancel);
 
         TextView confirm = new TextView(activity);
         confirm.setTextSize(14f);
         confirm.setTypeface(null, android.graphics.Typeface.BOLD);
+        confirm.setTextColor(accentColor);
         confirm.setPadding(dp * 18, dp * 10, dp * 18, dp * 10);
         actions.addView(confirm);
 
@@ -191,7 +205,7 @@ final class ImagePickerDialog {
             // 圆角背板：不依赖宿主的卡片背景，自己画一层
             GradientDrawable background = new GradientDrawable();
             background.setCornerRadius(dp * 16);
-            background.setColor(resolveSurfaceColor(activity));
+            background.setColor(surfaceColor);
             root.setBackground(background);
             window.setLayout(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -203,7 +217,7 @@ final class ImagePickerDialog {
         refreshRef[0] = () -> {
             int count = selected.size();
             summary.setText(String.format(Locale.US, "已选 %d / %d 张", count, images.size()));
-            summary.setTextColor(count == 0 ? 0xFF999999 : 0xFFFF6B35);
+            summary.setTextColor(count == 0 ? secondaryColor : accentColor);
             toggleAll.setText(count == images.size() ? "取消全选" : "全选");
             confirm.setText(count == 0 ? "未选择" : "下载 " + count + " 张");
             confirm.setAlpha(count == 0 ? 0.4f : 1f);
@@ -274,6 +288,8 @@ final class ImagePickerDialog {
         private final Set<Integer> selected;
         private final int cellSize;
         private final int dp;
+        /** 复选框的勾选色：跟随背板明暗取深橙/亮橙，否则默认色在浅背板上发虚。 */
+        private final int accentColor;
         private final Runnable onSelectionChanged;
 
         ImageAdapter(
@@ -282,6 +298,7 @@ final class ImagePickerDialog {
                 Set<Integer> selected,
                 int cellSize,
                 int dp,
+                int accentColor,
                 Runnable onSelectionChanged
         ) {
             this.activity = activity;
@@ -289,6 +306,7 @@ final class ImagePickerDialog {
             this.selected = selected;
             this.cellSize = cellSize;
             this.dp = dp;
+            this.accentColor = accentColor;
             this.onSelectionChanged = onSelectionChanged;
         }
 
@@ -341,6 +359,7 @@ final class ImagePickerDialog {
                 CheckBox check = new CheckBox(activity);
                 check.setClickable(false);
                 check.setFocusable(false);
+                check.setButtonTintList(ColorStateList.valueOf(accentColor));
                 FrameLayout.LayoutParams checkParams = new FrameLayout.LayoutParams(
                         dp * 26, dp * 26
                 );
@@ -497,6 +516,51 @@ final class ImagePickerDialog {
         }
         return 0xFFF7F7F7;
     }
+
+    /**
+     * 相对亮度（WCAG 2.x 的相对亮度公式，0 = 纯黑，1 = 纯白）。
+     *
+     * 用来决定「这块背景上该用深字还是浅字」。不能只靠判断宿主是不是深色主题：
+     * 抖音的 theme 里没有 android:colorBackground，resolveSurfaceColor 会退到
+     * 兜底的浅色 #F7F7F7，而 TextView 的默认文字色仍然跟着宿主深色主题走 ——
+     * 于是白底配浅字，整个对话框的文字都糊成一片。
+     */
+    private static double relativeLuminance(int color) {
+        double r = ((color >> 16) & 0xFF) / 255.0;
+        double g = ((color >> 8) & 0xFF) / 255.0;
+        double b = (color & 0xFF) / 255.0;
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    /** 是这个背景偏亮吗。 */
+    private static boolean isLightSurface(int surface) {
+        return relativeLuminance(surface) > 0.5;
+    }
+
+    /**
+     * 主文字色。亮底用深字（对 #F7F7F7 约 13:1），暗底用浅字（对 #0C0B0A 约 17:1）。
+     *
+     * 一定要显式设：TextView 的默认色继承宿主主题，本对话框内部背板色
+     * 由 resolveSurfaceColor 独立决定，两者不是同源，默认值必然对不上。
+     */
+    private static int resolveContentColor(int surface) {
+        return isLightSurface(surface) ? 0xFF1C1612 : 0xFFF2EFEC;
+    }
+
+    /** 次要文字色（未选中提示、计数为空时的灰字）。 */
+    private static int resolveSecondaryColor(int surface) {
+        return isLightSurface(surface) ? 0xFF66615D : 0xFFB0AAA4;
+    }
+
+    /**
+     * 强调色（选中计数、下载按钮）。亮底用压暗的橙 #AC4A1B（对 #F7F7F7 约 5.6:1），
+     * 暗底用亮橙 #FF7A3A（对 #0C0B0A 约 7.3:1）。
+     * 原来不分深浅一律用 #FF6B35，在白底上只有 2.6:1，字发虚。
+     */
+    private static int resolveAccentColor(int surface) {
+        return isLightSurface(surface) ? 0xFFAC4A1B : 0xFFFF7A3A;
+    }
+
 
     /** 和播放链路一致的 UA，抖音 CDN 对陌生 UA 会限速 */
     private static final String PLAYER_LIKE_UA =
