@@ -184,6 +184,7 @@ final class ShareFunctionEntry {
      * {@code LJIILJJIL()}。我们那一项必须永远放行，否则点了没反应。
      *
      * <p>只对**我们自己的项**改返回值，宿主其它项原样 {@code chain.proceed()}。
+     * 41.6.0 起方法名为 LJLIL，旧版 LJLJJLL 仍按相同签名兼容。
      */
     private static void hookClickGuard(Class<?> adapter) {
         DouyinModule mod = module;
@@ -194,7 +195,9 @@ final class ShareFunctionEntry {
         for (Class<?> type = adapter; type != null && type != Object.class;
                 type = type.getSuperclass()) {
             for (Method method : type.getDeclaredMethods()) {
-                if (!"LJLJJLL".equals(method.getName())
+                // 41.6.0 将点击保护改名为 LJLIL；两个名字都接受，参数与返回类型校验不变。
+                if ((!"LJLIL".equals(method.getName())
+                        && !"LJLJJLL".equals(method.getName()))
                         || method.getParameterCount() != 4
                         || method.getReturnType() != boolean.class) {
                     continue;
@@ -207,7 +210,7 @@ final class ShareFunctionEntry {
             }
         }
         if (guard == null) {
-            HostMenuInjector.log("分享面板点击保护放弃：adapter 上没有 LJLJJLL(4 参)boolean");
+            HostMenuInjector.log("分享面板点击保护放弃：adapter 上没有 LJLIL/LJLJJLL(4 参)boolean");
             return;
         }
         try {
@@ -226,7 +229,8 @@ final class ShareFunctionEntry {
                         }
                         return chain.proceed();
                     });
-            HostMenuInjector.log("分享面板点击保护已挂钩：LJLJJLL（我们那一项永不被宿主吞掉）");
+            HostMenuInjector.log("分享面板点击保护已挂钩：" + guard.getName()
+                    + "（我们那一项永不被宿主吞掉）");
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板点击保护挂钩失败 ← " + error);
         }

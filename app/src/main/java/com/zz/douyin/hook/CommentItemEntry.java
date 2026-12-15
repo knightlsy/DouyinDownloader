@@ -34,7 +34,7 @@ import java.util.WeakHashMap;
  *
  * 注册入口（我们 hook 的就是它）：
  *   com.ss.android.ugc.aweme.sharer.panelmodel.base.PanelModel
- *     public LIZ(int key, ChannelModel model) : PanelModel
+ *     public LIZIZ(int key, ChannelModel model) : PanelModel   // 旧版方法名为 LIZ
  *       → SparseArray i.get(key)，没有就 put 一个新 ArrayList
  *       → ((ArrayList) i.get(key)).add(model)
  *       → return this
@@ -67,15 +67,15 @@ import java.util.WeakHashMap;
  *   基类 CommentLongPressItemModel.LJJI(int) 会 dismiss 面板 + 打埋点
  * </pre>
  *
- * <h3>为什么 hook PanelModel.LIZ 而不是 X.1SVa.LIZ</h3>
+ * <h3>为什么 hook PanelModel.LIZIZ（旧版 LIZ）而不是 X.1SVa.LIZ</h3>
  *
  * <p>{@code X.1SVa} 是混淆类名（{@code LX/1SVa;}），每版宿主都可能变；
- * {@code PanelModel} 是明文包名，且 {@code LIZ(int, ChannelModel)} 是**所有面板**
+ * {@code PanelModel} 是明文包名，且 {@code LIZIZ(int, ChannelModel)} 是**所有面板**
  * 注册子项的唯一入口。hook 它之后：
  * <ul>
  *   <li>只有当参数是 {@code CommentLongPressItemModel} 的实例时才动作 —— 分享面板等
  *       其它面板一个字节都不受影响；</li>
- *   <li>我们注入时**再调一次宿主自己的 {@code LIZ}**，宿主照原样把它塞进同一个
+ *   <li>我们注入时**再调一次宿主自己的注册方法**，宿主照原样把它塞进同一个
  *       SparseArray 槽位，后续 QUIModule 创建 / presenter 绑定 / ViewHolder 复用
  *       全部由宿主完成 —— 我们不造任何 View。</li>
  * </ul>
@@ -189,7 +189,7 @@ final class CommentItemEntry {
 
     // ---------------------------------------------------------------- 装载
 
-    /** 装载：只 hook 一个 PanelModel.LIZ。任何失败都只记日志。 */
+    /** 装载：只 hook 一个 PanelModel.LIZIZ（旧版 LIZ）。任何失败都只记日志。 */
     static void install(DouyinModule mod, ClassLoader loader) {
         if (installed) {
             return;
@@ -209,11 +209,16 @@ final class CommentItemEntry {
             commentClass = null;
         }
 
+        // 41.6.0 将注册入口改名为 LIZIZ；新名优先，旧版仍回退 LIZ。
         Method add = HostMenuInjector.methodInHierarchy(
-                panelModelClass, "LIZ", new Class<?>[]{int.class, channelModelClass});
+                panelModelClass, "LIZIZ", new Class<?>[]{int.class, channelModelClass});
+        if (add == null) {
+            add = HostMenuInjector.methodInHierarchy(
+                    panelModelClass, "LIZ", new Class<?>[]{int.class, channelModelClass});
+        }
         String problem = HostMenuInjector.shapeProblem(add, panelModelClass);
         if (problem != null) {
-            HostMenuInjector.log("评论面板数据注入不可用：PanelModel.LIZ(int,ChannelModel) "
+            HostMenuInjector.log("评论面板数据注入不可用：PanelModel.LIZIZ/LIZ(int,ChannelModel) "
                     + problem);
             return;
         }
@@ -249,8 +254,8 @@ final class CommentItemEntry {
                         return result;
                     });
             installed = true;
-            HostMenuInjector.log("评论面板数据注入已挂钩：PanelModel#LIZ(int,ChannelModel)"
-                    + "（往宿主自己的 SparseArray 槽位里加一项，不碰 View 树）");
+            HostMenuInjector.log("评论面板数据注入已挂钩：PanelModel#" + add.getName()
+                    + "(int,ChannelModel)（往宿主自己的 SparseArray 槽位里加一项，不碰 View 树）");
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板数据注入挂钩失败 ← " + error);
         }
@@ -274,7 +279,8 @@ final class CommentItemEntry {
             return;
         }
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            logOnce("PanelModel.LIZ：不在主线程，本次不注入（避免和宿主并发）");
+            logOnce("PanelModel." + addMethod.getName()
+                    + "：不在主线程，本次不注入（避免和宿主并发）");
             return;
         }
         if (Boolean.TRUE.equals(PROCESSED.get(panel))) {

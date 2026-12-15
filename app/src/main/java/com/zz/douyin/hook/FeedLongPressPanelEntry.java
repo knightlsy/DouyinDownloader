@@ -13,25 +13,25 @@ import java.util.List;
  *
  * <h3>跟评论面板为什么不一样</h3>
  *
- * <p>评论长按走 {@code PanelModel.LIZ(int, ChannelModel)} —— 一个方法收所有面板子项，
+ * <p>评论长按走 {@code PanelModel.LIZIZ(int, ChannelModel)}（旧版为 LIZ）—— 一个方法收所有面板子项，
  * 靠参数类型区分，见 {@link CommentItemEntry}。那套注入进去的只是「数据」，
  * 宿主自己负责渲染，不碰生命周期。
  *
  * <p>Feed 长按走 Kiwi {@code QUIModule} 模块树：每个操作项都是一个 Module 对象，
- * 继承 {@code LongPressPanelAbsModule}，由 {@code LongPressPanelConfigGroupModule.LJJIJ()}
- * 逐个造出来并自接线，再挂进树里渲染。<b>每个 Module 自带 presenter 和 View 构建流程</b>，
+ * 继承 {@code LongPressPanelAbsModule}，由 {@code LongPressPanelConfigGroupModule.LJJIIZ()}
+ * （旧版 LJJIJ）逐个造出来并自接线，再挂进树里渲染。<b>每个 Module 自带 presenter 和 View 构建流程</b>，
  * 所以只有一种做法能稳：<b>直接 new 宿主自己的 Module 实例挂上去</b>，
  * 绝不自己写子类 —— 那要补全套抽象方法，一处接不上就是整块面板空白。
  *
  * <h3>三处 hook</h3>
  *
  * <ol>
- *   <li>{@code LongPressPanelConfigGroupModule.LJJIJ()} —— 项级聚合点。宿主在这里 new 出
+ *   <li>{@code LongPressPanelConfigGroupModule.LJJIIZ()}（旧版 LJJIJ）—— 项级聚合点。宿主在这里 new 出
  *       全部面板项、赋 f/g/h 配置字段、调 LJJIIZI/LJJIIJ 接线、按 visibility 过滤。
  *       我们在它返回后往 List 追加一个实例，<b>宿主紧接着的接线循环会自动带它一起走</b>。</li>
- *   <li>{@code LppDownloadModule.LJIL(params)} —— 可见性。宿主这个「下载」项只对视频放行，
+ *   <li>{@code LppDownloadModule.LJIJ(params)}（旧版 LJIL）—— 可见性。宿主这个「下载」项只对视频放行，
  *       图文场景返回 8（GONE）。我们在自己实例上强制返回 0。</li>
- *   <li>{@code LppDownloadModule.LJJIJIIJIL(View)} —— 点击。宿主原逻辑走它自己的
+ *   <li>{@code LppDownloadModule.LJJIJ(View)}（旧版 LJJIJIIJIL）—— 点击。宿主原逻辑走它自己的
  *       ShareAction 链路；我们实例上改成走本模块的下载入口。</li>
  * </ol>
  *
@@ -81,7 +81,8 @@ final class FeedLongPressPanelEntry {
 
         final Method listBuilder = findListBuilder(groupClass);
         if (listBuilder == null) {
-            HookFailure.record(HookFailure.METHOD_ABSENT, "LongPressPanelConfigGroupModule.LJJIJ()", null);
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    "LongPressPanelConfigGroupModule.LJJIIZ()/LJJIJ() 均不存在", null);
             return;
         }
         try {
@@ -99,11 +100,16 @@ final class FeedLongPressPanelEntry {
                         return result;
                     });
         } catch (Throwable error) {
-            HookFailure.record(HookFailure.METHOD_ABSENT, "hook LJJIJ 失败", error);
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    "hook " + listBuilder.getName() + " 失败", error);
             return;
         }
 
-        final Method visibility = findSingleArg(downloadClass, "LJIL", int.class);
+        // 可见性与点击方法同样按 41.6.0 新名优先、旧名兜底，兼容两个宿主版本。
+        Method visibility = findSingleArg(downloadClass, "LJIJ", int.class);
+        if (visibility == null) {
+            visibility = findSingleArg(downloadClass, "LJIL", int.class);
+        }
         if (visibility != null) {
             final Class<?> visibilityReturn = visibility.getReturnType();
             try {
@@ -124,13 +130,18 @@ final class FeedLongPressPanelEntry {
                             return chain.proceed();
                         });
             } catch (Throwable error) {
-                HookFailure.record(HookFailure.METHOD_ABSENT, "hook LJIL 失败", error);
+                HookFailure.record(HookFailure.METHOD_ABSENT,
+                        "hook " + visibility.getName() + " 失败", error);
             }
         } else {
-            HookFailure.record(HookFailure.METHOD_ABSENT, "LppDownloadModule.LJIL 不存在", null);
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    "LppDownloadModule.LJIJ/LJIL 均不存在", null);
         }
 
-        final Method click = findSingleArg(downloadClass, "LJJIJIIJIL", void.class);
+        Method click = findSingleArg(downloadClass, "LJJIJ", void.class);
+        if (click == null) {
+            click = findSingleArg(downloadClass, "LJJIJIIJIL", void.class);
+        }
         if (click != null) {
             try {
                 module.hook(click)
@@ -151,10 +162,12 @@ final class FeedLongPressPanelEntry {
                             return chain.proceed();
                         });
             } catch (Throwable error) {
-                HookFailure.record(HookFailure.METHOD_ABSENT, "hook LJJIJIIJIL 失败", error);
+                HookFailure.record(HookFailure.METHOD_ABSENT,
+                        "hook " + click.getName() + " 失败", error);
             }
         } else {
-            HookFailure.record(HookFailure.METHOD_ABSENT, "LppDownloadModule.LJJIJIIJIL 不存在", null);
+            HookFailure.record(HookFailure.METHOD_ABSENT,
+                    "LppDownloadModule.LJJIJ/LJJIJIIJIL 均不存在", null);
         }
 
         HostMenuInjector.log("长按面板注入已装载");
@@ -181,7 +194,7 @@ final class FeedLongPressPanelEntry {
                 continue;
             }
             if (OUR_ID.equals(readField(item, "g"))) {
-                // LJJIJ 每个配置分组各调一次，同一面板会进来多次：已经加过就不再重复。
+                // 列表构建方法每个配置分组各调一次，同一面板会进来多次：已经加过就不再重复。
                 return;
             }
             if (downloadClass.isInstance(item)) {
@@ -326,20 +339,22 @@ final class FeedLongPressPanelEntry {
 
     // ------------------------------------------------------------------ 反射工具
 
-    /** 找 {@code LJJIJ()}：无参、返回 List。 */
+    /** 找列表构建方法：41.6.0 的 LJJIIZ() 优先，旧版 LJJIJ() 兜底；均为无参、返回 List。 */
     private static Method findListBuilder(Class<?> type) {
-        for (Method method : type.getDeclaredMethods()) {
-            if (!"LJJIJ".equals(method.getName())) {
-                continue;
+        for (String name : new String[]{"LJJIIZ", "LJJIJ"}) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (!name.equals(method.getName())) {
+                    continue;
+                }
+                if (method.getParameterTypes().length != 0) {
+                    continue;
+                }
+                if (!List.class.isAssignableFrom(method.getReturnType())) {
+                    continue;
+                }
+                method.setAccessible(true);
+                return method;
             }
-            if (method.getParameterTypes().length != 0) {
-                continue;
-            }
-            if (!List.class.isAssignableFrom(method.getReturnType())) {
-                continue;
-            }
-            method.setAccessible(true);
-            return method;
         }
         return null;
     }

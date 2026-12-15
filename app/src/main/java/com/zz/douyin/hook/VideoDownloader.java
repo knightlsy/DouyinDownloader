@@ -41,8 +41,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.zip.GZIPInputStream;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 final class VideoDownloader {
     /** 点击下载时回调，用于在播放地址过期后重新读取当前作品。 */
@@ -56,8 +60,19 @@ final class VideoDownloader {
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "DouyinNoWatermarkDownload");
+    private static final AtomicInteger DOWNLOAD_THREAD_IDS = new AtomicInteger();
+    private static final AtomicInteger IMAGE_THREAD_IDS = new AtomicInteger();
+    // 图集不再逐张排队；固定 3 个 daemon 线程同时服务视频/音频任务，ACTIVE 仍负责去重。
+    private static final ExecutorService WORKER = Executors.newFixedThreadPool(3, runnable -> {
+        Thread thread = new Thread(runnable,
+                "DouyinNoWatermarkDownload-" + DOWNLOAD_THREAD_IDS.getAndIncrement());
+        thread.setDaemon(true);
+        return thread;
+    });
+    // 子任务不能提交回 WORKER 再原地等待：三个图集批次会把 WORKER 全部占住并互相等死。
+    private static final ExecutorService IMAGE_WORKER = Executors.newFixedThreadPool(3, runnable -> {
+        Thread thread = new Thread(runnable,
+                "DouyinNoWatermarkImageDownload-" + IMAGE_THREAD_IDS.getAndIncrement());
         thread.setDaemon(true);
         return thread;
     });
@@ -393,121 +408,56 @@ final class VideoDownloader {
             throw new IOException("没有可下载的图片");
         }
         int total = candidates.size();
+        AtomicInteger completedCount = new AtomicInteger();
+        List<Callable<ImageItemResult>> tasks = new ArrayList<>(total);
+        for (int index = 0; index < total; index++) {
+            final int position = index + 1;
+            final FeedContentTracker.ImageUrl image = candidates.get(index);
+            tasks.add(() -> {
+                showProgress(context, "正在保存图片… 已完成 "
+                        + completedCount.get() + "/" + total);
+                try {
+                    // 每张开始前都检查总开关；单张失败只记自己的结果，不取消其它图片。
+                    ensureEnabled();
+                    return downloadOneImage(context, image, baseName, position, total);
+                } catch (IOException | RuntimeException | OutOfMemoryError error) {
+                    return ImageItemResult.failure(describe(error));
+                } finally {
+                    int finished = completedCount.incrementAndGet();
+                    showProgress(context, "正在保存图片… 已完成 " + finished + "/" + total);
+                }
+            });
+        }
+
+        List<Future<ImageItemResult>> results;
+        try {
+            // 独立执行器限 3 路并发；invokeAll 等全部结束后再汇总，避免共享计数器竞争。
+            results = IMAGE_WORKER.invokeAll(tasks);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("图片下载已取消", error);
+        }
+
         int saved = 0;
-        // 收集实际落盘的文件名，一起交给 publishHistory —— 否则历史里的
-        // 图集记录看不到任何文件名
+        // 在主任务里按原下标汇总：文件名与失败顺序稳定，两个集合无需跨线程写。
         List<String> savedFiles = new ArrayList<>();
         List<String> failures = new ArrayList<>();
-        for (int index = 0; index < total; index++) {
-            ensureEnabled();
-            int position = index + 1;
-            showProgress(context, "正在保存图片 " + position + "/" + total + "…");
-            FeedContentTracker.ImageUrl image = candidates.get(index);
-            String lastError = null;
-            boolean savedThis = false;
-            for (String url : image.urls) {
-                File temp = null;
-                File prepared = null;
-                try {
-                    ensureEnabled();
-                    temp = File.createTempFile(
-                            "douxianren-image-",
-                            ".tmp",
-                            context.getCacheDir()
-                    );
-                    String contentType = downloadToFile(url, temp);
-                    if (isGzip(temp)) {
-                        File expanded = gunzip(context, temp);
-                        if (!temp.delete()) {
-                            Log.w(DouyinModule.TAG, "could not delete gzipped image");
-                        }
-                        temp = expanded;
-                    }
-                    String mime = sniffImageMime(temp);
-                    if (mime == null) {
-                        // 未知容器（例如服务端临时改用的新格式）时以 CDN 声明的类型为准。
-                        mime = imageMimeFrom(contentType);
-                    }
-                    if (mime == null) {
-                        throw new IOException("图片数据无效（" + probe(temp)
-                                + " type=" + contentType + "）");
-                    }
-                    // AVIF/HEIC 在相册里经常只显示“格式损坏”，先校验再转成 JPEG。
-                    PreparedImage normalized = normalizeImage(context, temp, mime);
-                    prepared = normalized.file;
-                    String fileName = total == 1
-                            ? baseName + extensionOf(normalized.mime)
-                            : baseName + '_' + position + extensionOf(normalized.mime);
-                    // 主图必须是 JPEG 才能合成 —— PNG/GIF 进来 mux 会把 FFE1 段
-                    // 硬塞进 PNG 流，产出一个打不开的文件。Kotlin 原版有
-                    // ext == "jpg" 守卫，移植时漏掉了。
-                    boolean canMuxLive = image.isLive()
-                            && "image/jpeg".equals(normalized.mime);
-                    if (image.isLive() && !canMuxLive) {
-                        Log.w(DouyinModule.TAG,
-                                "实况图主图不是 JPEG（" + normalized.mime + "），跳过动态合成");
-                    }
-                    if (canMuxLive) {
-                        // 实况图：只存静帧等于把动态效果丢了。
-                        // 合成失败就退回静态图 —— 有张图总比报错好，但要留下日志。
-                        try {
-                            File liveFile = buildLivePhoto(context, prepared, image.liveVideoUrl);
-                            String liveName = total == 1
-                                    ? baseName + "_live.jpg"
-                                    : baseName + '_' + position + "_live.jpg";
-                            publishFile(context, liveFile, liveName, "image/jpeg");
-                            // 先取大小再删 —— 反过来日志里永远是 bytes=0
-                            long liveSize = liveFile.length();
-                            if (!liveFile.delete()) {
-                                Log.w(DouyinModule.TAG, "could not delete muxed live photo temp");
-                            }
-                            Log.i(DouyinModule.TAG,
-                                    "live photo saved: index=" + position + "/" + total
-                                            + " bytes=" + liveSize
-                                            + " file=" + liveName);
-                            savedFiles.add(liveName);
-                            saved++;
-                            savedThis = true;
-                            break;
-                        } catch (Exception | OutOfMemoryError liveError) {
-                            // 必须连 OutOfMemoryError 一起接：全内存合成时大实况视频会撑爆堆，
-                            // 那是个 Error 不是 Exception。漏掉它的话不会退回静态图，
-                            // 而是把整张图判失败、换下一个镜像重试 —— 对同一张大图
-                            // 再走一遍全内存路径，可能连环 OOM。
-                            Log.w(DouyinModule.TAG,
-                                    "实况合成失败，退回静态图 index=" + position, liveError);
-                        }
-                    }
-                    publishFile(context, prepared, fileName, normalized.mime);
-                    Log.i(DouyinModule.TAG,
-                            "image saved: index=" + position + "/" + total
-                                    + " host=" + hostOf(url)
-                                    + " bytes=" + prepared.length()
-                                    + " sourceMime=" + mime
-                                    + " mime=" + normalized.mime
-                                    + " file=" + fileName);
-                    savedFiles.add(fileName);
-                    saved++;
-                    savedThis = true;
-                    break;
-                } catch (IOException | RuntimeException | OutOfMemoryError error) {
-                    lastError = describe(error);
-                    Log.w(DouyinModule.TAG,
-                            "image candidate failed: index=" + position + "/" + total
-                                    + " host=" + hostOf(url)
-                                    + " urls=" + image.urls.size(),
-                            error);
-                } finally {
-                    if (temp != null && !temp.delete()) {
-                        Log.w(DouyinModule.TAG, "could not delete temporary image");
-                    }
-                    if (prepared != null && prepared != temp && !prepared.delete()) {
-                        Log.w(DouyinModule.TAG, "could not delete converted image");
-                    }
-                }
+        for (int index = 0; index < results.size(); index++) {
+            ImageItemResult result;
+            try {
+                result = results.get(index).get();
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new IOException("图片下载已取消", error);
+            } catch (ExecutionException error) {
+                Throwable cause = error.getCause() == null ? error : error.getCause();
+                result = ImageItemResult.failure(describe(cause));
             }
-            if (!savedThis) {
-                failures.add(position + "：" + (lastError == null ? "图片下载失败" : lastError));
+            if (result.error == null) {
+                saved++;
+                savedFiles.add(result.fileName);
+            } else {
+                failures.add((index + 1) + "：" + result.error);
             }
         }
         Log.i(DouyinModule.TAG, "image download finished: aid=" + snapshot.aid
@@ -526,6 +476,130 @@ final class VideoDownloader {
                     .withFiles(savedFiles);
     }
 
+    /** 下载并发布一张图；所有镜像都失败时返回自己的错误，由调用方继续汇总其它图片。 */
+    private static ImageItemResult downloadOneImage(
+            Context context,
+            FeedContentTracker.ImageUrl image,
+            String baseName,
+            int position,
+            int total
+    ) {
+        String lastError = null;
+        for (String url : image.urls) {
+            // URL 决定路径：本次换 UA/镜像重试及用户再次点击，都能复用未下完的字节。
+            File temp = resumableTempFile(context, "image", url, ".tmp");
+            File prepared = null;
+            boolean downloadComplete = false;
+            try {
+                ensureEnabled();
+                String contentType = downloadToFile(url, temp);
+                downloadComplete = true;
+                if (isGzip(temp)) {
+                    File expanded = gunzip(context, temp);
+                    if (!temp.delete()) {
+                        Log.w(DouyinModule.TAG, "could not delete gzipped image");
+                    }
+                    temp = expanded;
+                }
+                String mime = sniffImageMime(temp);
+                if (mime == null) {
+                    // 未知容器（例如服务端临时改用的新格式）时以 CDN 声明的类型为准。
+                    mime = imageMimeFrom(contentType);
+                }
+                if (mime == null) {
+                    throw new IOException("图片数据无效（" + probe(temp)
+                            + " type=" + contentType + "）");
+                }
+                // AVIF/HEIC 在相册里经常只显示“格式损坏”，先校验再转成 JPEG。
+                PreparedImage normalized = normalizeImage(context, temp, mime);
+                prepared = normalized.file;
+                String fileName = total == 1
+                        ? baseName + extensionOf(normalized.mime)
+                        : baseName + '_' + position + extensionOf(normalized.mime);
+                // 主图必须是 JPEG 才能合成 —— PNG/GIF 进来 mux 会把 FFE1 段
+                // 硬塞进 PNG 流，产出一个打不开的文件。Kotlin 原版有
+                // ext == "jpg" 守卫，移植时漏掉了。
+                boolean canMuxLive = image.isLive()
+                        && "image/jpeg".equals(normalized.mime);
+                if (image.isLive() && !canMuxLive) {
+                    Log.w(DouyinModule.TAG,
+                            "实况图主图不是 JPEG（" + normalized.mime + "），跳过动态合成");
+                }
+                if (canMuxLive) {
+                    // 实况图：只存静帧等于把动态效果丢了。
+                    // 合成失败就退回静态图 —— 有张图总比报错好，但要留下日志。
+                    try {
+                        File liveFile = buildLivePhoto(context, prepared, image.liveVideoUrl);
+                        String liveName = total == 1
+                                ? baseName + "_live.jpg"
+                                : baseName + '_' + position + "_live.jpg";
+                        publishFile(context, liveFile, liveName, "image/jpeg");
+                        // 先取大小再删 —— 反过来日志里永远是 bytes=0
+                        long liveSize = liveFile.length();
+                        if (!liveFile.delete()) {
+                            Log.w(DouyinModule.TAG, "could not delete muxed live photo temp");
+                        }
+                        Log.i(DouyinModule.TAG,
+                                "live photo saved: index=" + position + "/" + total
+                                        + " bytes=" + liveSize
+                                        + " file=" + liveName);
+                        return ImageItemResult.success(liveName);
+                    } catch (Exception | OutOfMemoryError liveError) {
+                        // 必须连 OutOfMemoryError 一起接：全内存合成时大实况视频会撑爆堆，
+                        // 那是个 Error 不是 Exception。漏掉它的话不会退回静态图，
+                        // 而是把整张图判失败、换下一个镜像重试 —— 对同一张大图
+                        // 再走一遍全内存路径，可能连环 OOM。
+                        Log.w(DouyinModule.TAG,
+                                "实况合成失败，退回静态图 index=" + position, liveError);
+                    }
+                }
+                publishFile(context, prepared, fileName, normalized.mime);
+                Log.i(DouyinModule.TAG,
+                        "image saved: index=" + position + "/" + total
+                                + " host=" + hostOf(url)
+                                + " bytes=" + prepared.length()
+                                + " sourceMime=" + mime
+                                + " mime=" + normalized.mime
+                                + " file=" + fileName);
+                return ImageItemResult.success(fileName);
+            } catch (IOException | RuntimeException | OutOfMemoryError error) {
+                lastError = describe(error);
+                Log.w(DouyinModule.TAG,
+                        "image candidate failed: index=" + position + "/" + total
+                                + " host=" + hostOf(url)
+                                + " urls=" + image.urls.size(),
+                        error);
+            } finally {
+                // 半截响应必须留下供 Range 续传；完整下载后才恢复原有一律清理的行为。
+                if (downloadComplete && temp != null && !temp.delete()) {
+                    Log.w(DouyinModule.TAG, "could not delete temporary image");
+                }
+                if (prepared != null && prepared != temp && !prepared.delete()) {
+                    Log.w(DouyinModule.TAG, "could not delete converted image");
+                }
+            }
+        }
+        return ImageItemResult.failure(lastError == null ? "图片下载失败" : lastError);
+    }
+
+    private static final class ImageItemResult {
+        final String fileName;
+        final String error;
+
+        private ImageItemResult(String fileName, String error) {
+            this.fileName = fileName;
+            this.error = error;
+        }
+
+        static ImageItemResult success(String fileName) {
+            return new ImageItemResult(fileName, null);
+        }
+
+        static ImageItemResult failure(String error) {
+            return new ImageItemResult(null, error);
+        }
+    }
+
     /** 图片先解码校验，AVIF/HEIC 转成 JPEG，避免相册把合法图片显示成乱码。 */
 
     /**
@@ -536,10 +610,12 @@ final class VideoDownloader {
      */
     private static File buildLivePhoto(Context context, File jpeg, String videoUrl)
             throws IOException {
-        File mp4 = File.createTempFile("douxianren-live-", ".mp4", context.getCacheDir());
+        File mp4 = resumableTempFile(context, "live", videoUrl, ".mp4");
         File out = File.createTempFile("douxianren-livejpg-", ".jpg", context.getCacheDir());
+        boolean downloadComplete = false;
         try {
             downloadBinary(videoUrl, mp4, "video/mp4,video/*;q=0.9,*/*;q=0.5");
+            downloadComplete = true;
             byte[] mp4Bytes = readAllBytes(mp4);
             // 只判大小是不够的：CDN 的错误页动辄几十 KB，靠 >1KB 拦不住。
             // 看 ftyp 盒才是真的在验「这是不是 MP4」。
@@ -558,7 +634,8 @@ final class VideoDownloader {
             }
             throw error;
         } finally {
-            if (!mp4.delete()) {
+            // 网络中断时保留半截 MP4 供下次 Range 续传，完整下载后才清理。
+            if (downloadComplete && !mp4.delete()) {
                 Log.w(DouyinModule.TAG, "清理临时实况视频失败");
             }
         }
@@ -573,9 +650,9 @@ final class VideoDownloader {
         for (boolean appAgent : new boolean[]{true, false}) {
             HttpURLConnection connection = null;
             try {
-                connection = openConnection(url, appAgent);
-                connection.setRequestProperty("Accept", accept);
-                int status = connection.getResponseCode();
+                ResumableDownload download = openResumableDownload(url, target, appAgent, accept);
+                connection = download.connection;
+                int status = download.status;
                 if (status < 200 || status >= 300) {
                     throw new IOException("HTTP " + status);
                 }
@@ -584,20 +661,24 @@ final class VideoDownloader {
                         && contentType.toLowerCase(Locale.ROOT).contains("text/html")) {
                     throw new IOException("返回的是网页不是视频：" + contentType);
                 }
+                long bytes;
                 try (InputStream input = connection.getInputStream();
-                     OutputStream output = new FileOutputStream(target)) {
-                    long bytes = copy(input, output);
-                    if (bytes <= 0) {
-                        throw new IOException("响应为空");
-                    }
+                     OutputStream output = new FileOutputStream(target, download.append)) {
+                    bytes = copy(input, output);
+                }
+                long expected = connection.getContentLengthLong();
+                if (bytes <= 0 || (expected > 0 && bytes != expected)) {
+                    throw new IOException("响应不完整");
                 }
                 return;
-            } catch (IOException error) {
-                lastError = error;
-            } finally {
+            } catch (IOException | RuntimeException error) {
+                // 成功路径只关闭输入/输出流，让 OkHttp 归还并复用连接；异常才主动断开。
                 if (connection != null) {
                     connection.disconnect();
                 }
+                lastError = error instanceof IOException
+                        ? (IOException) error
+                        : new IOException(describe(error), error);
             }
         }
         throw lastError == null ? new IOException("实况视频下载失败") : lastError;
@@ -816,14 +897,14 @@ final class VideoDownloader {
                             + " bytes=" + mp3.length() + " file=" + fileName);
                     return DownloadResult.completed(fileName);
                 } catch (IOException | RuntimeException error) {
+                    // 正常读完并关流即可复用底层 OkHttp 连接，只有异常才 disconnect。
+                    if (connection != null) connection.disconnect();
                     lastError = new IOException(describe(error), error);
                     Log.w(DouyinModule.TAG, "audio candidate failed: " + candidate.source, error);
                     if (!refreshed && index == attempts.size() - 1) {
                         refreshed = true;
                         attempts.addAll(freshPlayUrls(snapshot, refresher));
                     }
-                } finally {
-                    if (connection != null) connection.disconnect();
                 }
             }
             return DownloadResult.failed(lastError == null ? null : describe(lastError));
@@ -850,11 +931,15 @@ final class VideoDownloader {
         for (int index = 0; index < attempts.size(); index++) {
             FeedContentTracker.PlayUrl candidate = attempts.get(index);
             HttpURLConnection connection = null;
-            File temp = null;
+            // 每个 URL 使用固定缓存名，重试和再次点击都能从已有长度继续。
+            File temp = resumableTempFile(context, "video", candidate.url, ".mp4");
+            boolean downloadComplete = false;
             try {
                 ensureEnabled();
-                connection = openConnection(candidate.url, true);
-                int status = connection.getResponseCode();
+                ResumableDownload download = openResumableDownload(
+                        candidate.url, temp, true, null);
+                connection = download.connection;
+                int status = download.status;
                 if (status < 200 || status >= 300) {
                     throw new IOException("HTTP " + status);
                 }
@@ -866,20 +951,17 @@ final class VideoDownloader {
                     throw new IOException("返回的不是视频数据");
                 }
 
-                temp = File.createTempFile(
-                        "douxianren-video-",
-                        ".mp4",
-                        context.getCacheDir()
-                );
                 long bytes;
                 try (InputStream input = connection.getInputStream();
-                     OutputStream output = new FileOutputStream(temp)) {
+                     OutputStream output = new FileOutputStream(temp, download.append)) {
                     bytes = copy(input, output);
                 }
                 long expected = connection.getContentLengthLong();
                 if (bytes <= 0L || (expected > 0 && expected != bytes)) {
                     throw new IOException("视频数据不完整");
                 }
+                downloadComplete = true;
+                long totalBytes = download.offset + bytes;
 
                 String tracks = inspectVideo(temp);
                 ensureEnabled();
@@ -889,7 +971,7 @@ final class VideoDownloader {
                                 + " source=" + candidate.source
                                 + " codec=" + candidate.codec
                                 + " host=" + Uri.parse(candidate.url).getHost()
-                                + " bytes=" + bytes
+                                + " bytes=" + totalBytes
                                 + " tracks=" + tracks
                                 + " file=" + fileName);
                 if (candidate.isByteVc1()) {
@@ -899,6 +981,10 @@ final class VideoDownloader {
                 }
                 return DownloadResult.completed(fileName);
             } catch (IOException | RuntimeException error) {
+                // 正常路径不关底层连接；只有异常响应或读写失败才放弃这条连接。
+                if (connection != null) {
+                    connection.disconnect();
+                }
                 lastError = error;
                 Log.w(DouyinModule.TAG,
                         "download candidate failed: aid=" + snapshot.aid
@@ -911,10 +997,8 @@ final class VideoDownloader {
                     attempts.addAll(freshPlayUrls(snapshot, refresher));
                 }
             } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
-                if (temp != null && !temp.delete()) {
+                // 半截文件是下次续传的依据；完整文件在 publish/校验结束后照常删除。
+                if (downloadComplete && !temp.delete()) {
                     Log.w(DouyinModule.TAG, "could not delete temporary video");
                 }
             }
@@ -1033,14 +1117,15 @@ final class VideoDownloader {
         for (boolean appAgent : new boolean[]{true, false}) {
             HttpURLConnection connection = null;
             try {
-                connection = openConnection(url, appAgent);
-                // 明确要 JPEG/PNG/WebP，CDN 就不会按 */* 返回 AVIF/HEIC 这类相册容易
-                // 识别失败的容器；仍返回其它格式时后面还有解码校验和转码兜底。
-                connection.setRequestProperty(
-                        "Accept",
+                ResumableDownload download = openResumableDownload(
+                        url,
+                        target,
+                        appAgent,
+                        // 明确要 JPEG/PNG/WebP，避免 CDN 按 */* 返回相册难识别的容器。
                         "image/jpeg,image/png,image/webp,image/*;q=0.8"
                 );
-                int status = connection.getResponseCode();
+                connection = download.connection;
+                int status = download.status;
                 if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
                 String contentType = connection.getContentType();
                 if (contentType != null && (contentType.startsWith("text/")
@@ -1049,24 +1134,95 @@ final class VideoDownloader {
                 }
                 long bytes;
                 try (InputStream input = connection.getInputStream();
-                     OutputStream output = new FileOutputStream(target)) {
+                     OutputStream output = new FileOutputStream(target, download.append)) {
                     bytes = copy(input, output);
                 }
+                // 206 的 Content-Length 是本次剩余字节数，不包含已经落盘的 offset。
                 long expected = connection.getContentLengthLong();
                 if (bytes <= 0L || (expected > 0 && expected != bytes)) {
                     throw new IOException("图片数据不完整");
                 }
                 return contentType;
             } catch (IOException | RuntimeException error) {
+                // 流正常读完并 close 后由 OkHttp 复用连接，异常时才需要 disconnect。
+                if (connection != null) connection.disconnect();
                 lastError = new IOException(describe(error), error);
                 Log.w(DouyinModule.TAG,
                         "image download attempt failed: agent=" + (appAgent ? "app" : "browser"),
                         error);
-            } finally {
-                if (connection != null) connection.disconnect();
             }
         }
         throw lastError == null ? new IOException("图片下载失败") : lastError;
+    }
+
+    /** 同一 URL 始终映射到同一缓存文件，随机临时名会让断点字节在下一次请求时找不到。 */
+    private static File resumableTempFile(
+            Context context,
+            String kind,
+            String url,
+            String extension
+    ) {
+        return new File(context.getCacheDir(),
+                "douxianren-" + kind + '-' + Integer.toHexString(url.hashCode()) + extension);
+    }
+
+    /**
+     * 打开支持续传的响应。200 覆盖、206 追加、已有文件收到 416 时删除并只重试一次普通请求。
+     */
+    private static ResumableDownload openResumableDownload(
+            String url,
+            File target,
+            boolean appAgent,
+            String accept
+    ) throws IOException {
+        long offset = target.isFile() ? target.length() : 0L;
+        HttpURLConnection connection = null;
+        try {
+            connection = openConnection(url, appAgent);
+            if (accept != null) connection.setRequestProperty("Accept", accept);
+            if (offset > 0L) {
+                connection.setRequestProperty("Range", "bytes=" + offset + '-');
+            }
+            int status = connection.getResponseCode();
+            if (status == 416 && offset > 0L) {
+                // 本地长度可能已等于完整文件，也可能是旧坏块；不能直接追加，清掉后从头下。
+                connection.disconnect();
+                if (target.exists() && !target.delete()) {
+                    throw new IOException("HTTP 416，且无法清理旧缓存");
+                }
+                offset = 0L;
+                connection = openConnection(url, appAgent);
+                if (accept != null) connection.setRequestProperty("Accept", accept);
+                status = connection.getResponseCode();
+            }
+            boolean append = offset > 0L && status == HttpURLConnection.HTTP_PARTIAL;
+            if (append) {
+                String contentRange = connection.getHeaderField("Content-Range");
+                String expectedPrefix = "bytes " + offset + '-';
+                if (contentRange == null || !contentRange.trim().startsWith(expectedPrefix)) {
+                    throw new IOException("Content-Range 起始位置不匹配：" + contentRange);
+                }
+            }
+            return new ResumableDownload(connection, status, offset, append);
+        } catch (IOException | RuntimeException error) {
+            // helper 内部失败时调用方还拿不到 connection，必须在这里完成异常清理。
+            if (connection != null) connection.disconnect();
+            throw error;
+        }
+    }
+
+    private static final class ResumableDownload {
+        final HttpURLConnection connection;
+        final int status;
+        final long offset;
+        final boolean append;
+
+        ResumableDownload(HttpURLConnection connection, int status, long offset, boolean append) {
+            this.connection = connection;
+            this.status = status;
+            this.offset = offset;
+            this.append = append;
+        }
     }
 
     private static void publishFile(

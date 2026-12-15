@@ -117,7 +117,13 @@ final class FeedContentTracker {
         }
 
         try {
-            Method onPageSelected = panelClass.getDeclaredMethod("y0", int.class);
+            Method onPageSelected;
+            try {
+                // 41.6.0 将翻页回调改名为 LLLLLLL；新名优先，旧版回退 y0。
+                onPageSelected = panelClass.getDeclaredMethod("LLLLLLL", int.class);
+            } catch (NoSuchMethodException ignored) {
+                onPageSelected = panelClass.getDeclaredMethod("y0", int.class);
+            }
             module.hook(onPageSelected)
                     .setId("douyin-immersive-feed-page-selected")
                     .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
