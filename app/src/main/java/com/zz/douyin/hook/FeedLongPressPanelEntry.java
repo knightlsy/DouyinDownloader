@@ -236,18 +236,46 @@ final class FeedLongPressPanelEntry {
             // 项 id 用自己的，宿主会拿 g 做埋点和去重。
             setField(ours, "g", OUR_ID);
 
-            // 接线三件套，顺序与 ConfigGroupModule.LJJIJ 内部循环一致：
-            //   e = params（LJJIIZI）、b = 上下文（LJJIIJ）、d = 组件持有者（直接写字段）
-            Object params = callNoArg(group, "LJIIZILJ");
-            Object context = callNoArg(group, "LJIILLIIL");
-            Object holder = callNoArg(group, "LJIILL");
-            if (params == null || context == null || holder == null) {
-                HookFailure.record(HookFailure.FIELD_ABSENT, "LppDownloadModule 接线参数 params 为 null", null);
-                return null;
+            // 接线。41.6.0 起宿主把接线方式改了（setter 换名 + 去掉了 context 参数）：
+            //   41.6.0: params=group.LJIILJJIL()（字段 e），presenter=group.LJIIJJI() → 字段 d，
+            //           link=group.LJIILIIL() → ours.LJJII(link)（字段 b）；
+            //           ours 侧 params setter = LJJIII
+            //   旧版:   params=LJIIZILJ()、context=LJIILLIIL()、holder=LJIILL()
+            //           ours 侧 LJJIIZI(params)、LJJIIJ(context)、字段 d = holder
+            Object params = callNoArg(group, "LJIILJJIL");
+            if (params != null) {
+                callOneArg(ours, "LJJIII", params);
+                if (readField(ours, "e") == null) {
+                    setField(ours, "e", params);
+                }
+                Object presenter = callNoArg(group, "LJIIJJI");
+                if (presenter != null) {
+                    setField(ours, "d", presenter);
+                }
+                Object link = callNoArg(group, "LJIILIIL");
+                if (link != null) {
+                    callOneArg(ours, "LJJII", link);
+                    if (readField(ours, "b") == null) {
+                        setField(ours, "b", link);
+                    }
+                }
+                if (readField(ours, "e") == null || readField(ours, "d") == null) {
+                    HookFailure.record(HookFailure.FIELD_ABSENT,
+                            "LppDownloadModule 接线字段 e/d（41.6.0）", null);
+                    return null;
+                }
+            } else {
+                Object oldParams = callNoArg(group, "LJIIZILJ");
+                Object context = callNoArg(group, "LJIILLIIL");
+                Object holder = callNoArg(group, "LJIILL");
+                if (oldParams == null || context == null || holder == null) {
+                    HookFailure.record(HookFailure.FIELD_ABSENT, "LppDownloadModule 接线参数 params 为 null", null);
+                    return null;
+                }
+                callOneArg(ours, "LJJIIZI", oldParams);
+                callOneArg(ours, "LJJIIJ", context);
+                setField(ours, "d", holder);
             }
-            callOneArg(ours, "LJJIIZI", params);
-            callOneArg(ours, "LJJIIJ", context);
-            setField(ours, "d", holder);
 
             // 写完读回：任何一项没落进去，这个项点起来就是空指针，宁可不注入。
             if (!OUR_ID.equals(readField(ours, "g")) || readField(ours, "d") == null) {
@@ -265,7 +293,11 @@ final class FeedLongPressPanelEntry {
 
     /** 我们自己项上的点击。返回 true 表示已处理（吃掉宿主逻辑），false 交回宿主。 */
     private static boolean onOurClick(Object self) {
-        Object params = callNoArg(self, "LJIIZILJ");
+        // 41.6.0 起 params 的 getter 从 LJIIZILJ 改成了 LJIILJJIL（基类 LongPressPanelAbsModule 上）
+        Object params = callNoArg(self, "LJIILJJIL");
+        if (params == null) {
+            params = callNoArg(self, "LJIIZILJ");
+        }
         Object aweme = params == null ? null : readField(params, "a");
         Context context = contextOf(self);
         if (context == null) {
