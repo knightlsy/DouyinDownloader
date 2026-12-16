@@ -11,7 +11,7 @@ import android.content.SharedPreferences;
  * ConstraintLayout / RecyclerView 里塞），和宿主的排版搏斗，从来没稳定过 —— 分享面板
  * 那边就因为往 ConstraintLayout 插自造 View **真机闪退**过。
  *
- * <p>现在和 {@link ShareFunctionEntry} 一样走**宿主自己的数据链路**：往宿主
+ * <p>现在走**宿主自己的数据链路**：往宿主
  * {@code PanelModel} 的 SparseArray 槽位里加一个「克隆宿主已有项」的实例，
  * 宿主用它的 QUIModule、它的 presenter、它的 ViewHolder 把它画出来。
  * 这里<b>没有任何 View 树操作</b>。

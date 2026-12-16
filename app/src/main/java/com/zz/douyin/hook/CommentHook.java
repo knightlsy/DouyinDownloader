@@ -183,7 +183,7 @@ final class CommentHook {
         } catch (Throwable error) {
             markUnavailable(module, "装载过程抛异常: " + error);
         }
-        /* 注入到抖音自己的菜单（评论长按弹窗 + 分享面板）。
+        /* 注入到抖音自己的菜单（评论长按弹窗）。
          *
          * 与上面的悬浮按钮是**两条独立通路**：悬浮按钮保留不动，注入链路万一在
          * 某个宿主版本上挂不上，用户至少还有原来的入口；反过来悬浮按钮被抖音的
@@ -192,8 +192,8 @@ final class CommentHook {
          * 放在 installInternal 之后单独 try：RecyclerView 那条路失败（available=false）
          * 不应该连累注入 —— 注入器自己会重新探测评论对象，不依赖 RecyclerView。
          *
-         * 分享面板注入器也搭这里装载：它需要 module + ClassLoader，而这两个只有
-         * install() 拿得到；改 DouyinModule 不在本次允许改动的范围内。
+         * SharePanelInjector 还留在这里只是因为长按面板的下载链路要用它记的
+         * preferences（分享面板注入本身已经下线，见 SharePanelInjector 注释）。
          */
         try {
             CommentMenuInjector.install(module, loader, prefs);
@@ -203,7 +203,7 @@ final class CommentHook {
         try {
             SharePanelInjector.install(module, loader, prefs);
         } catch (Throwable error) {
-            HookLog.w(LOG_TAG, "分享面板注入装载失败: " + error);
+            HookLog.w(LOG_TAG, "长按面板下载链路装载失败: " + error);
         }
     }
 

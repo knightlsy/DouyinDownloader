@@ -592,7 +592,7 @@ fun SettingsScreen(
                     )
                     RowDivider()
                     // 暂停提示：ImmersiveUi 首次确认用户暂停时弹一次 Toast，告诉用户
-                    // 下载入口在分享面板底部。默认开；关掉后暂停不再弹提示。
+                    // 下载入口在长按菜单里。默认开；关掉后暂停不再弹提示。
                     SettingsSwitchRow(
                         title = "暂停时显示使用提示",
                         description = "关闭后暂停视频不再弹提示",

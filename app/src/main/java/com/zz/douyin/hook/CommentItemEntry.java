@@ -84,7 +84,7 @@ import java.util.WeakHashMap;
  *
  * <p>{@code CommentLongPressItemModel} 是 <b>abstract class</b>（不是接口），
  * {@code java.lang.reflect.Proxy} 用不了；凭空造子类要 dexmaker/asm。所以沿用
- * {@link ShareFunctionEntry} 已经真机验证过的做法：<b>克隆宿主已有项 + 实例级拦截</b>。
+ * 已经真机验证过的做法：<b>克隆宿主已有项 + 实例级拦截</b>。
  *
  * <h3>安全边界</h3>
  *
