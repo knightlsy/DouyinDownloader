@@ -15,6 +15,8 @@ final class PlaybackState {
     private static final long AUTO_SWITCH_GRACE_MS = 2_500L;
     private static final long ERROR_CONFIRM_MS = 900L;
     private static final long PENDING_SWITCH_PLAYER_MAX_AGE_MS = 1_000L;
+    /** 片尾窗口内的采样间隔（与原先 100ms 轮询相比只在这个窗口内保持高频）。 */
+    private static final long LOOP_SAMPLE_INTERVAL_MS = 200L;
 
     private static volatile boolean playing = true;
     private static volatile boolean userPaused;
@@ -44,6 +46,9 @@ final class PlaybackState {
     private static volatile long lastPosition;
     private static volatile boolean completionArmed = true;
     private static volatile long lastAutoAdvanceAt;
+    /** 上次采样时刻与实测推进速度（千分比，1000=1x），用于把下一次片尾采样排准。 */
+    private static volatile long trackedSampleAt;
+    private static volatile long trackedSpeedPermille = 1_000L;
 
     private static volatile WeakReference<Object> errorPlayer = new WeakReference<>(null);
     private static volatile long errorAt;
@@ -204,6 +209,7 @@ final class PlaybackState {
         autoSwitchUntil = pausedAt + AUTO_SWITCH_GRACE_MS;
         generation++;
         Log.w(DouyinModule.TAG, "playback=error");
+        ImmersiveUi.onPlaybackError();
     }
 
     static boolean isPlaying() {
@@ -348,6 +354,8 @@ final class PlaybackState {
                 trackedPlayer = player;
                 trackedDuration = duration;
                 lastPosition = position;
+                trackedSampleAt = SystemClock.uptimeMillis();
+                trackedSpeedPermille = 1_000L;
                 // Only arm when the first sample really sits at the beginning of a video.
                 // A recycled engine can still report the previous item's end position right
                 // after a swipe; arming there made every following item look completed.
@@ -363,6 +371,17 @@ final class PlaybackState {
             boolean loopBoundary =
                     isCompletedLoopBoundary(lastPosition, position, duration);
             long now = SystemClock.uptimeMillis();
+            long sampleGap = now - trackedSampleAt;
+            if (sampleGap > 0L) {
+                long advanced = position - lastPosition;
+                if (advanced > 0L) {
+                    trackedSpeedPermille = Math.max(
+                            500L,
+                            Math.min(4_000L, advanced * 1_000L / sampleGap)
+                    );
+                }
+            }
+            trackedSampleAt = now;
             if (completionArmed
                     && now - lastAutoAdvanceAt > 1_500L
                     && loopBoundary) {
@@ -402,6 +421,74 @@ final class PlaybackState {
         long startWindow = Math.max(100L, Math.min(500L, duration / 20L));
         return previousPosition >= duration - endWindow
                 && currentPosition <= startWindow;
+    }
+
+    /**
+     * 距离下一次「片尾回到片头」采样还要等多久（毫秒）；-1 表示当前不需要采样。
+     *
+     * 原来靠 100ms 扫描每拍调 consumeLoopBoundary() 采样播放位置。实际上只有位置
+     * 接近片尾（进入 duration - endWindow 窗口）时才需要高频采样，所以把下一次采样
+     * 排到「预计进入窗口」的那一刻，中间不空转。
+     */
+    static long nextLoopBoundaryProbeDelay() {
+        if (userPaused || photoContent) {
+            return -1L;
+        }
+        Object player = resolveActiveEngine();
+        if (player == null || playbackState(player) != 1) {
+            return -1L;
+        }
+        long duration;
+        long position;
+        try {
+            duration = invokeLong(player, "getDuration");
+            position = invokeLong(player, "getCurrentPlaybackTime");
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            return -1L;
+        }
+        if (duration < 1_000L || position < 0L) {
+            // 加载中 / 直播等拿不到时长的内容：没有「片尾」可判，不采样。
+            return -1L;
+        }
+        boolean samePlayback =
+                player == trackedPlayer && duration == trackedDuration;
+        if (!samePlayback) {
+            // 与 consumeLoopBoundary 的判定同口径：下一次扫描会建立新基准，马上采一次。
+            return 0L;
+        }
+        long endWindow = Math.max(250L, Math.min(750L, duration / 20L));
+        long untilWindowPlayback = duration - lastPosition - endWindow;
+        if (untilWindowPlayback <= 0L) {
+            // 已在片尾窗口里：保持采样，直到检测到绕回片头。
+            return LOOP_SAMPLE_INTERVAL_MS;
+        }
+        // 按实测推进速度换算成真实等待时间（倍速播放时窗口来得更快）。
+        long speed = Math.max(500L, trackedSpeedPermille);
+        long untilWindow = untilWindowPlayback * 1_000L / speed;
+        return Math.max(LOOP_SAMPLE_INTERVAL_MS, untilWindow);
+    }
+
+    /** 播放错误确认（ERROR_CONFIRM_MS）的下一次检查延迟；-1 = 没有待确认的错误。 */
+    static long nextPlaybackErrorCheckDelay(long now) {
+        long startedAt = errorAt;
+        if (startedAt == 0L || userPaused) {
+            return -1L;
+        }
+        long remaining = ERROR_CONFIRM_MS - (now - startedAt);
+        return Math.max(0L, remaining) + 20L;
+    }
+
+    /** 用户暂停后宽限期（600ms / 1500ms）到点复查的延迟；-1 = 当前不需要复查。 */
+    static long nextUserPauseRecheckDelay(long now) {
+        if (!userPaused) {
+            return -1L;
+        }
+        long grace = userPausedEngine.get() == null ? 1_500L : 600L;
+        long age = now - userPausedAt;
+        if (age >= grace) {
+            return -1L;
+        }
+        return grace - age + 20L;
     }
 
     static synchronized boolean consumePlaybackError() {
@@ -655,6 +742,8 @@ final class PlaybackState {
         trackedDuration = 0L;
         lastPosition = -1L;
         completionArmed = false;
+        trackedSampleAt = 0L;
+        trackedSpeedPermille = 1_000L;
         lastAutoAdvanceAt = SystemClock.uptimeMillis();
     }
 
@@ -663,6 +752,8 @@ final class PlaybackState {
         trackedDuration = 0L;
         lastPosition = 0L;
         completionArmed = true;
+        trackedSampleAt = 0L;
+        trackedSpeedPermille = 1_000L;
     }
 
     static long generation() {
