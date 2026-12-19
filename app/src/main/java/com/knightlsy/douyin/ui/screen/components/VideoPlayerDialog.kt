@@ -3,10 +3,12 @@ package com.knightlsy.douyin.ui.screen.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -52,13 +55,23 @@ import androidx.media3.ui.compose.material3.buttons.PlayPauseButton
 import androidx.media3.ui.compose.material3.indicator.PositionText
 import androidx.media3.ui.compose.material3.indicator.ProgressSlider
 import androidx.media3.ui.compose.material3.indicator.RemainingDurationText
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
+import com.knightlsy.douyin.ui.theme.REDUCED_MOTION_MS
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import kotlinx.coroutines.delay
 
 /** 与 VideoRepository.baseHeaders 的 UA 保持一致，避免播放/下载两个链路口径不一。 */
 private const val PLAYER_UA =
     "Mozilla/5.0 (Linux; Android 14; Xiaomi 14 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+/**
+ * §12 materialize 的缩放起点：0.96 → 1.0 的极小形变，让浮层读作「一层材质到达」
+ * 而不是一次透明度变化。区间收在 0.94〜1.0 内，再小就是浮夸。
+ */
+private const val MaterializeScaleFrom = 0.96f
 
 /**
  * 全屏播放器。
@@ -93,6 +106,8 @@ fun VideoPlayerDialog(
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
+    // §14 reduced-motion：系统「移除动画」开启时，缩放/位移全部去掉，只留 ≤80ms 透明度
+    val reducedMotion = rememberReducedMotion()
 
     val exoPlayer = remember(videoUrl) {
         // ── 起播优化 ──
@@ -153,14 +168,19 @@ fun VideoPlayerDialog(
         onDispose { exoPlayer.removeListener(listener) }
     }
 
-    LaunchedEffect(isPlaying) {
-        if (isPlaying) {
+    // ── 自动隐藏计时 ──
+    // 原来 keyed 在 isPlaying 上：点画面唤出只改 controlsVisible，isPlaying 没变，
+    // 这个协程早已结束，计时不会重启 —— 控制层从此常驻不再自动隐藏。
+    // 现在 keyed 在 (controlsVisible, isPlaying) 上：任何一次唤出都会重新计时。
+    LaunchedEffect(controlsVisible, isPlaying) {
+        if (controlsVisible && isPlaying) {
             delay(3_000)
             controlsVisible = false
-        } else {
-            // 暂停 / 缓冲 / 播完时重新显示 —— 这几个时刻用户往往正要操作
-            controlsVisible = true
         }
+    }
+    // 暂停 / 缓冲 / 播完时立即唤出 —— 这几个时刻用户往往正要操作
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) controlsVisible = true
     }
 
     Dialog(
@@ -202,11 +222,35 @@ fun VideoPlayerDialog(
                     )
                 },
                 bottomControls = { p, show ->
-                    // 底部进度条跟着一起显隐。加淡入淡出，避免"啪"地消失显得生硬。
+                    // ── 底部进度条显隐（§3 可打断 + §12 materialize + §7 空间一致性）──
+                    // 显隐由用户点击画面 / 3 秒自动隐藏驱动（§3：用户随时可再点反向打断），
+                    // 所以缩放走 spring（animateTo 从当前值续跑，中途反向不跳变）；
+                    // 纯透明度保留 tween，但时长取 BgMotion 全局档（进 300 / 出 165）。
+                    // §12：materialize, don't just fade —— 只 fade 读不出「一层材质到位」，
+                    // 补 0.96→1.0 的极小 scale 一起动；transformOrigin 锚在底边
+                    // （§7：控制层贴着屏幕底部出现，就从底边长出来、往底边缩回去）。
+                    // §14 reduced-motion：去掉 scale，只留 ≤80ms 的透明度。
                     AnimatedVisibility(
                         visible = show,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                        enter = if (reducedMotion) {
+                            fadeIn(tween(REDUCED_MOTION_MS))
+                        } else {
+                            fadeIn(tween(BgMotion.ENTER_MS)) + scaleIn(
+                                initialScale = MaterializeScaleFrom,
+                                animationSpec = BgMotion.liquidSpring(),
+                                transformOrigin = TransformOrigin(0.5f, 1f),
+                            )
+                        },
+                        exit = if (reducedMotion) {
+                            fadeOut(tween(REDUCED_MOTION_MS))
+                        } else {
+                            // 退出比进入快：stiffness 抬一档（§3：退出快，别拖泥带水）
+                            fadeOut(tween(BgMotion.EXIT_MS)) + scaleOut(
+                                targetScale = MaterializeScaleFrom,
+                                animationSpec = BgMotion.liquidSpring(stiffness = Spring.StiffnessMedium),
+                                transformOrigin = TransformOrigin(0.5f, 1f),
+                            )
+                        },
                     ) {
                         Column(
                             Modifier
@@ -241,12 +285,9 @@ fun VideoPlayerDialog(
                 Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
-                    .size(40.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
-                    ),
+                    // 44dp：和看图器关闭钮保持一致，40 单手点会偏
+                    .size(44.dp)
+                    .pressable(onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -262,13 +303,9 @@ fun VideoPlayerDialog(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
+                    .pressable(onClick = { onDownload(videoUrl) })
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.accent)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { onDownload(videoUrl) },
-                    )
                     .padding(horizontal = 13.dp, vertical = 9.dp)
             ) {
                 Text(

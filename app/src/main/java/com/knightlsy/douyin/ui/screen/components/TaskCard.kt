@@ -3,8 +3,6 @@ package com.knightlsy.douyin.ui.screen.components
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +23,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +34,7 @@ import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.ui.components.BgProgressLine
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 
@@ -91,7 +89,9 @@ fun TaskCard(
             .fillMaxWidth()
             .animateContentSize()
             .clip(RoundedCornerShape(BgRadius.r2))
-            .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
+            // 描边压淡到 0.6：整卡实边 1dp 会把卡片切成「表格行」，
+            // 而卡片应该是浮起来的，边界靠阴影和底色差表达（审查 B 条目 13）。
+            .border(1.dp, c.hair.copy(alpha = 0.6f), RoundedCornerShape(BgRadius.r2))
             .padding(12.dp)
     ) {
         Row {
@@ -141,6 +141,23 @@ fun TaskCard(
                         fontSize = 9.5.sp,
                         letterSpacing = 0.3.sp,
                         color = statusColor,
+                    )
+                }
+                // 下载完告诉用户文件在哪。
+                // 原来完成态只有「已完成」三个字 + 一个删除图标，
+                // downloadedFiles 里明明存着完整路径却从不展示 ——
+                // 用户最关心的「下到哪去了」没有任何答案，只能自己翻相册碰运气。
+                if (task.status == DownloadStatus.COMPLETED && task.downloadedFiles.isNotEmpty()) {
+                    val dir = task.downloadedFiles.first()
+                        .substringAfter("/storage/emulated/0/", task.downloadedFiles.first())
+                        .substringBeforeLast("/")
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (dir.isBlank()) "已保存 · ${task.downloadedFiles.size} 个文件"
+                               else "已保存到 $dir · ${task.downloadedFiles.size} 个文件",
+                        fontSize = 9.5.sp,
+                        color = c.ink3,
+                        maxLines = 1,
                     )
                 }
             }
@@ -204,7 +221,7 @@ fun TaskCard(
     }
 }
 
-/** 图标按钮：视觉 20dp，触摸区 44dp。 */
+/** 图标按钮：视觉 20dp，触摸区 44dp，按下即缩放反馈（小图标 0.94 才看得出）。 */
 @Composable
 private fun TouchIcon(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -215,11 +232,7 @@ private fun TouchIcon(
     Box(
         Modifier
             .size(44.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
+            .pressable(onClick = onClick, pressedScale = 0.94f),
         contentAlignment = Alignment.Center,
     ) {
         Icon(

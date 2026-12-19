@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -12,8 +13,20 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 下载期间保活：没有前台服务时，切后台被回收会让所有下载任务静默消失 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- 强制更新需要在本应用内触发 APK 安装，而不是丢给浏览器 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!--
+        Android 11+ 包可见性：不声明 queries 时 getLaunchIntentForPackage 会返回 null，
+        startActivity 直接抛 ActivityNotFoundException —— 界面上表现成「抖音没装」。
+        续火花的「立即续一次」需要把抖音拉到前台触发 onResume，必须有这条声明。
+    -->
+    <queries>
+        <package android:name="com.ss.android.ugc.aweme" />
+    </queries>
 
     <application
         android:name=".App"
@@ -57,6 +70,82 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <!--
+            hook 跑在抖音进程里，写不了本应用私有目录，用显式广播投递下载记录。
+            exported 必须为 true（跨应用广播）；不能加 signature permission：hook 从
+            抖音进程发广播，抖音与本应用签名不同，带不上本应用的签名权限，加了
+            反而把合法流量拒掉。发送方校验在代码里做：HistoryReceiver.isTrustedSender。
+        -->
+        <receiver
+            android:name="com.zz.douyin.HistoryReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.knightlsy.douyin.SHARED_HISTORY" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            续火花数据通道。和 HistoryReceiver 同一套安全模型：
+            exported 必须 true（hook 从抖音进程发跨应用广播），不挂 signature
+            permission，发送方校验在 SparkReceiver.isTrustedSender 里做。
+            两条 action 分别是「会话快照」「执行结果」。
+        -->
+        <receiver
+            android:name="com.zz.douyin.SparkReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.zz.douyin.SPARK_SNAPSHOT" />
+                <action android:name="com.zz.douyin.SPARK_RESULT" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            hook 日志通道。hook 跑在抖音进程里，它打的日志以前只进 logcat
+            （要 adb 才看得到）；现在经这条广播送回本应用，写进统一的日志仓库
+            （来源标 HOOK），用户在「设置 → 日志」就能看到抖音那边发生的每件事。
+
+            安全模型与上面两个 receiver 完全一致：exported=true、不挂 signature
+            permission、发送方校验在 HookLogReceiver.isTrustedSender 里做。
+            内容可能含会话昵称/ID 片段，但接收方只有本应用、落盘在私有目录，
+            伪造这条广播最多往本机日志里灌垃圾，拿不到任何数据出去。
+        -->
+        <receiver
+            android:name="com.zz.douyin.HookLogReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.zz.douyin.HOOK_LOG" />
+            </intent-filter>
+        </receiver>
+
+
+        <!--
+            XposedProvider 必须 exported="true"。
+
+            这是官方 libxposed service AAR（io.github.libxposed:service:102.0.0）里
+            AndroidManifest.xml 的原样声明：
+                <provider android:name="io.github.libxposed.service.XposedProvider"
+                    android:authorities="${applicationId}.XposedService"
+                    android:exported="true"
+                    tools:ignore="ExportedContentProvider" />
+
+            之前手写补声明时写成了 exported="false"，框架（另一个 UID 的守护进程）
+            调 call("SendBinder") 送 binder 时会被 AMS 以权限不足拒掉，
+            XposedServiceHelper.onBinderReceived 永远不触发 → App 侧
+            XposedServiceBridge.prefs() 恒为 null → 读不到 hook 写的任何东西，
+            设置也一条都写不进去。
+        -->
+        <provider
+            android:name="io.github.libxposed.service.XposedProvider"
+            android:authorities="${applicationId}.XposedService"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
+        <!-- 下载保活。dataSync 类型与「传输数据」的实际行为一致，
+             Android 14+ 必须声明且类型要匹配，否则 startForeground 抛异常 -->
+        <service
+            android:name=".data.DownloadKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 
 </manifest>

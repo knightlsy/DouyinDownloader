@@ -4,8 +4,6 @@ import android.content.Context
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +42,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.ui.components.BgGhostButton
+import com.knightlsy.douyin.ui.components.BgPrimaryButton
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.components.BgGlassTier
+import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -121,9 +123,7 @@ fun LinkInputCard(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
-                .clip(RoundedCornerShape(BgRadius.r2))
-                .background(c.surface)
-                .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
+                .bgGlassSurface(BgRadius.r2, BgGlassTier.INTERACTIVE)
                 .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -155,17 +155,14 @@ fun LinkInputCard(
                 )
             }
 
-            // 清空：只在有内容时出现，触摸区 40dp（视觉 16dp）
+            // 清空：只在有内容时出现，触摸区 44dp（视觉 16dp）。
+            // 原来 40dp 差 4dp 到触控目标底线，顺手补齐。
             if (url.isNotEmpty() && !isLoading) {
                 Box(
                     Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(BgRadius.r2))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { onUrlChange("") },
-                        ),
+                        .size(44.dp)
+                        .pressable(onClick = { onUrlChange("") }, pressedScale = 0.94f)
+                        .clip(RoundedCornerShape(BgRadius.r2)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -194,6 +191,7 @@ fun LinkInputCard(
                 // 之前只能把 App 杀掉重开。
                 BgGhostButton(
                     text = "取消",
+                    modifier = Modifier.weight(0.5f),
                     height = 46.dp,
                     color = c.ink,
                     onClick = {
@@ -204,6 +202,9 @@ fun LinkInputCard(
             } else {
                 BgGhostButton(
                     text = "粘贴",
+                    // 和「解析」按 1:2 分配。原来粘贴自适应宽度、解析 weight(1f)，
+                    // 实际比例约 1:3，粘贴像附属品、解析像被拉长的背景条。
+                    modifier = Modifier.weight(0.5f),
                     height = 46.dp,
                     onClick = {
                         dismissKeyboard()
@@ -212,51 +213,20 @@ fun LinkInputCard(
                 )
             }
 
-            Box(
-                Modifier
-                    .weight(1f)
-                    .height(46.dp)
-                    .clip(RoundedCornerShape(BgRadius.r2))
-                    .background(if (url.isNotBlank() && !isLoading) c.accent else c.hair)
-                    .then(
-                        if (url.isNotBlank() && !isLoading) {
-                            Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { submit() },
-                            )
-                        } else Modifier
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (isLoading) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 1.5.dp,
-                            color = c.ink3,
-                        )
-                        Spacer(Modifier.width(9.dp))
-                        Text(
-                            // 8 秒内只显示"解析中"（多数请求本来就这么快，加秒数反而吵）；
-                            // 超过 8 秒才带上秒数，提示"还在跑，不是死了"
-                            text = if (elapsedSec >= 8) "解析中 ${elapsedSec}s" else "解析中",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            letterSpacing = 1.2.sp,
-                            color = c.ink2,
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "解析",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.5.sp,
-                        letterSpacing = 1.6.sp,
-                        color = if (url.isNotBlank()) c.accentInk else c.ink3,
-                    )
-                }
-            }
+            // 主行动按钮走 BgPrimaryButton —— 按压缩放 + 内阴影加深 + 高光扫过
+            // 全在这一个控件里，之前这里是内联 Box+clickable，一个动效都没有，
+            // 结果次按钮（粘贴）会动、主按钮（解析）不动，正好反了。
+            BgPrimaryButton(
+                text = "解析",
+                onClick = { submit() },
+                modifier = Modifier.weight(1f),
+                enabled = url.isNotBlank(),
+                height = 46.dp,
+                loading = isLoading,
+                // 8 秒内只显示"解析中"（多数请求本来就这么快，加秒数反而吵）；
+                // 超过 8 秒才带上秒数，提示"还在跑，不是死了"
+                loadingText = if (elapsedSec >= 8) "解析中 ${elapsedSec}s" else "解析中",
+            )
         }
     }
 }

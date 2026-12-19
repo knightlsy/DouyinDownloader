@@ -1,0 +1,1258 @@
+package com.zz.douyin;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 查会话对方的昵称（移植自 douyinspark 的 ImUserBridge，Apache-2.0）。
+ *
+ * ## 为什么必须有它
+ *
+ * 个人会话的 `coreInfo.getName()` 是**空的** —— 那个字段只有群聊才有名字。
+ * 没有这一层，聊天列表上显示的就只能是一串会话 ID 的后六位，用户根本认不出
+ * 是谁，更谈不上「选择给指定的人续」。
+ *
+ * ## 链路（全部反射，抖音改版时只会退化成「没名字」，不会崩）
+ *
+ * ```
+ * IMUserRepository（INSTANCE 或构造实例）
+ *   → 找形如 (请求对象, 回调) 的方法（分四级匹配，见下）
+ *   → 请求对象的 String 字段塞 uid（优先 LIZ）、Scene 枚举字段塞 CACHE_DB_NET
+ *   → 回调用动态代理接（不认方法名，认「被调用了就取第一个非 null 参数」）
+ *   → 从返回对象上依次试 getRemarkName / getNickname / getName ...
+ * ```
+ *
+ * `CACHE_DB_NET` 这个 scene 是关键：它优先读本地缓存，没缓存才走网络。
+ *
+ * ## 四级匹配（v1.16.2 起）
+ *
+ * 真机日志已经证明：会话读取链路是好的（对方 uid 都拿到了），断点只在
+ * 「IMUserRepository 上找不到方法」—— 原来只认
+ * 「返回类型 == IMUser 且第二参数 == kotlin Function1」这一种组合，
+ * 而宿主这一版的 53 个声明方法里**没有**满足这个组合的。
+ *
+ * 所以判定从「一个签名」改成「从严到宽四级」，命中哪一级写进日志：
+ *
+ * - **L1 严格**：返回类型 == IMUser 且第二参数 == Function1（原来的规则，保留）。
+ * - **L2 放宽返回类型**：第二参数 == Function1，返回类型只要是个类。
+ * - **L3 放宽回调签名**：第二参数是任意接口，该接口只有一个抽象方法且参数里带对象。
+ * - **L4 兜底**：遍历所有 (X, 接口) 形式的方法逐个试，只在前三级全失败时跑，
+ *   且整个进程只对前 {@link #L4_MAX_UIDS} 个会话试；试通就锁定那个方法复用，
+ *   试满 5 个会话仍不通就彻底放弃。
+ *
+ * 每一级都 try/catch 兜住，全部失败才返回 null，并记一条「四级全失败」，
+ * 附各级失败原因摘要。
+ *
+ * ## 这一版之前修过什么（都有实机参考实现对照，不是猜的）
+ *
+ * 1. **失败被永久缓存**（最要命的一条）。原来查不到就 `CACHE.put(uid, null)`，
+ *    而 `resolve` 用 `containsKey` 判断命中 —— 于是「这次没查到」和「永远查不到」
+ *    变成同一件事。原项目**根本不缓存失败**，所以它每次都重查。现在失败只记一个
+ *    带时效的戳，到期自动重查。
+ * 2. **链路构建失败永久熔断**。原来 `broken` 一旦置位，本次运行再不尝试。现在是冷却后重试。
+ * 3. **仓库实例只试一个**。INSTANCE 和无参构造两个都收下。
+ * 4. **回调超时 3 秒偏短**。原项目 ImUserToolBridge 用的是 5 秒，这里取 5 秒。
+ *
+ * ## 诊断怎么看得见
+ *
+ * 每一步的结果都写 {@link HookLog}（hook 侧日志经广播进 App 的日志页）。
+ * L1 判定失败时会把 IMUserRepository 的**类信息**和**全部声明方法的签名**
+ * 分片打到日志（W 级，后台线程发，避免撞上 HookLog 每秒 20 条的限流），
+ * 这样下一轮真机日志就能直接看到宿主实际长什么样，不用再加一轮诊断。
+ */
+final class SparkUserBridge {
+
+    private static final String TAG = "DouyinSpark";
+
+    private static final String CLS_REPO = "com.ss.android.ugc.aweme.im.sdk.core.IMUserRepository";
+    private static final String CLS_IM_USER = "com.ss.android.ugc.aweme.im.service.model.IMUser";
+    private static final String CLS_FUNCTION1 = "kotlin.jvm.functions.Function1";
+
+    /** 请求对象里装 uid 的字段名（混淆后的短名，跨版本可能变，所以只作为排序优先级）。 */
+    private static final String UID_FIELD_PREFERRED = "LIZ";
+    private static final String SCENE_CACHE_DB_NET = "CACHE_DB_NET";
+
+    /**
+     * 从查回来的对象上读名字时依次试的 getter。
+     *
+     * 备注排最前：用户自己起的备注比对方昵称更好认。后面几个是 L2/L3/L4 拿到
+     * 「不知道是不是 IMUser」的对象时的候选 —— 不按类型判断，只看谁的返回值非空。
+     */
+    private static final String[] NAME_GETTERS = {
+            "getRemarkName", "getNickname", "getNickName", "getName", "getDisplayName"
+    };
+
+    private static final String[] LEVEL_NAMES = {"", "严格", "放宽返回类型", "放宽回调签名", "兜底探测"};
+
+    /**
+     * 单次回调最多等多久。
+     *
+     * 原项目两个实现不一致：ImBridge 用 3 秒、ImUserToolBridge 用 5 秒。这里取 5 秒 ——
+     * CACHE_DB_NET 冷启动第一次查要落网络，3 秒在弱网下经常不够。**这是有意的偏离，
+     * 不是照抄**，并且有 {@link #RESOLVE_BUDGET_MS} 兜底，不会让一次查询无限拖下去。
+     */
+    private static final long CALLBACK_TIMEOUT_SEC = 5L;
+
+    /**
+     * L1~L3 一次 resolve 的总预算。
+     *
+     * 每一格都可能等满一次回调超时，不设上限的话链路一断就是几十秒，
+     * 会把读会话那一轮活活拖死。
+     */
+    private static final long RESOLVE_BUDGET_MS = 6_000L;
+
+    /** L4 一次探测的总预算（单次 resolve）。 */
+    private static final long L4_BUDGET_MS = 3_000L;
+
+    /** L4 探测单个方法时最多等回调多久。远小于正式查询：这一级是在「试」，不是在「查」。 */
+    private static final long L4_PROBE_WAIT_MS = 250L;
+
+    /** L4 整个进程最多对几个会话试。 */
+    private static final int L4_MAX_UIDS = 5;
+
+    /** 查失败后的重查冷却。够短（能自愈），也够长（不会每轮都重踩一遍超时）。 */
+    private static final long NEGATIVE_TTL_MS = 30_000L;
+
+    /** 链路构建失败后的重试冷却。 */
+    private static final long BROKEN_RETRY_MS = 60_000L;
+
+    /** 签名 dump 的冷却：同一份结构不用每分钟刷一遍。 */
+    private static final long DUMP_COOLDOWN_MS = 300_000L;
+
+    /** 一条签名日志的正文上限。HookLog 会截到 500 字符，这里留出前缀余量。 */
+    private static final int DUMP_CHUNK_CHARS = 420;
+
+    /** 每发多少条签名日志歇一下，避开 HookLog 每秒 20 条的限流。 */
+    private static final int DUMP_GROUP = 10;
+    private static final long DUMP_GROUP_PAUSE_MS = 1_100L;
+
+    private static final int MAX_CACHE = 128;
+
+    private static final Object LOCK = new Object();
+
+    /** uid → 昵称。**只放成功的结果**，失败不进这张表。 */
+    private static final Map<String, String> CACHE = new LinkedHashMap<String, String>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > MAX_CACHE;
+        }
+    };
+
+    /** uid → 上次查失败的时间戳。到期（{@link #NEGATIVE_TTL_MS}）就允许重查。 */
+    private static final Map<String, Long> MISS_AT = new LinkedHashMap<String, Long>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > MAX_CACHE;
+        }
+    };
+
+    /** 最近一次链路构建的结构信息，logChain 直接读它，不用为了诊断再构建一遍。 */
+    private static volatile String buildSummary = "尚未构建";
+
+    private static volatile Handles handles;
+    /** 上次构建失败的时间戳；0 表示没失败过。 */
+    private static volatile long brokenAt;
+
+    /** L4 已经对几个会话试过。 */
+    private static volatile int l4TriedUids;
+    /** L4 试满 {@link #L4_MAX_UIDS} 个会话仍不通，本次运行彻底放弃。 */
+    private static volatile boolean l4Abandoned;
+    /** L4 试通的方法：后续会话直接复用，不再遍历。 */
+    private static volatile Plan l4Winner;
+
+    /** 上次签名 dump 的时间戳。 */
+    private static volatile long lastDumpAt;
+
+    private SparkUserBridge() {
+    }
+
+    /**
+     * 批量查昵称。
+     *
+     * @return uid → 昵称（查不到的不放进 map）。永远不返回 null
+     */
+    static Map<String, String> prefetch(ClassLoader loader, Collection<String> uids) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (uids == null || uids.isEmpty()) {
+            return out;
+        }
+        for (String uid : new LinkedHashSet<>(uids)) {
+            if (uid == null || uid.isEmpty()) {
+                continue;
+            }
+            String name = resolve(loader, uid);
+            if (name != null && !name.isEmpty()) {
+                out.put(uid, name);
+            }
+        }
+        return out;
+    }
+
+    /** 单个查询，带缓存。查不到返回 null。 */
+    static String resolve(ClassLoader loader, String uid) {
+        if (uid == null || uid.isEmpty()) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        synchronized (LOCK) {
+            String hit = CACHE.get(uid);
+            if (hit != null && !hit.isEmpty()) {
+                return hit;
+            }
+            Long missAt = MISS_AT.get(uid);
+            if (missAt != null && now - missAt < NEGATIVE_TTL_MS) {
+                HookLog.d(TAG, "昵称 " + shortId(uid) + " 命中失败缓存（"
+                        + (now - missAt) + "ms 前查失败，冷却中）");
+                return null;
+            }
+        }
+
+        Handles h = handles(loader);
+        if (h == null) {
+            recordMiss(uid);
+            HookLog.w(TAG, "昵称查不了 uid=" + shortId(uid)
+                    + "：链路没构建成功（原因见「昵称链路构建失败」那行）");
+            return null;
+        }
+
+        StringBuilder why = new StringBuilder();
+        String name = null;
+        int hitLevel = 0;
+
+        long deadline = System.currentTimeMillis() + RESOLVE_BUDGET_MS;
+        for (int level = 1; level <= 3 && name == null; level++) {
+            List<Plan> plans = h.plans(level);
+            if (plans.isEmpty()) {
+                why.append('L').append(level).append(" 无候选（")
+                        .append(h.why(level)).append("）；");
+                continue;
+            }
+            try {
+                Stat stat = new Stat();
+                name = fetchPlans(h, plans, uid, deadline, stat, CALLBACK_TIMEOUT_SEC * 1000L, level);
+                if (name != null) {
+                    hitLevel = level;
+                } else {
+                    why.append('L').append(level).append(' ').append(stat.summary()).append("；");
+                }
+            } catch (Throwable t) {
+                // 任何一级抛异常都只记一句，继续下一级
+                why.append('L').append(level).append(" 抛异常 ").append(t).append("；");
+            }
+        }
+
+        if (name == null) {
+            try {
+                name = tryLevel4(h, uid, why);
+                if (name != null) {
+                    hitLevel = 4;
+                }
+            } catch (Throwable t) {
+                why.append("L4 抛异常 ").append(t).append("；");
+            }
+        }
+
+        if (name != null && !name.isEmpty()) {
+            synchronized (LOCK) {
+                CACHE.put(uid, name);
+                MISS_AT.remove(uid);
+            }
+            HookLog.i(TAG, "昵称 " + shortId(uid) + " 命中 L" + hitLevel
+                    + "（" + LEVEL_NAMES[hitLevel] + "）");
+            return name;
+        }
+
+        recordMiss(uid);
+        HookLog.w(TAG, "昵称 uid=" + shortId(uid) + " 四级全失败 · " + why
+                + "（" + (NEGATIVE_TTL_MS / 1000) + " 秒后重查）");
+        return null;
+    }
+
+    private static void recordMiss(String uid) {
+        synchronized (LOCK) {
+            MISS_AT.put(uid, System.currentTimeMillis());
+        }
+    }
+
+    /** 清缓存。宿主切换账号时用。 */
+    static void resetCache() {
+        synchronized (LOCK) {
+            CACHE.clear();
+            MISS_AT.clear();
+        }
+        handles = null;
+        brokenAt = 0L;
+        buildSummary = "尚未构建";
+        l4TriedUids = 0;
+        l4Abandoned = false;
+        l4Winner = null;
+        lastDumpAt = 0L;
+    }
+
+    /**
+     * 把链路结构写一行日志。
+     *
+     * 纯反射、构建一次就缓存，不等任何回调 —— 所以可以放心在 onResume 里按
+     * 30 秒节流跑。它回答的是「链路长什么样」，至于「这次查没查到」看
+     * {@link #resolve} 里那些日志。
+     */
+    static void logChain(ClassLoader loader) {
+        try {
+            handles(loader);
+            HookLog.i(TAG, "昵称链路 · " + buildSummary);
+        } catch (Throwable t) {
+            HookLog.e(TAG, "昵称链路自检抛异常", t);
+        }
+    }
+
+    // ── 内部：构建 ──
+
+    private static Handles handles(ClassLoader loader) {
+        Handles h = handles;
+        if (h != null) {
+            return h;
+        }
+        long now = System.currentTimeMillis();
+        if (brokenAt > 0 && now - brokenAt < BROKEN_RETRY_MS) {
+            return null;
+        }
+        synchronized (LOCK) {
+            if (handles != null) {
+                return handles;
+            }
+            now = System.currentTimeMillis();
+            if (brokenAt > 0 && now - brokenAt < BROKEN_RETRY_MS) {
+                return null;
+            }
+            Handles built = build(loader);
+            if (built == null) {
+                brokenAt = System.currentTimeMillis();
+                HookLog.w(TAG, "昵称链路构建失败，" + (BROKEN_RETRY_MS / 1000)
+                        + " 秒后重试 · " + buildSummary);
+                return null;
+            }
+            brokenAt = 0L;
+            handles = built;
+            HookLog.i(TAG, "昵称链路构建成功 · " + buildSummary);
+            return built;
+        }
+    }
+
+    private static Handles build(ClassLoader loader) {
+        try {
+            Class<?> repoClass = SparkReflect.findClass(CLS_REPO, loader);
+            if (repoClass == null) {
+                buildSummary = "找不到 " + CLS_REPO;
+                return null;
+            }
+
+            /* 两个实例来源都收下，和原项目一致（它的 buildList 里两句各 add 一次）：
+             * 有的版本 INSTANCE 还没初始化完，用它查会一直返回 null；
+             * 多一个构造出来的实例就多一条能查通的路径。
+             */
+            List<Object> repositories = new ArrayList<>();
+            Object instance = SparkReflect.singleton(CLS_REPO, loader);
+            if (instance != null) {
+                repositories.add(instance);
+            }
+            boolean hasCtor = false;
+            try {
+                Constructor<?> ctor = repoClass.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                Object fresh = ctor.newInstance();
+                if (fresh != null) {
+                    repositories.add(fresh);
+                    hasCtor = true;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (repositories.isEmpty()) {
+                buildSummary = "拿不到 IMUserRepository 实例（INSTANCE 和无参构造都不行）";
+                return null;
+            }
+
+            Class<?> imUser = SparkReflect.findClass(CLS_IM_USER, loader);
+            Class<?> function1 = SparkReflect.findClass(CLS_FUNCTION1, loader);
+
+            List<Method> all = new ArrayList<>(Arrays.asList(repoClass.getDeclaredMethods()));
+            // 排序只为让日志和各级候选的顺序稳定，两次真机日志能直接对比
+            all.sort(Comparator.comparing(Method::getName)
+                    .thenComparing(m -> Arrays.toString(m.getParameterTypes())));
+
+            Set<Method> taken = Collections.newSetFromMap(new IdentityHashMap<Method, Boolean>());
+            StringBuilder why1 = new StringBuilder();
+            StringBuilder why2 = new StringBuilder();
+            StringBuilder why3 = new StringBuilder();
+            StringBuilder why4 = new StringBuilder();
+
+            /* ── L0 明文方法名：getUser ──
+             *
+             * 真机 dump 出来抖音这一版把 53 个方法里绝大部分混淆成了 LIZ/LIZJ/LJII 这种
+             * 短名，但 getUser(UserRequestParam, Function1) → IMUser 和 deleteUserByUid
+             * 这两个是**明文**。既然它大方地留了名字，就直接认名字 —— 比靠签名形状去猜
+             * 稳得多，也不会因为别的类也符合形状而误命中。
+             *
+             * 排在所有级别前面：命中就一步到位，不用走后面那三级。
+             */
+            List<Plan> l0 = new ArrayList<>();
+            for (Method m : all) {
+                if (!"getUser".equals(m.getName())) {
+                    continue;
+                }
+                Plan plan = planOf(m, 0, function1, new StringBuilder());
+                if (plan != null) {
+                    l0.add(plan);
+                    taken.add(m);
+                }
+            }
+            if (!l0.isEmpty()) {
+                HookLog.i(TAG, "昵称链路 · 明文方法 getUser 直接命中 " + l0.size() + " 个，跳过四级匹配");
+                return new Handles(repositories, l0, null, null, null, "", "", "", "");
+            }
+
+            // ── L1 严格：返回 IMUser + 第二参数 Function1（原来的规则） ──
+            List<Plan> l1 = new ArrayList<>();
+            for (Method m : all) {
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length == 2
+                        && CLS_IM_USER.equals(m.getReturnType().getName())
+                        && CLS_FUNCTION1.equals(types[1].getName())) {
+                    Plan plan = planOf(m, 1, function1, why1);
+                    if (plan != null) {
+                        l1.add(plan);
+                        taken.add(m);
+                    }
+                }
+            }
+            if (l1.isEmpty()) {
+                // 判定失败的那个分支：把类信息和全部声明方法的签名打到日志，
+                // 下一轮真机日志就能看到宿主实际长什么样。
+                dumpSignatures(repoClass, all, repositories, imUser, function1);
+            }
+
+            // ── L2 放宽返回类型：第二参数仍是 Function1，返回类型只要是个类 ──
+            List<Plan> l2 = new ArrayList<>();
+            for (Method m : all) {
+                if (taken.contains(m)) {
+                    continue;
+                }
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length != 2 || !CLS_FUNCTION1.equals(types[1].getName())) {
+                    continue;
+                }
+                Class<?> ret = m.getReturnType();
+                if (ret.isPrimitive() || ret == void.class) {
+                    why2.append(m.getName()).append(" 返回 ").append(ret.getName()).append("；");
+                    continue;
+                }
+                Plan plan = planOf(m, 2, function1, why2);
+                if (plan != null) {
+                    l2.add(plan);
+                    taken.add(m);
+                }
+            }
+
+            // ── L3 放宽回调签名：第二参数是任意「单抽象方法且带对象参数」的接口 ──
+            List<Plan> l3 = new ArrayList<>();
+            for (Method m : all) {
+                if (taken.contains(m)) {
+                    continue;
+                }
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length != 2) {
+                    continue;
+                }
+                Class<?> callback = types[1];
+                if (!callback.isInterface()) {
+                    continue;
+                }
+                if (CLS_FUNCTION1.equals(callback.getName())) {
+                    // 已经被 L2 覆盖，不重复
+                    continue;
+                }
+                if (!looksLikeCallback(callback)) {
+                    why3.append(m.getName()).append(" 的第二参数 ")
+                            .append(callback.getName()).append(" 不像回调；");
+                    continue;
+                }
+                Plan plan = planOf(m, 3, callback, why3);
+                if (plan != null) {
+                    l3.add(plan);
+                    taken.add(m);
+                }
+            }
+
+            // ── L4 兜底候选：所有 (X, 接口) 形式、还没被前三级收走的方法 ──
+            List<Method> l4 = new ArrayList<>();
+            int notTwoArgs = 0;
+            for (Method m : all) {
+                if (taken.contains(m)) {
+                    continue;
+                }
+                Class<?>[] types = m.getParameterTypes();
+                if (types.length != 2) {
+                    notTwoArgs++;
+                    continue;
+                }
+                if (!types[1].isInterface()) {
+                    why4.append(m.getName()).append(" 第二参数 ").append(types[1].getName())
+                            .append(" 不是接口，没法用代理；");
+                    continue;
+                }
+                l4.add(m);
+            }
+            if (notTwoArgs > 0) {
+                why4.append("另有 ").append(notTwoArgs).append(" 个方法参数个数不是 2，")
+                        .append("没法用（请求, 回调）调用；");
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("仓库实例 ").append(repositories.size()).append(" 个（INSTANCE=")
+                    .append(instance != null).append(" 构造=").append(hasCtor)
+                    .append("），声明方法 ").append(all.size())
+                    .append(" 个 · L1=").append(l1.size())
+                    .append(" L2=").append(l2.size())
+                    .append(" L3=").append(l3.size())
+                    .append(" L4候选=").append(l4.size())
+                    .append("，IMUser=").append(imUser == null ? "没找到" : "找到")
+                    .append(" Function1=").append(function1 == null ? "没找到" : "找到");
+            Plan sample = firstNonEmpty(l1, l2, l3);
+            if (sample != null) {
+                sb.append("，请求对象 ").append(sample.requestClass == null
+                        ? "直接吃 uid" : sample.requestClass.getName())
+                        .append("（uid 字段 ").append(sample.uidFields.size()).append(" 个）");
+            }
+            buildSummary = sb.toString();
+
+            return new Handles(repositories, l1, l2, l3, l4,
+                    why1.toString(), why2.toString(), why3.toString(), why4.toString());
+        } catch (Throwable t) {
+            buildSummary = "构建抛异常 " + t;
+            HookLog.e(TAG, "构建昵称查询链路失败", t);
+            return null;
+        }
+    }
+
+    private static Plan firstNonEmpty(List<Plan> a, List<Plan> b, List<Plan> c) {
+        if (!a.isEmpty()) {
+            return a.get(0);
+        }
+        if (!b.isEmpty()) {
+            return b.get(0);
+        }
+        return c.isEmpty() ? null : c.get(0);
+    }
+
+    /**
+     * 把一个方法变成可调用的计划；不可用时返回 null 并把原因追加到 {@code why}。
+     *
+     * 第一参数有两种吃法：
+     * - String / CharSequence：直接把 uid 当参数传进去（不构造请求对象）；
+     * - 普通类：无参构造 + String 字段塞 uid（优先 LIZ）+ 枚举字段塞 CACHE_DB_NET。
+     */
+    private static Plan planOf(Method method, int level, Class<?> callbackType, StringBuilder why) {
+        Class<?>[] types = method.getParameterTypes();
+        if (types.length != 2) {
+            why.append(method.getName()).append(" 参数个数 ").append(types.length).append("；");
+            return null;
+        }
+        if (callbackType == null) {
+            why.append(method.getName()).append(" 的回调接口类没找到；");
+            return null;
+        }
+        Class<?> first = types[0];
+        if (first == String.class || first == CharSequence.class) {
+            return new Plan(level, method, callbackType, null, Collections.<Field>emptyList(), null);
+        }
+        if (first.isPrimitive() || first.isArray() || first.isInterface()) {
+            why.append(method.getName()).append(" 的第一参数 ").append(first.getName())
+                    .append(" 不是可构造的请求对象；");
+            return null;
+        }
+        try {
+            Constructor<?> ctor = first.getDeclaredConstructor();
+            ctor.setAccessible(true);
+        } catch (Throwable t) {
+            why.append(method.getName()).append(" 的请求对象 ").append(first.getName())
+                    .append(" 没有无参构造；");
+            return null;
+        }
+        List<Field> uidFields = new ArrayList<>();
+        Field sceneField = null;
+        for (Field f : allFields(first)) {
+            if (f.getType() == String.class) {
+                uidFields.add(f);
+            } else if (sceneField == null && f.getType().isEnum()
+                    && hasEnum(f.getType(), SCENE_CACHE_DB_NET)) {
+                sceneField = f;
+            }
+        }
+        if (uidFields.isEmpty()) {
+            why.append(method.getName()).append(" 的请求对象 ").append(first.getName())
+                    .append(" 上没有 String 字段可装 uid；");
+            return null;
+        }
+        // LIZ 排最前：它是原实现验证过的 uid 槽位，其他 String 字段是兜底尝试
+        uidFields.sort((a, b) -> {
+            boolean pa = UID_FIELD_PREFERRED.equals(a.getName());
+            boolean pb = UID_FIELD_PREFERRED.equals(b.getName());
+            return pa == pb ? 0 : (pa ? -1 : 1);
+        });
+        return new Plan(level, method, callbackType, first, uidFields, sceneField);
+    }
+
+    /** 接口是不是「只有一个抽象方法，且那个方法的参数里带对象」—— 很像回调。 */
+    private static boolean looksLikeCallback(Class<?> iface) {
+        int abstractCount = 0;
+        for (Method m : iface.getDeclaredMethods()) {
+            int mod = m.getModifiers();
+            if (Modifier.isStatic(mod) || m.isSynthetic() || !Modifier.isAbstract(mod)) {
+                continue;
+            }
+            abstractCount++;
+            boolean hasObjectParam = false;
+            for (Class<?> p : m.getParameterTypes()) {
+                if (!p.isPrimitive()) {
+                    hasObjectParam = true;
+                    break;
+                }
+            }
+            if (!hasObjectParam) {
+                return false;
+            }
+        }
+        return abstractCount == 1;
+    }
+
+    // ── 内部：查询 ──
+
+    private static String fetchPlans(Handles h, List<Plan> plans, String uid, long deadline,
+                                     Stat stat, long waitCapMs, int level) {
+        for (Plan plan : plans) {
+            for (Object repository : h.repositories) {
+                for (Field uidField : uidFieldsOf(plan)) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) {
+                        stat.budgetExhausted = true;
+                        return null;
+                    }
+                    String tag = "昵称 L" + level + " " + shortId(uid) + " "
+                            + plan.method.getName() + "/"
+                            + (uidField == null ? "直传uid" : uidField.getName());
+                    String name = attempt(plan, repository, uid, uidField,
+                            Math.min(remain, waitCapMs), tag, stat);
+                    if (name != null) {
+                        return name;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 第一参数直接吃 uid 的计划没有 uid 字段，用一个 null 占位保证循环至少跑一次。 */
+    private static List<Field> uidFieldsOf(Plan plan) {
+        return plan.uidFields.isEmpty()
+                ? Collections.<Field>singletonList(null)
+                : plan.uidFields;
+    }
+
+    private static String attempt(Plan plan, Object repository, String uid, Field uidField,
+                                  long waitMs, String tag, Stat stat) {
+        stat.tried++;
+        Object[] args = new Object[2];
+
+        if (plan.requestClass == null) {
+            args[0] = uid;
+        } else {
+            Object request;
+            try {
+                Constructor<?> ctor = plan.requestClass.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                request = ctor.newInstance();
+            } catch (Throwable t) {
+                stat.unusable++;
+                HookLog.d(TAG, tag + " 请求对象构造失败 " + t);
+                return null;
+            }
+            if (uidField != null) {
+                try {
+                    uidField.setAccessible(true);
+                    uidField.set(request, uid);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (plan.sceneField != null) {
+                try {
+                    plan.sceneField.setAccessible(true);
+                    Object scene = enumOf(plan.sceneField.getType(), SCENE_CACHE_DB_NET);
+                    if (scene != null) {
+                        plan.sceneField.set(request, scene);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            args[0] = request;
+        }
+
+        final CountDownLatch latch = new CountDownLatch(1);
+        final Object[] slot = new Object[1];
+        try {
+            args[1] = newCallback(plan.callbackType, latch, slot);
+        } catch (Throwable t) {
+            stat.unusable++;
+            HookLog.d(TAG, tag + " 回调动态代理创建失败 " + t);
+            return null;
+        }
+
+        Object result;
+        try {
+            plan.method.setAccessible(true);
+            Object target = Modifier.isStatic(plan.method.getModifiers()) ? null : repository;
+            result = plan.method.invoke(target, args);
+            if (result != null) {
+                HookLog.d(TAG, tag + " 同步返回了结果");
+            }
+        } catch (Throwable t) {
+            stat.threw++;
+            HookLog.d(TAG, tag + " 调用抛异常 " + t);
+            return null;
+        }
+
+        if (result == null) {
+            try {
+                if (!latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                    stat.timeout++;
+                    HookLog.d(TAG, tag + " 回调超时（等了 " + waitMs + "ms）");
+                    return null;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+            result = slot[0];
+            if (result == null) {
+                stat.noResult++;
+                HookLog.d(TAG, tag + " 回调进来了但没带对象");
+                return null;
+            }
+        }
+
+        Object user = unwrap(result);
+        if (user == null) {
+            stat.noResult++;
+            HookLog.d(TAG, tag + " 结果里没有可用对象");
+            return null;
+        }
+
+        // 校验查回来的 uid 和要查的一致，避免 repository 返回默认/上一个缓存对象
+        Object gotUid = SparkReflect.call(user, "getUid");
+        if (gotUid instanceof String && !((String) gotUid).isEmpty() && !gotUid.equals(uid)) {
+            stat.mismatch++;
+            HookLog.d(TAG, tag + " 返回了别人：要 " + shortId(uid)
+                    + " 得到 " + shortId(String.valueOf(gotUid)) + "，跳过");
+            return null;
+        }
+
+        for (String getter : NAME_GETTERS) {
+            String value = str(SparkReflect.call(user, getter));
+            if (!value.isEmpty()) {
+                HookLog.d(TAG, tag + " " + getter + " 非空（" + value.length()
+                        + " 字），对象类型 " + user.getClass().getName());
+                return value;
+            }
+        }
+        stat.emptyName++;
+        HookLog.d(TAG, tag + " 拿到对象（" + user.getClass().getName() + "）但候选 getter 都是空的");
+        return null;
+    }
+
+    /** 结果是集合时取第一个非 null 元素：有的重载返回 List&lt;IMUser&gt;。 */
+    private static Object unwrap(Object result) {
+        if (result instanceof Collection) {
+            for (Object item : (Collection<?>) result) {
+                if (item != null) {
+                    return item;
+                }
+            }
+            return null;
+        }
+        return result;
+    }
+
+    /**
+     * 用动态代理实现回调接口。
+     *
+     * handler **不判断方法名** —— 不同接口的回调方法名不一样（Function1 叫 invoke，
+     * 别的可能叫 onSuccess / onResult）。只要不是 Object 自带的那三个方法，
+     * 一律当作回调：取第一个非 null 参数记为结果并 countDown。
+     *
+     * 返回值必须按返回类型给默认值：接口方法声明成 boolean/int 时返回 null 会 NPE。
+     */
+    private static Object newCallback(Class<?> iface, CountDownLatch latch, Object[] slot) {
+        ClassLoader cl = iface.getClassLoader();
+        if (cl == null) {
+            cl = SparkUserBridge.class.getClassLoader();
+        }
+        return Proxy.newProxyInstance(cl, new Class<?>[]{iface}, (proxy, method, args) -> {
+            if (method.getDeclaringClass() == Object.class) {
+                // Object 自带方法不带业务参数，不能当回调；放进 HashMap / 打印时会被调，
+                // 返回 null 会炸，所以按语义给值。
+                String n = method.getName();
+                if ("equals".equals(n)) {
+                    return proxy == (args != null && args.length > 0 ? args[0] : null);
+                }
+                if ("hashCode".equals(n)) {
+                    return System.identityHashCode(proxy);
+                }
+                if ("toString".equals(n)) {
+                    return "spark-callback";
+                }
+                return defaultValue(method.getReturnType());
+            }
+            if (args != null) {
+                for (Object arg : args) {
+                    if (arg != null) {
+                        if (slot[0] == null) {
+                            slot[0] = arg;
+                        }
+                        break;
+                    }
+                }
+            }
+            latch.countDown();
+            return defaultValue(method.getReturnType());
+        });
+    }
+
+    private static Object defaultValue(Class<?> type) {
+        if (type == null || !type.isPrimitive()) {
+            return null;
+        }
+        if (type == boolean.class) {
+            return Boolean.FALSE;
+        }
+        if (type == char.class) {
+            return (char) 0;
+        }
+        if (type == byte.class) {
+            return (byte) 0;
+        }
+        if (type == short.class) {
+            return (short) 0;
+        }
+        if (type == int.class) {
+            return 0;
+        }
+        if (type == long.class) {
+            return 0L;
+        }
+        if (type == float.class) {
+            return 0f;
+        }
+        if (type == double.class) {
+            return 0d;
+        }
+        return null; // void
+    }
+
+    /**
+     * L4 兜底：逐个方法试「请求对象 + 动态代理回调」。
+     *
+     * 只在前三级全失败时跑；整个进程最多对前 {@link #L4_MAX_UIDS} 个会话试。
+     * 试通就把那个方法锁进 {@link #l4Winner}，之后直接复用（不再遍历）；
+     * 试满 5 个会话仍不通就置 {@link #l4Abandoned}，之后一个会话都不再跑这一级。
+     */
+    private static String tryLevel4(Handles h, String uid, StringBuilder why) {
+        Plan winner = l4Winner;
+        if (winner != null) {
+            Stat stat = new Stat();
+            long deadline = System.currentTimeMillis() + L4_BUDGET_MS;
+            String name = fetchPlans(h, Collections.singletonList(winner), uid, deadline,
+                    stat, L4_PROBE_WAIT_MS, 4);
+            if (name != null) {
+                return name;
+            }
+            // 锁定的方法这次没查通不代表它不对（可能这个人没缓存），继续往下探测
+            why.append("L4 已锁定 ").append(winner.method.getName()).append(" 这次没查通（")
+                    .append(stat.summary()).append("）；");
+        }
+
+        if (l4Abandoned) {
+            why.append("L4 已放弃；");
+            return null;
+        }
+        if (l4TriedUids >= L4_MAX_UIDS) {
+            l4Abandoned = true;
+            why.append("L4 已试满 ").append(L4_MAX_UIDS).append(" 个会话仍不通，放弃；");
+            return null;
+        }
+        if (h.l4Methods.isEmpty()) {
+            l4Abandoned = true;
+            why.append("L4 无候选（").append(h.why(4)).append("）；");
+            return null;
+        }
+
+        l4TriedUids++;
+        Stat stat = new Stat();
+        long deadline = System.currentTimeMillis() + L4_BUDGET_MS;
+        String name = null;
+        Plan hit = null;
+        for (Method m : h.l4Methods) {
+            if (System.currentTimeMillis() >= deadline) {
+                stat.budgetExhausted = true;
+                break;
+            }
+            StringBuilder planWhy = new StringBuilder();
+            Plan plan = planOf(m, 4, m.getParameterTypes()[1], planWhy);
+            if (plan == null) {
+                stat.unusable++;
+                continue;
+            }
+            for (Object repository : h.repositories) {
+                for (Field uidField : uidFieldsOf(plan)) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) {
+                        stat.budgetExhausted = true;
+                        break;
+                    }
+                    String tag = "昵称 L4 " + shortId(uid) + " " + m.getName() + "/"
+                            + (uidField == null ? "直传uid" : uidField.getName());
+                    String got = attempt(plan, repository, uid, uidField,
+                            Math.min(remain, L4_PROBE_WAIT_MS), tag, stat);
+                    if (got != null) {
+                        name = got;
+                        hit = plan;
+                        break;
+                    }
+                }
+                if (name != null || stat.budgetExhausted) {
+                    break;
+                }
+            }
+            if (name != null || stat.budgetExhausted) {
+                break;
+            }
+        }
+
+        if (name != null) {
+            l4Winner = hit;
+            HookLog.w(TAG, "昵称 L4 兜底命中方法 " + hit.method.getName()
+                    + "，后续会话直接复用它，不再遍历");
+            return name;
+        }
+        if (l4TriedUids >= L4_MAX_UIDS) {
+            l4Abandoned = true;
+            HookLog.w(TAG, "昵称 L4 兜底试满 " + L4_MAX_UIDS + " 个会话仍不通，本次运行不再尝试这一级");
+        }
+        why.append("L4（第 ").append(l4TriedUids).append('/').append(L4_MAX_UIDS)
+                .append(" 个会话）").append(stat.summary()).append("；");
+        return null;
+    }
+
+    // ── 内部：诊断 dump ──
+
+    /**
+     * L1 判定失败时把类信息和全部声明方法的签名打到日志（W 级）。
+     *
+     * 类信息同步发（就三行）；签名分片交给一条后台守护线程发：
+     * 一是 build 可能跑在主线程（onResume 的 logChain），二是 HookLog 每秒只转发
+     * 20 条，一次性甩几十条会被限流丢掉 —— 丢了就等于这次诊断白做。
+     */
+    private static void dumpSignatures(Class<?> repoClass, List<Method> methods,
+                                       List<Object> repositories, Class<?> imUser,
+                                       Class<?> function1) {
+        long now = System.currentTimeMillis();
+        if (now - lastDumpAt < DUMP_COOLDOWN_MS) {
+            HookLog.w(TAG, "昵称诊断 · 签名 dump 冷却中（上次 "
+                    + ((now - lastDumpAt) / 1000) + " 秒前）");
+            return;
+        }
+        lastDumpAt = now;
+
+        int mod = repoClass.getModifiers();
+        StringBuilder ifaces = new StringBuilder();
+        for (Class<?> i : repoClass.getInterfaces()) {
+            if (ifaces.length() > 0) {
+                ifaces.append(',');
+            }
+            ifaces.append(i.getName());
+        }
+        HookLog.w(TAG, "昵称诊断 · 类 " + repoClass.getName()
+                + "：interface=" + repoClass.isInterface()
+                + " abstract=" + Modifier.isAbstract(mod)
+                + " modifiers=" + Modifier.toString(mod)
+                + "，父类=" + (repoClass.getSuperclass() == null
+                ? "无" : repoClass.getSuperclass().getName())
+                + "，实现接口=[" + ifaces + "]");
+
+        boolean hasInstanceField = false;
+        Object instanceValue = null;
+        try {
+            Field f = repoClass.getDeclaredField("INSTANCE");
+            f.setAccessible(true);
+            hasInstanceField = true;
+            instanceValue = f.get(null);
+        } catch (Throwable ignored) {
+        }
+        boolean hasNoArgCtor = false;
+        boolean ctorWorked = false;
+        try {
+            Constructor<?> c = repoClass.getDeclaredConstructor();
+            hasNoArgCtor = true;
+            c.setAccessible(true);
+            ctorWorked = c.newInstance() != null;
+        } catch (Throwable ignored) {
+        }
+        HookLog.w(TAG, "昵称诊断 · 实例来源：INSTANCE 字段="
+                + (hasInstanceField ? "有（值 " + (instanceValue == null ? "null" : "非 null") + "）" : "无")
+                + "，无参构造=" + (hasNoArgCtor ? "有" : "无")
+                + "（new 出来=" + ctorWorked + "）"
+                + "，已拿到实例 " + repositories.size() + " 个");
+
+        HookLog.w(TAG, "昵称诊断 · L1 依赖：IMUser=" + (imUser == null ? "没找到" : "找到")
+                + "，Function1=" + (function1 == null ? "没找到" : "找到")
+                + "；声明方法 " + methods.size() + " 个，签名分片在后台线程发出");
+
+        final List<String> lines = new ArrayList<>(methods.size());
+        for (int i = 0; i < methods.size(); i++) {
+            lines.add(signatureOf(i + 1, methods.get(i)));
+        }
+        Thread dumper = new Thread(() -> emitSignatureChunks(lines), "douyin-spark-sigdump");
+        dumper.setDaemon(true);
+        dumper.start();
+    }
+
+    /** 一行一个方法：`#序号 方法名(参数类型全名,...)→返回类型全名`。 */
+    private static String signatureOf(int index, Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('#').append(index).append(' ').append(m.getName()).append('(');
+        Class<?>[] types = m.getParameterTypes();
+        for (int i = 0; i < types.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(types[i].getName());
+        }
+        sb.append(")→").append(m.getReturnType().getName());
+        if (Modifier.isStatic(m.getModifiers())) {
+            sb.append(" [static]");
+        }
+        return sb.toString();
+    }
+
+    private static void emitSignatureChunks(List<String> lines) {
+        try {
+            List<String> chunks = new ArrayList<>();
+            StringBuilder cur = new StringBuilder();
+            for (String line : lines) {
+                if (cur.length() > 0 && cur.length() + line.length() + 3 > DUMP_CHUNK_CHARS) {
+                    chunks.add(cur.toString());
+                    cur.setLength(0);
+                }
+                if (cur.length() > 0) {
+                    cur.append(" | ");
+                }
+                cur.append(line);
+            }
+            if (cur.length() > 0) {
+                chunks.add(cur.toString());
+            }
+            for (int i = 0; i < chunks.size(); i++) {
+                HookLog.w(TAG, "昵称签名 " + (i + 1) + "/" + chunks.size() + " · " + chunks.get(i));
+                if ((i + 1) % DUMP_GROUP == 0) {
+                    Thread.sleep(DUMP_GROUP_PAUSE_MS);
+                }
+            }
+            HookLog.w(TAG, "昵称诊断 · 签名 dump 完成：" + lines.size() + " 个方法 / "
+                    + chunks.size() + " 条");
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable t) {
+            HookLog.w(TAG, "昵称诊断 · 签名 dump 抛异常 " + t);
+        }
+    }
+
+    // ── 内部：小工具 ──
+
+    private static List<Field> allFields(Class<?> clazz) {
+        List<Field> out = new ArrayList<>();
+        Class<?> cursor = clazz;
+        while (cursor != null && cursor != Object.class) {
+            for (Field f : cursor.getDeclaredFields()) {
+                // 跳过 Kotlin object 的 INSTANCE 之类静态常量
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                out.add(f);
+            }
+            cursor = cursor.getSuperclass();
+        }
+        return out;
+    }
+
+    private static boolean hasEnum(Class<?> enumType, String name) {
+        return enumOf(enumType, name) != null;
+    }
+
+    private static Object enumOf(Class<?> enumType, String name) {
+        Object[] constants = enumType.getEnumConstants();
+        if (constants == null) {
+            return null;
+        }
+        for (Object c : constants) {
+            if (c instanceof Enum && name.equals(((Enum<?>) c).name())) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static String str(Object o) {
+        return o instanceof String ? (String) o : "";
+    }
+
+    /** uid 只留后四位。日志里能对上就行，不需要完整 uid。 */
+    private static String shortId(String uid) {
+        if (uid == null) {
+            return "?";
+        }
+        return uid.length() <= 4 ? uid : uid.substring(uid.length() - 4);
+    }
+
+    /** 一次构建、多次使用的方法句柄。 */
+    private static final class Handles {
+        final List<Object> repositories;
+        final List<Plan> l1;
+        final List<Plan> l2;
+        final List<Plan> l3;
+        /** L4 现场构造计划（build 只做筛选，不在这里构造，省主线程时间）。 */
+        final List<Method> l4Methods;
+        final String why1;
+        final String why2;
+        final String why3;
+        final String why4;
+
+        Handles(List<Object> repositories, List<Plan> l1, List<Plan> l2, List<Plan> l3,
+                List<Method> l4Methods, String why1, String why2, String why3, String why4) {
+            this.repositories = repositories;
+            this.l1 = l1;
+            this.l2 = l2;
+            this.l3 = l3;
+            this.l4Methods = l4Methods;
+            this.why1 = why1;
+            this.why2 = why2;
+            this.why3 = why3;
+            this.why4 = why4;
+        }
+
+        List<Plan> plans(int level) {
+            switch (level) {
+                case 1:
+                    return l1;
+                case 2:
+                    return l2;
+                case 3:
+                    return l3;
+                default:
+                    return Collections.emptyList();
+            }
+        }
+
+        String why(int level) {
+            String s;
+            switch (level) {
+                case 1:
+                    s = why1;
+                    break;
+                case 2:
+                    s = why2;
+                    break;
+                case 3:
+                    s = why3;
+                    break;
+                default:
+                    s = why4;
+                    break;
+            }
+            return s.isEmpty() ? "没有符合条件的方法" : s;
+        }
+    }
+
+    /** 一个可调用的（请求, 回调）方法。 */
+    private static final class Plan {
+        final int level;
+        final Method method;
+        /** 要用动态代理实现的回调接口。 */
+        final Class<?> callbackType;
+        /** null 表示第一参数直接吃 uid。 */
+        final Class<?> requestClass;
+        final List<Field> uidFields;
+        final Field sceneField;
+
+        Plan(int level, Method method, Class<?> callbackType, Class<?> requestClass,
+             List<Field> uidFields, Field sceneField) {
+            this.level = level;
+            this.method = method;
+            this.callbackType = callbackType;
+            this.requestClass = requestClass;
+            this.uidFields = uidFields;
+            this.sceneField = sceneField;
+        }
+    }
+
+    /** 一级尝试的失败计数，最后压成一句摘要进「四级全失败」日志。 */
+    private static final class Stat {
+        int tried;
+        int unusable;
+        int threw;
+        int timeout;
+        int noResult;
+        int mismatch;
+        int emptyName;
+        boolean budgetExhausted;
+
+        String summary() {
+            StringBuilder sb = new StringBuilder();
+            sb.append("试 ").append(tried).append(" 次");
+            if (unusable > 0) {
+                sb.append("，不可用 ").append(unusable);
+            }
+            if (threw > 0) {
+                sb.append("，抛异常 ").append(threw);
+            }
+            if (timeout > 0) {
+                sb.append("，回调超时 ").append(timeout);
+            }
+            if (noResult > 0) {
+                sb.append("，没拿到对象 ").append(noResult);
+            }
+            if (mismatch > 0) {
+                sb.append("，uid 对不上 ").append(mismatch);
+            }
+            if (emptyName > 0) {
+                sb.append("，名字为空 ").append(emptyName);
+            }
+            if (budgetExhausted) {
+                sb.append("，预算耗尽");
+            }
+            return sb.toString();
+        }
+    }
+}

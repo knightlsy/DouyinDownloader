@@ -3,7 +3,11 @@ package com.knightlsy.douyin.ui.theme
 import android.app.Activity
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -12,11 +16,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.knightlsy.douyin.data.WallpaperTint
 
 /**
  * 主题。
@@ -139,6 +148,49 @@ private fun animateColorScheme(target: ColorScheme): ColorScheme {
     )
 }
 
+/**
+ * 把 [BgColors] 也纳入和 [animateColorScheme] 完全相同的补间。
+ *
+ * 这是「标题和主页面换色不同步」的根因修复。
+ *
+ * 原来只有 Material 的 colorScheme 走了 420ms 逐色补间，而 UI 层实际读的是
+ * LocalBgColors（grep MaterialTheme.colorScheme 是 0 处），它却只是
+ * `baseTokens` 直接赋值 —— 瞬时切换。于是同一帧里两套颜色源以两种方式变化：
+ *   · 用 LocalBgColors 的（标题、Tab 文字、各类卡片底色）→ 瞬间跳到新色
+ *   · Material 组件内部吃 colorScheme 的（Surface / 对话框 / 进度圈）→ 420ms 渐变
+ * 用户看到的就是「主页面先换色、标题后换色」，而两者在过渡期间颜色不一致，
+ * 交界处自然显出一条色带 —— 也就是反馈里那条「分界线」。
+ *
+ * 现在两边同 spec、同起始帧，整屏所有颜色以一个整体在过渡。
+ */
+@Composable
+private fun animateBgColors(target: BgColors): BgColors {
+    val spec = tween<Color>(durationMillis = THEME_TRANSITION_MS)
+
+    @Composable
+    fun anim(c: Color): Color =
+        animateColorAsState(targetValue = c, animationSpec = spec, label = "bgColor").value
+
+    return target.copy(
+        ink = anim(target.ink),
+        ink2 = anim(target.ink2),
+        ink3 = anim(target.ink3),
+        ink4 = anim(target.ink4),
+        inkInactive = anim(target.inkInactive),
+        paper = anim(target.paper),
+        surface = anim(target.surface),
+        raise = anim(target.raise),
+        hair = anim(target.hair),
+        accent = anim(target.accent),
+        accentInk = anim(target.accentInk),
+        success = anim(target.success),
+        danger = anim(target.danger),
+        glass = anim(target.glass),
+        glassEdge = anim(target.glassEdge),
+        glassTop = anim(target.glassTop),
+    )
+}
+
 /* ══════════ 设计 token 的运行时快照 ══════════ */
 
 /**
@@ -154,41 +206,67 @@ data class BgColors(
     val ink2: Color,      // 次要文字
     val ink3: Color,      // 三级文字 / 标签
     val ink4: Color,      // 四级文字：禁用态 / 极弱提示
+    /**
+     * 未选中导航 / 低强调可点文字。与 ink4 的区别：它不是「禁用」，
+     * 是「可点但未激活」，必须对玻璃最差底保持 ≥4.5:1。
+     * 深色 = ink.copy(alpha = BgInkAlphaInactiveDark)（58%，光斑玻璃 4.79:1）；
+     * 浅色 = ink2 实色 —— 浅色玻璃上 alpha 方案会跌破 4.5（46% 只有
+     * 2.97:1），见 Color.kt 档位注释。消费方（Tab 栏等）不要再用
+     * ink.copy(alpha = …) 现场调。
+     */
+    val inkInactive: Color,
     val paper: Color,     // 页面底色
     val surface: Color,   // 卡片底
     val raise: Color,     // 次级块（输入框、错误带）
     val hair: Color,      // 全部细线
-    val accent: Color,    // 粉：主行动 + 失败
-    val accentInk: Color, // 压在粉底上的文字色
-    val success: Color,   // 青：成功 + 次要标记
+    val accent: Color,    // 橙：主操作（解析 / 下载 / 主 CTA），全应用唯一强调色
+    val accentInk: Color, // 压在橙底上的文字色
+    val success: Color,   // 绿：成功 / 选中 / 进行中，不做装饰
+    val danger: Color,    // 红：破坏性操作（清空 / 删除）的警示色，只用在确认动作上
+                          // 和 success 一样是「语义色」不是「装饰色」，不做大面积铺色
+    val glass: Color,     // 玻璃底（半透明，alpha 必须低否则变灰膜）
+    val glassEdge: Color, // 玻璃 1dp 边（模拟边缘反光）
+    val glassTop: Color,  // 顶部内高光（光从上方来）
 )
 
 private val LightTokens = BgColors(
     ink = OnBackgroundLight,
     ink2 = OnSurfaceVariantLight,
-    ink3 = Color(0xFF8C8B92),
-    ink4 = Color(0xFFB0AFB6),
+    ink3 = Color(0xFF66615D),   // 对 raise 底 4.93:1（旧值 #6D6864 压 raise 仅 4.44:1，差 0.06 过线）
+    ink4 = Color(0xFF857F79),   // ≈3.5:1（旧值 #9A948E 仅 2.62:1，浅得像忘了画；禁用可豁免但要能辨认）
+    inkInactive = OnSurfaceVariantLight, // 实色，对浅玻璃 5.11:1 —— 浅色不用 alpha 方案
     paper = BackgroundLight,
     surface = SurfaceLight,
     raise = SurfaceVariantLight,
     hair = OutlineLight,
-    accent = DouyinPinkDeep,
-    accentInk = Color(0xFFFFFFFF),
-    success = DouyinCyanDeep,
+    accent = PrimaryLight,
+    accentInk = OnPrimaryLight,
+    success = SecondaryLight,
+    // 浅底上用压暗的红：StatRed(#F26B5E) 在米白上只有 2.7:1，当文字色不够
+    danger = StatusFailedLight,
+    glass = BgGlassInteractiveLight,
+    glassEdge = GlassEdgeLight,
+    glassTop = GlassTopLight,
 )
 
 private val DarkTokens = BgColors(
     ink = OnBackgroundDark,
     ink2 = OnSurfaceVariantDark,
-    ink3 = Color(0xFF58575F),
-    ink4 = Color(0xFF3D3C43),
+    ink3 = Color(0xFFA8A19A),   // 对光斑玻璃 4.92:1 / 普通玻璃 6.46:1（旧值 #8A837C 压光斑仅 3.36:1）
+    ink4 = Color(0xFF6B655F),   // 禁用态
+    inkInactive = OnBackgroundDark.copy(alpha = BgInkAlphaInactiveDark), // 58%，光斑玻璃 4.79:1
     paper = BackgroundDark,
     surface = SurfaceDark,
     raise = SurfaceVariantDark,
     hair = OutlineDark,
-    accent = DouyinPink,
-    accentInk = Color(0xFF1A0410),
-    success = DouyinCyan,
+    accent = PrimaryDark,
+    accentInk = OnPrimaryDark,
+    success = SecondaryDark,
+    // 深底上用亮红：和 StatRed 同值，对深色 paper 6.6:1
+    danger = StatRed,
+    glass = BgGlassInteractiveDark,
+    glassEdge = GlassEdgeDark,
+    glassTop = GlassTopDark,
 )
 
 val LocalBgColors = staticCompositionLocalOf { LightTokens }
@@ -207,13 +285,52 @@ val LocalBgColors = staticCompositionLocalOf { LightTokens }
 @Composable
 fun DouyinDownloaderTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    /** 背景跟随桌面壁纸（压到很淡，只影响色温）。默认关。 */
+    wallpaperMood: Boolean = false,
+    /** 强调色跟随壁纸取色（约束在橙色家族内）。默认关，关时用固定橙。 */
+    accentFromWallpaper: Boolean = false,
+    /**
+     * 壁纸刷新信号。壁纸变更时由宿主递增，Theme 据此重算。
+     *
+     * 为什么不用 lifecycle 监听：`androidx.lifecycle.compose.LocalLifecycleOwner`
+     * 需要 lifecycle-runtime-compose 2.8+，本项目只引了 lifecycle-runtime-ktx 2.6.2。
+     * 用 Activity 的 onResume 递增一个 Int 更简单，也不引入新依赖。
+     */
+    wallpaperRefreshKey: Int = 0,
     content: @Composable () -> Unit
 ) {
     val target = if (darkTheme) DarkColorScheme else LightColorScheme
 
     // 关键：不在两套方案之间硬切，而是对颜色做补间，消除切换时的生硬感。
     val colorScheme = animateColorScheme(target)
-    val tokens = if (darkTheme) DarkTokens else LightTokens
+
+    // 壁纸提取：两个开关都关时完全不碰 WallpaperManager
+    val context = LocalContext.current
+    val wallpaper = remember(wallpaperMood, accentFromWallpaper, wallpaperRefreshKey) {
+        if (wallpaperMood || accentFromWallpaper) {
+            WallpaperTint.get(context)
+        } else {
+            WallpaperTint.Result(null, null)
+        }
+    }
+
+    val baseTokens = if (darkTheme) DarkTokens else LightTokens
+    // 强调色被约束在橙色家族内（WallpaperTint 里锁了明度/饱和度，只改色相），
+    // 所以 accentInk 不需要跟着换 —— 明度没变，压在上面的字对比度仍达标。
+    val rawTokens = if (accentFromWallpaper && wallpaper.accent != null) {
+        baseTokens.copy(accent = wallpaper.accent)
+    } else {
+        baseTokens
+    }
+    // 壁纸开启 = busy 背景：玻璃整体升到 Mood 档（§12 heavier materials over
+    // busy content），否则壁纸纹理与光斑透过玻璃吃掉其上文字的对比度。
+    val moodTokens = if (wallpaperMood && wallpaper.backdrop != null) {
+        rawTokens.copy(glass = if (darkTheme) BgGlassMoodDark else BgGlassMoodLight)
+    } else {
+        rawTokens
+    }
+    // 和 colorScheme 同一个 420ms spec，保证两套颜色源同步过渡
+    val tokens = animateBgColors(moodTokens)
 
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -232,7 +349,34 @@ fun DouyinDownloaderTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,
-            content = content
-        )
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(tokens.paper)
+            ) {
+                // 壁纸层：48×48 拉伸铺满，等效重度模糊。
+                //
+                // 遮罩比例决定「看不看得出」：
+                //   0.88 → 壁纸只贡献 12%，在浅色壁纸上等于零，用户会以为功能坏了
+                //   0.70 → 贡献 30%，能明显看出色温与构图，同时文字对比度仍然够
+                // 原来写 0.88 过于保守，叠上各 Screen 的不透明底，效果彻底归零。
+                val art = wallpaper.backdrop
+                if (wallpaperMood && art != null) {
+                    Image(
+                        bitmap = art,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(tokens.paper.copy(alpha = 0.70f))
+                    )
+                }
+                content()
+            }
+        }
     }
 }

@@ -1,0 +1,1175 @@
+package com.zz.douyin.hook;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
+
+import com.zz.douyin.HookLog;
+
+/**
+ * 评论区媒体下载：评论里的图片 + 语音评论。
+ *
+ * ## 为什么不再按类名找
+ *
+ * 上一版按「包路径变体 × 类名变体」列了 8 个候选类，真机日志证明**一个都不存在**，
+ * 整个 {@code com.ss.android.ugc.aweme.comment} 包在当前宿主里已经没有了。
+ * 继续枚举变体没有意义 —— 类名会变，但「评论区里那个承载评论数据、并且能拿到
+ * 图片/语音 URL 的对象」一定存在。
+ *
+ * ## 现在的抓取路径（全程不依赖任何宿主类名）
+ *
+ * 1. **列表控件**：hook {@code RecyclerView} 的三个框架方法
+ *    （setAdapter / setLayoutManager / onAttachedToWindow）。它们是 androidx 的
+ *    具体方法，宿主子类要么不覆盖，要么覆盖后调 super —— 两种情况都会经过我们。
+ * 2. **触控入口**：给每个登记到的 RecyclerView 挂一个我们自己的
+ *    {@code OnItemTouchListener}（用 {@link Proxy} 实现，接口从宿主 ClassLoader 加载，
+ *    避免模块自带的 androidx 与宿主的类身份不一致）。自己识别长按，不碰宿主监听器。
+ * 3. **面板判定**：长按发生的那一下，用几何特征判断这个列表是不是评论面板
+ *    （可见、够宽、够高、但不是铺满全屏的列表）。
+ * 4. **item 数据对象**：三条路依次尝试 —— ViewHolder 字段 → adapter 的 items 列表
+ *    （按 adapter position 取）→ itemView 子树的 tag / 自定义 View 字段。
+ * 5. **通用探测**：{@link CommentMediaProbe} 递归扫字段找 URL，靠字段名与
+ *    {@code @SerializedName} 判定图片/语音，靠评论特征分判定「这是不是一条评论」。
+ *
+ * ## 日志
+ *
+ * HookLog 每秒只放 20 条（I/D 12 条）。上一版一个类打一条，几十条就把配额吃光，
+ * 真机丢了 55 条。这一版所有诊断走 {@link Diag}：普通诊断合并成一条多行消息，
+ * 找不到的类只汇总计数，真正重要的节点（找到列表/找到 adapter/找到 URL）单独一条，
+ * 并且本类自己限速到每秒 3 条 —— 再也吃不掉 HookLog 的配额。
+ */
+final class CommentHook {
+    private static final String TAG = DouyinModule.TAG;
+    /** HookLog 的 tag：App 侧日志页按它把评论媒体的探测结果聚在一起。 */
+    private static final String LOG_TAG = "CommentHook";
+
+    /** 列表控件候选：现代 androidx 与旧 support 包。 */
+    private static final String[] RECYCLER_VIEW_CLASSES = {
+            "androidx.recyclerview.widget.RecyclerView",
+            "android.support.v7.widget.RecyclerView",
+    };
+
+    /** 长按判定阈值。比宿主的 500ms 略早，避免和它的长按面板抢同一帧。 */
+    private static final long LONG_PRESS_MS = 450L;
+    /** 长按期间手指允许移动的距离（dp），超过就算拖动/滚动。 */
+    private static final float TOUCH_SLOP_DP = 10f;
+    /** 悬浮入口按钮的存活时间：长按面板是瞬态 UI，用户没点就走了的话按钮要自己撤。 */
+    /* 20 秒。
+     *
+     * 长按之后抖音自己的菜单会先弹出来盖住我们的按钮，用户得先把它关掉才看得见 ——
+     * 12 秒里扣掉这一段剩不了多少。20 秒够「先关菜单、再看清、再点」。
+     */
+    private static final long BUTTON_TTL_MS = 20_000L;
+    /** 长按判定命中后再等这么久才显示按钮，让宿主自己的长按菜单先出来。 */
+    private static final long MENU_SETTLE_MS = 300L;
+    /** 两次抓取之间的最小间隔，防止连续长按把主线程占满。 */
+    private static final long CAPTURE_MIN_INTERVAL_MS = 250L;
+    /** 「没识别到媒体」的提示最多这么久一次：不能因为用户连按就刷屏。 */
+    private static final long MISS_TOAST_INTERVAL_MS = 60_000L;
+    /** 单次抓取最多看多少个候选对象。 */
+    private static final int MAX_CANDIDATES = 24;
+    /** 判定为评论所需的最低特征分。 */
+    private static final int COMMENT_SCORE_MIN = 3;
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /** 防重复下载：同一评论同一类媒体只允许一个在途任务。 */
+    private static final Set<String> ACTIVE =
+            Collections.synchronizedSet(new HashSet<>());
+
+    private static SharedPreferences preferences;
+
+    /**
+     * 子系统可用性。hook 不上就必须能被 App 侧看到 —— 不能在用户长按评论时静默失败。
+     */
+    private static volatile boolean available;
+    private static volatile String unavailableReason;
+
+    /** App 侧/其它模块查询：评论媒体下载在当前宿主版本上是否可用。 */
+    static boolean isAvailable() {
+        return available;
+    }
+
+    /** 不可用原因（可用时为 null），给日志和 App 侧展示用。 */
+    static String unavailableReason() {
+        return unavailableReason;
+    }
+
+    // 宿主 RecyclerView 的反射句柄，install 期一次性解析
+    private static Method addOnItemTouchListener;
+    private static Method findChildViewUnder;
+    private static Method getChildAdapterPosition;
+    private static Method getChildViewHolder;
+    private static Method getAdapter;
+    /** 可选：拿不到就退化成不做滚动判定。 */
+    private static Method getScrollState;
+    /** 我们自己的 OnItemTouchListener 代理（实现宿主的接口）。 */
+    private static Object touchListener;
+
+    /** 已经挂过监听器的列表控件：弱引用，不给宿主 View 续命。 */
+    private static final Map<View, Boolean> REGISTERED =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static int registeredCount;
+    private static final List<String> registeredClasses = new ArrayList<>();
+
+    // 当前手势（单指长按，同一时刻只可能有一个）
+    private static float gestureDownX;
+    private static float gestureDownY;
+    private static Runnable pendingLongPress;
+
+    /** 长按时抓到的纯字符串快照：宿主对象被回收后的兜底（URL 签名短期有效）。 */
+    private static volatile Media snapshot;
+    /** 弱引用持有宿主 item 对象 —— 不给它续命，点按钮时还活着就重新扫一遍。 */
+    private static volatile WeakReference<Object> currentItem = new WeakReference<>(null);
+
+    private static long lastCaptureAt;
+    private static long lastMissToastAt;
+    /** 字段清单每个类只打一次：它是诊断，不该每次长按都刷。 */
+    private static final Set<String> INVENTORY_LOGGED =
+            Collections.synchronizedSet(new HashSet<>());
+
+    private static WeakReference<TextView> saveButton = new WeakReference<>(null);
+    private static Runnable hideButton;
+    private static AlertDialog chooser;
+
+    private CommentHook() {
+    }
+
+    /**
+     * 装载入口。**绝不抛异常**：任何一个环节失败都只影响本子系统自己，
+     * 其余子系统照常装载。
+     */
+    static void install(
+            DouyinModule module,
+            ClassLoader loader,
+            SharedPreferences prefs
+    ) {
+        preferences = prefs;
+        available = false;
+        unavailableReason = null;
+        try {
+            installInternal(module, loader);
+        } catch (Throwable error) {
+            markUnavailable(module, "装载过程抛异常: " + error);
+        }
+        /* 注入到抖音自己的菜单（评论长按弹窗）。
+         *
+         * 与上面的悬浮按钮是**两条独立通路**：悬浮按钮保留不动，注入链路万一在
+         * 某个宿主版本上挂不上，用户至少还有原来的入口；反过来悬浮按钮被抖音的
+         * 全屏遮罩盖住时，注入这条路是唯一能用的。
+         *
+         * 放在 installInternal 之后单独 try：RecyclerView 那条路失败（available=false）
+         * 不应该连累注入 —— 注入器自己会重新探测评论对象，不依赖 RecyclerView。
+         *
+         * SharePanelInjector 还留在这里只是因为长按面板的下载链路要用它记的
+         * preferences（分享面板注入本身已经下线，见 SharePanelInjector 注释）。
+         */
+        try {
+            CommentMenuInjector.install(module, loader, prefs);
+        } catch (Throwable error) {
+            HookLog.w(LOG_TAG, "评论弹窗注入装载失败: " + error);
+        }
+        try {
+            SharePanelInjector.install(module, loader, prefs);
+        } catch (Throwable error) {
+            HookLog.w(LOG_TAG, "长按面板下载链路装载失败: " + error);
+        }
+    }
+
+    private static void installInternal(DouyinModule module, ClassLoader loader) {
+        Class<?> recyclerView = null;
+        List<String> missing = new ArrayList<>();
+        for (String name : RECYCLER_VIEW_CLASSES) {
+            try {
+                recyclerView = Class.forName(name, false, loader);
+            } catch (Throwable absent) {
+                missing.add(name);
+            }
+            if (recyclerView != null) {
+                break;
+            }
+        }
+        if (recyclerView == null) {
+            // 只汇总，不逐条打：两个名字一行就够
+            markUnavailable(module, "宿主里没有 RecyclerView（试过 "
+                    + String.join(" / ", missing) + "）");
+            return;
+        }
+
+        Class<?> adapterClass = innerClass(recyclerView, "Adapter", loader);
+        Class<?> layoutManagerClass = innerClass(recyclerView, "LayoutManager", loader);
+        Class<?> listenerClass = innerClass(recyclerView, "OnItemTouchListener", loader);
+        if (adapterClass == null || layoutManagerClass == null || listenerClass == null) {
+            markUnavailable(module, "RecyclerView 在，但它的内部类缺失（Adapter="
+                    + (adapterClass != null) + " LayoutManager=" + (layoutManagerClass != null)
+                    + " OnItemTouchListener=" + (listenerClass != null) + "）");
+            return;
+        }
+
+        try {
+            addOnItemTouchListener = recyclerView.getDeclaredMethod(
+                    "addOnItemTouchListener", listenerClass);
+            findChildViewUnder = recyclerView.getDeclaredMethod(
+                    "findChildViewUnder", float.class, float.class);
+            getChildAdapterPosition = recyclerView.getDeclaredMethod(
+                    "getChildAdapterPosition", View.class);
+            getChildViewHolder = recyclerView.getDeclaredMethod(
+                    "getChildViewHolder", View.class);
+            getAdapter = recyclerView.getDeclaredMethod("getAdapter");
+            addOnItemTouchListener.setAccessible(true);
+            findChildViewUnder.setAccessible(true);
+            getChildAdapterPosition.setAccessible(true);
+            getChildViewHolder.setAccessible(true);
+            getAdapter.setAccessible(true);
+        } catch (Throwable error) {
+            markUnavailable(module, "RecyclerView 的方法签名和预期不一致: " + error);
+            return;
+        }
+        // 滚动状态是可选能力：拿不到只是少一层保护，不影响装载
+        getScrollState = declaredMethod(recyclerView, "getScrollState");
+        if (getScrollState != null) {
+            getScrollState.setAccessible(true);
+        }
+
+        touchListener = Proxy.newProxyInstance(
+                loader,
+                new Class<?>[]{listenerClass},
+                new TouchHandler()
+        );
+
+        Diag.begin();
+        int hooked = 0;
+        hooked += hookEntry(module,
+                declaredMethod(recyclerView, "setAdapter", adapterClass),
+                "douyin-comment-rv-adapter");
+        hooked += hookEntry(module,
+                declaredMethod(recyclerView, "setLayoutManager", layoutManagerClass),
+                "douyin-comment-rv-layout");
+        hooked += hookEntry(module,
+                declaredMethod(recyclerView, "onAttachedToWindow"),
+                "douyin-comment-rv-attach");
+        if (hooked == 0) {
+            Diag.flush();
+            markUnavailable(module, "RecyclerView 一个可挂钩的入口都没有"
+                    + "（三个方法都挂失败，详见前面的日志）");
+            return;
+        }
+
+        available = true;
+        unavailableReason = null;
+        Diag.key("评论媒体下载已装载：列表控件=" + recyclerView.getName()
+                + " 挂钩入口=" + hooked + " 个；长按评论即可出现下载入口");
+        Diag.flush();
+        module.log(Log.INFO, TAG, "comment media hook installed on " + recyclerView.getName());
+    }
+
+    private static Class<?> innerClass(Class<?> outer, String simple, ClassLoader loader) {
+        try {
+            return Class.forName(outer.getName() + '$' + simple, false, loader);
+        } catch (Throwable absent) {
+            return null;
+        }
+    }
+
+    /** 取声明的方法，取不到返回 null（由调用方记一行诊断，不让装载整体失败）。 */
+    private static Method declaredMethod(Class<?> owner, String name, Class<?>... parameters) {
+        try {
+            return owner.getDeclaredMethod(name, parameters);
+        } catch (Throwable absent) {
+            return null;
+        }
+    }
+
+    /** 挂一个「登记列表控件」的入口。任何失败只记一行诊断，不影响别的子系统。 */
+    private static int hookEntry(DouyinModule module, Method method, String id) {
+        if (method == null) {
+            Diag.note("入口方法不存在: " + id);
+            return 0;
+        }
+        int modifiers = method.getModifiers();
+        if (Modifier.isAbstract(modifiers) || Modifier.isNative(modifiers)) {
+            Diag.note("入口不可挂钩（抽象/原生）: " + method.getName());
+            return 0;
+        }
+        try {
+            module.hook(method)
+                    .setId(id)
+                    .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            register(chain.getThisObject());
+                        } catch (Throwable error) {
+                            // 登记失败绝不外抛：这是宿主正常的装载流程
+                            Log.w(TAG, "comment list register failed", error);
+                        }
+                        return result;
+                    });
+            return 1;
+        } catch (Throwable error) {
+            Diag.note("挂钩失败 " + method.getName() + " ← " + error);
+            return 0;
+        }
+    }
+
+    private static void markUnavailable(DouyinModule module, String reason) {
+        available = false;
+        unavailableReason = reason;
+        HookLog.w(LOG_TAG, "评论媒体下载不可用：" + reason);
+        try {
+            module.log(Log.WARN, TAG, "comment media download unavailable: " + reason);
+        } catch (Throwable ignored) {
+            // 日志本身失败不影响其它子系统
+        }
+    }
+
+    /** 给一个列表控件挂上我们自己的触控监听（每个控件只挂一次）。 */
+    private static void register(Object host) {
+        if (!(host instanceof View view) || touchListener == null
+                || addOnItemTouchListener == null) {
+            return;
+        }
+        synchronized (REGISTERED) {
+            if (REGISTERED.containsKey(view)) {
+                return;
+            }
+            REGISTERED.put(view, Boolean.TRUE);
+        }
+        try {
+            addOnItemTouchListener.invoke(host, touchListener);
+        } catch (Throwable error) {
+            Diag.note("挂触控监听失败 " + view.getClass().getName() + " ← " + error);
+            return;
+        }
+        synchronized (REGISTERED) {
+            registeredCount++;
+            // 只留前 3 个类名：诊断要的是「有没有」，不是完整清单
+            String name = view.getClass().getName();
+            if (registeredClasses.size() < 3 && !registeredClasses.contains(name)) {
+                registeredClasses.add(name);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 触控
+
+    /** 宿主 OnItemTouchListener 的动态实现：只旁听，不拦截。 */
+    private static final class TouchHandler implements InvocationHandler {
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) {
+            String name = method.getName();
+            try {
+                if ("onInterceptTouchEvent".equals(name) && args != null && args.length == 2
+                        && args[1] instanceof MotionEvent event) {
+                    onIntercept(args[0], event);
+                    // 一律 false：不抢宿主的手势，只旁听
+                    return Boolean.FALSE;
+                }
+                if ("onTouchEvent".equals(name)
+                        || "onRequestDisallowInterceptTouchEvent".equals(name)) {
+                    return null;
+                }
+            } catch (Throwable error) {
+                Log.w(TAG, "comment touch listener failed", error);
+            }
+            return defaultValue(method.getReturnType());
+        }
+    }
+
+    private static Object defaultValue(Class<?> type) {
+        if (type == null || type == void.class) {
+            return null;
+        }
+        if (type == boolean.class) {
+            return Boolean.FALSE;
+        }
+        if (type == int.class) {
+            return 0;
+        }
+        if (type == long.class) {
+            return 0L;
+        }
+        if (type == float.class) {
+            return 0f;
+        }
+        if (type == double.class) {
+            return 0d;
+        }
+        if (type == short.class) {
+            return (short) 0;
+        }
+        if (type == byte.class) {
+            return (byte) 0;
+        }
+        if (type == char.class) {
+            return (char) 0;
+        }
+        return null;
+    }
+
+    private static void onIntercept(Object list, MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            cancelPending();
+            gestureDownX = event.getX();
+            gestureDownY = event.getY();
+            final Object target = list;
+            final float x = gestureDownX;
+            final float y = gestureDownY;
+            pendingLongPress = () -> {
+                pendingLongPress = null;
+                onLongPress(target, x, y);
+            };
+            MAIN.postDelayed(pendingLongPress, LONG_PRESS_MS);
+            return;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (pendingLongPress != null && movedTooFar(list, event)) {
+                cancelPending();
+            }
+            return;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            cancelPending();
+        }
+    }
+
+    private static boolean movedTooFar(Object list, MotionEvent event) {
+        float slop = TOUCH_SLOP_DP;
+        if (list instanceof View view && view.getResources() != null) {
+            slop = TOUCH_SLOP_DP * view.getResources().getDisplayMetrics().density;
+        }
+        return Math.abs(event.getX() - gestureDownX) > slop
+                || Math.abs(event.getY() - gestureDownY) > slop;
+    }
+
+    private static void cancelPending() {
+        if (pendingLongPress != null) {
+            MAIN.removeCallbacks(pendingLongPress);
+            pendingLongPress = null;
+        }
+    }
+
+    // ---------------------------------------------------------------- 抓取
+
+    /** 长按落在列表里：判断是不是评论面板 → 拿 item 对象 → 扫媒体。 */
+    private static void onLongPress(Object list, float x, float y) {
+        if (!available || list == null) {
+            return;
+        }
+        if (!ImmersiveUi.isModuleEnabled() || !enabled()) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastCaptureAt < CAPTURE_MIN_INTERVAL_MS) {
+            return;
+        }
+        lastCaptureAt = now;
+
+        Activity activity = ImmersiveUi.currentActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        View decor = activity.getWindow().getDecorView();
+        if (!(list instanceof View listView)) {
+            return;
+        }
+        if (isScrolling(list)) {
+            // 列表正在滚动：这时手指按住不是「长按一条评论」，是拖动
+            return;
+        }
+
+        Diag.begin();
+        String registeredSample;
+        int registeredNow;
+        synchronized (REGISTERED) {
+            registeredNow = registeredCount;
+            registeredSample = registeredClasses.isEmpty()
+                    ? "" : " 例:" + String.join(",", registeredClasses);
+        }
+        Diag.note("长按: 已登记列表=" + registeredNow + " 个" + registeredSample);
+
+        String geometry = describeGeometry(listView, decor);
+        boolean sheet = looksLikeCommentSheet(listView, decor);
+        Diag.note("列表=" + listView.getClass().getName()
+                + " 在 view 树第 " + depthOf(listView, decor) + " 层 " + geometry
+                + " 评论面板特征=" + (sheet ? "是" : "否"));
+        if (!sheet) {
+            // 刷视频的列表、搜索结果列表都会走到这里：不是评论面板，一律不打扰
+            Diag.flush();
+            return;
+        }
+
+        View itemView = null;
+        try {
+            itemView = (View) findChildViewUnder.invoke(list, x, y);
+        } catch (Throwable error) {
+            Diag.note("findChildViewUnder 失败 ← " + error);
+        }
+        if (itemView == null) {
+            Diag.note("长按位置下没有 itemView（点在列表空白处）");
+            Diag.flush();
+            maybeMissToast(activity);
+            return;
+        }
+
+        Object item = findItemObject(list, itemView);
+        Media found = null;
+        if (item != null) {
+            CommentMediaProbe.Result result = CommentMediaProbe.scan(item);
+            found = toMedia(result);
+            Diag.key("命中 item=" + item.getClass().getName()
+                    + " 评论特征分=" + CommentMediaProbe.commentScore(item)
+                    + " 图片组=" + result.imageGroups.size()
+                    + " 语音=" + result.audioUrls.size()
+                    + " URL数=" + result.urlCount
+                    + " 扫描节点=" + result.nodes
+                    + (result.sample.isEmpty() ? "" : " 样例=" + result.sample));
+            logInventoryOnce(item);
+        } else {
+            Diag.note("没拿到 item 数据对象（ViewHolder / adapter items / tag 三条路都没命中）");
+        }
+        Diag.flush();
+
+        if (found == null || found.isEmpty()) {
+            maybeMissToast(activity);
+            return;
+        }
+        final Media media = found;
+        currentItem = new WeakReference<>(item);
+        snapshot = media;
+        // 抓取已在主线程（触控回调），但保险起见仍走 post：避免在宿主手势栈里弹 UI
+        /* 延迟一点再显示，让抖音自己的长按菜单先弹完。
+         *
+         * 原来 450ms 就弹，比宿主的长按阈值（500ms）还早 —— 结果是我们的按钮先出现、
+         * 抖音菜单随后盖上来，看起来像按钮被吃掉。现在晚 300ms 出场，顺序反过来：
+         * 用户先看到抖音菜单，再看清右侧出现的下载按钮。
+         */
+        MAIN.postDelayed(() -> showSaveButton(activity, media), MENU_SETTLE_MS);
+    }
+
+    /**
+     * 三条路找 item 的业务对象，按「评论特征分」挑最像评论的那个；
+     * 分数都够不上就返回 null（宁可不给入口，也不下错文件）。
+     */
+    private static Object findItemObject(Object list, View itemView) {
+        List<Object> candidates = new ArrayList<>();
+
+        try {
+            Object holder = getChildViewHolder.invoke(list, itemView);
+            if (holder != null) {
+                Diag.note("ViewHolder=" + holder.getClass().getName());
+                candidates.addAll(CommentMediaProbe.collectCandidates(holder, 2, MAX_CANDIDATES));
+            } else {
+                Diag.note("ViewHolder=null");
+            }
+        } catch (Throwable error) {
+            Diag.note("取 ViewHolder 失败 ← " + error);
+        }
+
+        try {
+            Object adapter = getAdapter.invoke(list);
+            if (adapter == null) {
+                Diag.note("adapter=null");
+            } else {
+                List<?> items = CommentMediaProbe.findItemList(adapter);
+                int position = -1;
+                try {
+                    Object raw = getChildAdapterPosition.invoke(list, itemView);
+                    if (raw instanceof Integer value) {
+                        position = value;
+                    }
+                } catch (Throwable ignored) {
+                    // 位置拿不到就退化成「整个列表当候选」
+                }
+                Diag.note("adapter=" + adapter.getClass().getName()
+                        + " items=" + (items == null ? "未找到" : items.size() + " 条")
+                        + " position=" + position);
+                if (items != null) {
+                    if (position >= 0 && position < items.size()) {
+                        candidates.add(items.get(position));
+                    } else {
+                        for (int index = 0;
+                                index < items.size() && candidates.size() < MAX_CANDIDATES;
+                                index++) {
+                            candidates.add(items.get(index));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable error) {
+            Diag.note("取 adapter/items 失败 ← " + error);
+        }
+
+        candidates.addAll(CommentMediaProbe.collectFromView(itemView, 40));
+
+        Object best = null;
+        int bestScore = 0;
+        for (Object candidate : candidates) {
+            if (candidate == null) {
+                continue;
+            }
+            int score = CommentMediaProbe.commentScore(candidate);
+            if (score > bestScore) {
+                bestScore = score;
+                best = candidate;
+            }
+        }
+        Diag.note("候选对象=" + candidates.size() + " 个，最高评论特征分=" + bestScore);
+        if (best == null || bestScore < COMMENT_SCORE_MIN) {
+            return null;
+        }
+        return best;
+    }
+
+    /**
+     * 列表是否正在滚动。
+     *
+     * 我们只在 onInterceptTouchEvent 里旁听手势：子 View 吃掉 DOWN 时能收到 MOVE/UP，
+     * 但列表自己开始拖动后就不一定再回调过来。所以长按定时器到点时必须再查一次
+     * 滚动状态，否则「按住拖动」会被误判成长按。
+     */
+    private static boolean isScrolling(Object list) {
+        if (getScrollState == null) {
+            return false;
+        }
+        try {
+            Object state = getScrollState.invoke(list);
+            // RecyclerView.SCROLL_STATE_IDLE == 0
+            return state instanceof Integer value && value != 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Media toMedia(CommentMediaProbe.Result result) {
+        Media media = new Media();
+        if (result == null) {
+            return media;
+        }
+        media.imageCandidates.addAll(result.imageGroups);
+        media.audioCandidates.addAll(result.audioUrls);
+        return media;
+    }
+
+    /**
+     * 从一条评论对象里提取媒体 URL。
+     *
+     * 保留这个入口：外部按旧约定调用仍然有效，内部走通用探测。
+     */
+    static Media extractMedia(Object comment) {
+        return toMedia(CommentMediaProbe.scan(comment));
+    }
+
+    // ---------------------------------------------------------------- 给注入器用
+    //
+    // 评论长按弹窗里的注入行（CommentMenuInjector）复用这里的探测结果和下载链路，
+    // 不重写任何一段逻辑。
+
+    /** 注入点用：最近一次长按抓到的媒体快照（没抓过就是 null）。 */
+    static Media latestSnapshot() {
+        return snapshot;
+    }
+
+    /** 注入点用：最近一次长按抓到的宿主评论对象（弱引用，可能已被回收）。 */
+    static Object latestItem() {
+        return currentItem.get();
+    }
+
+    /** 注入点用：最近一次长按抓取的时刻（uptimeMillis），没抓过就是 0。 */
+    static long latestCaptureAt() {
+        return lastCaptureAt;
+    }
+
+    /** 注入点用：对任意评论对象跑一遍现有探测。 */
+    static Media mediaOf(Object comment) {
+        return extractMedia(comment);
+    }
+
+    /** 注入点用：评论下载开关 —— 与悬浮按钮共用同一个门控。 */
+    static boolean commentDownloadEnabled() {
+        return enabled();
+    }
+
+    /**
+     * 注入点用：走现有下载链路（去重键、Toast、CommentMediaDownloader 都在里面）。
+     *
+     * 拿不到 Activity 就只记日志：宁可什么都不做，也不要在注入入口上静默失败。
+     */
+    static void requestDownload(Activity activity, Media media, boolean images) {
+        if (activity == null) {
+            HookLog.w(LOG_TAG, "注入入口点击：拿不到 Activity，下载已取消");
+            return;
+        }
+        startDownload(activity, media, images);
+    }
+
+    /** 字段类型清单：每个类只打一次，这是下次写死反射路径唯一需要的输入。 */
+    private static void logInventoryOnce(Object item) {
+        String className = item.getClass().getName();
+        if (!INVENTORY_LOGGED.add(className)) {
+            return;
+        }
+        for (String line : CommentMediaProbe.inventory(item, 120)) {
+            Diag.key(line);
+        }
+    }
+
+    private static boolean enabled() {
+        try {
+            return com.zz.douyin.FilterPreferences.readCommentDownload(preferences);
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------- 面板判定
+
+    /**
+     * 这个列表像不像评论面板。
+     *
+     * 判据全是几何特征：评论面板是底部弹起的半屏列表 —— 够宽、够高，
+     * 但**不铺满全屏**（铺满的是刷视频的列表和搜索结果）。类名带 comment
+     * 只作为额外加分，不作为唯一依据（类名已经证明不可信）。
+     */
+    private static boolean looksLikeCommentSheet(View list, View decor) {
+        if (!list.isAttachedToWindow() || !list.isShown()) {
+            return false;
+        }
+        Rect rect = new Rect();
+        if (!list.getGlobalVisibleRect(rect)) {
+            return false;
+        }
+        int decorWidth = decor.getWidth();
+        int decorHeight = decor.getHeight();
+        if (decorWidth <= 0 || decorHeight <= 0) {
+            return false;
+        }
+        String name = list.getClass().getName().toLowerCase(Locale.ROOT);
+        if (name.contains("comment")) {
+            return true;
+        }
+        return rect.width() >= decorWidth * 0.55f
+                && rect.height() >= decorHeight * 0.22f
+                && rect.height() <= decorHeight * 0.92f
+                && rect.top >= decorHeight * 0.06f;
+    }
+
+    private static String describeGeometry(View list, View decor) {
+        Rect rect = new Rect();
+        if (!list.getGlobalVisibleRect(rect)) {
+            return "不可见";
+        }
+        int decorWidth = Math.max(1, decor.getWidth());
+        int decorHeight = Math.max(1, decor.getHeight());
+        return String.format(Locale.ROOT, "占屏 宽%d%% 高%d%% 顶%d%%",
+                Math.round(rect.width() * 100f / decorWidth),
+                Math.round(rect.height() * 100f / decorHeight),
+                Math.round(rect.top * 100f / decorHeight));
+    }
+
+    /** 这个 View 离 decorView 有几层。 */
+    private static int depthOf(View view, View decor) {
+        int depth = 0;
+        View current = view;
+        while (current != null && current != decor && depth < 60) {
+            current = current.getParent() instanceof View parent ? parent : null;
+            depth++;
+        }
+        return depth;
+    }
+
+    /**
+     * 点按钮时优先从缓存的 item 对象重新扫一遍（URL 带签名，重新拿更稳）；
+     * 对象已被 GC 就退回长按时的快照 —— 快照里的 URL 几秒内仍然有效。
+     */
+    private static Media refreshMedia() {
+        Object item = currentItem.get();
+        if (item != null) {
+            try {
+                Media fresh = extractMedia(item);
+                if (fresh != null && !fresh.isEmpty()) {
+                    return fresh;
+                }
+            } catch (Throwable error) {
+                Log.w(TAG, "refresh comment media failed", error);
+            }
+        }
+        return snapshot;
+    }
+
+    /** 抓不到媒体时给用户一个明确反馈，而不是静默 —— 但一分钟最多一次。 */
+    private static void maybeMissToast(Activity activity) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastMissToastAt < MISS_TOAST_INTERVAL_MS) {
+            return;
+        }
+        lastMissToastAt = now;
+        toast(activity, "没识别到这条评论的图片或语音（详情见日志）");
+    }
+
+    // ---------------------------------------------------------------- UI
+
+    /** 悬浮入口按钮：非模态，不挡抖音自己的长按面板（视觉复用暂停下载按钮的模式）。 */
+    private static void showSaveButton(Activity activity, Media media) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            HookLog.w(LOG_TAG, "按钮没显示：Activity 已结束或为空");
+            return;
+        }
+        View decor = activity.getWindow().getDecorView();
+        /* 这里原本写的是 instanceof FrameLayout，不是就静默 return。
+         *
+         * 那等于把「探测成功但按钮不出现」做成了无声失败：真机上看到的就是
+         * 数据全抓到了、按钮没有、日志里也一个字都没有，完全无从下手。
+         *
+         * 实际上往里加一个悬浮 View 只需要 ViewGroup，FrameLayout 的 LayoutParams
+         * 可以退化成 ViewGroup.MarginLayoutParams。这里放宽到 ViewGroup，并且
+         * 无论成败都留一条日志。
+         */
+        if (!(decor instanceof ViewGroup)) {
+            HookLog.w(LOG_TAG, "按钮没显示：DecorView 不是 ViewGroup（实际 "
+                    + decor.getClass().getName() + "）");
+            return;
+        }
+        ViewGroup container = (ViewGroup) decor;
+
+        removeSaveButton();
+        TextView button = new TextView(activity);
+        button.setText("↓\n评论");
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        button.setGravity(Gravity.CENTER);
+        button.setIncludeFontPadding(false);
+        button.setContentDescription("保存该评论的图片或语音");
+        button.setClickable(true);
+        button.setFocusable(true);
+        button.setElevation(dp(decor, 6));
+        GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.OVAL);
+        background.setColor(0x73000000);
+        background.setStroke(dp(decor, 1), 0x66FFFFFF);
+        button.setBackground(background);
+        button.setOnClickListener(ignored -> {
+            removeSaveButton();
+            showChooser(activity);
+        });
+
+        /* 位置：右侧中部，不用底部。
+         *
+         * 原来放 bottomMargin=150dp（底部、输入框上方），但抖音长按评论弹出的菜单
+         * 本身就是从底部上来的，直接把按钮盖住 —— 用户看到的现象就是「长按了，
+         * 抖音菜单出来了，下载按钮没了」。
+         *
+         * 改成竖直居中贴右边：抖音菜单占下半屏，按钮在中部偏侧，互不遮挡，
+         * 而且拇指够得着。52dp 的圆离右边缘 10dp，不压住评论区的操作按钮。
+         */
+        int buttonSize = dp(decor, 52);
+        ViewGroup.LayoutParams params;
+        if (container instanceof FrameLayout) {
+            // DecorView 正常就是 FrameLayout，gravity 必须用它的 LayoutParams 才有
+            FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                    buttonSize,
+                    buttonSize,
+                    Gravity.END | Gravity.TOP
+            );
+            flp.rightMargin = dp(decor, 10);
+            // 距顶 180dp ≈ 屏幕上部四分之一处。抖音的长按菜单是全屏遮罩 + 底部
+            // 面板，遮罩期间我们的按钮必然在最底层（同一 window 内改不了层级），
+            // 所以位置的意义是「菜单关掉之后能立刻看见」而不是「盖在菜单上面」。
+            // 放这里：底部面板够不着，评论列表也没被大面积挡住。
+            flp.topMargin = dp(decor, 180);
+            params = flp;
+        } else {
+            // 兜底：非 FrameLayout 的容器没有 gravity 概念，只能靠 margin 推，
+            // 这时贴在右侧靠上位置，至少不会被底部菜单压住
+            ViewGroup.MarginLayoutParams mlp =
+                    new ViewGroup.MarginLayoutParams(buttonSize, buttonSize);
+            mlp.rightMargin = dp(decor, 10);
+            mlp.topMargin = dp(decor, 180);
+            params = mlp;
+        }
+        container.addView(button, params);
+        button.bringToFront();
+        saveButton = new WeakReference<>(button);
+        hideButton = CommentHook::removeSaveButton;
+        MAIN.postDelayed(hideButton, BUTTON_TTL_MS);
+        HookLog.w(LOG_TAG, "下载按钮已显示：图片 " + media.imageCandidates.size()
+                + " 张、语音 " + media.audioCandidates.size() + " 条"
+                + "；" + (BUTTON_TTL_MS / 1000) + " 秒后自动收起（找不到就是没显示出来）");
+    }
+
+    private static void removeSaveButton() {
+        if (hideButton != null) {
+            MAIN.removeCallbacks(hideButton);
+            hideButton = null;
+        }
+        TextView button = saveButton.get();
+        if (button != null) {
+            View parent = (View) button.getParent();
+            if (parent instanceof ViewGroup group) {
+                group.removeView(button);
+            }
+        }
+        saveButton = new WeakReference<>(null);
+    }
+
+    private static void showChooser(Activity activity) {
+        if (!available) {
+            // 不可用时不能静默：按钮能弹出来就说明入口在，但媒体链路没装上
+            toast(activity, unavailableReason == null
+                    ? "评论媒体下载不可用" : "评论媒体下载不可用：" + unavailableReason);
+            return;
+        }
+        Media media = refreshMedia();
+        if (media == null || media.isEmpty()) {
+            toast(activity, "该评论没有可下载的图片或语音");
+            return;
+        }
+        List<String> labels = new ArrayList<>();
+        List<Boolean> imageKind = new ArrayList<>();
+        if (media.hasImages()) {
+            labels.add("评论图片（" + media.imageCandidates.size() + " 张）");
+            imageKind.add(Boolean.TRUE);
+        }
+        if (media.hasAudio()) {
+            labels.add("评论语音（MP3）");
+            imageKind.add(Boolean.FALSE);
+        }
+
+        dismissChooser();
+        chooser = new AlertDialog.Builder(activity)
+                .setTitle("保存评论媒体")
+                .setItems(labels.toArray(new String[0]), (dialog, which) ->
+                        startDownload(activity, media, imageKind.get(which)))
+                .setNegativeButton("取消", null)
+                .create();
+        chooser.setOnDismissListener(dialog -> {
+            if (chooser == dialog) {
+                chooser = null;
+            }
+        });
+        chooser.show();
+    }
+
+    private static void dismissChooser() {
+        if (chooser != null) {
+            chooser.dismiss();
+            chooser = null;
+        }
+    }
+
+    private static void startDownload(Activity activity, Media media, boolean images) {
+        if (!available) {
+            toast(activity, unavailableReason == null
+                    ? "评论媒体下载不可用" : "评论媒体下载不可用：" + unavailableReason);
+            return;
+        }
+        Context context = activity.getApplicationContext();
+        String key = media.cacheKey() + ':' + (images ? "images" : "audio");
+        if (!ACTIVE.add(key)) {
+            toast(context, "该评论媒体正在保存");
+            return;
+        }
+        toast(context, images ? "开始保存评论图片…" : "开始保存评论语音…");
+        CommentMediaDownloader.downloadAsync(context, media, images, (message, success) -> {
+            ACTIVE.remove(key);
+            // 回调在下载线程触发，Toast 必须回主线程
+            MAIN.post(() -> toast(context, message));
+        });
+    }
+
+    private static void toast(Context context, String message) {
+        if (context == null) {
+            return;
+        }
+        try {
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show();
+        } catch (RuntimeException ignored) {
+            // 个别 ROM 在后台弹 Toast 会抛 SecurityException，忽略
+        }
+    }
+
+    private static int dp(View view, int value) {
+        return (int) TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                value,
+                view.getResources().getDisplayMetrics()
+        );
+    }
+
+    // ---------------------------------------------------------------- 诊断
+
+    /**
+     * 评论诊断的日志闸门。
+     *
+     * HookLog 每秒只放 20 条（其中 I/D 12 条），上一版「一个类一条」把配额吃光，
+     * 真机直接丢了 55 条。这里做三件事：
+     *
+     * - **合并**：普通诊断（{@link #note}）攒进缓冲，flush 时拼成一条多行消息，
+     *   单条不超过 460 字符（HookLog 上限 500），超了就自动分条。
+     * - **单独**：真正重要的节点（{@link #key}）立刻单独一条。
+     * - **限速**：本类每秒最多 3 条，超出的延后并计数，下个窗口补一条汇总。
+     *
+     * 这样评论诊断永远吃不掉 HookLog 的配额。
+     */
+    private static final class Diag {
+        private static final int MAX_CHARS = 460;
+        private static final int BUDGET_PER_WINDOW = 3;
+        private static final long WINDOW_MS = 1_000L;
+        private static final int MAX_LINES = 40;
+        private static final int MAX_DEFERRED = 12;
+
+        private static final List<String> LINES = new ArrayList<>();
+        private static final Deque<String> DEFERRED = new ArrayDeque<>();
+        private static long windowStart;
+        private static int sent;
+        private static int suppressed;
+
+        private Diag() {
+        }
+
+        static synchronized void begin() {
+            LINES.clear();
+        }
+
+        /** 普通诊断：进缓冲，等 flush 时合并。 */
+        static synchronized void note(String line) {
+            if (line == null || line.isEmpty()) {
+                return;
+            }
+            if (LINES.size() >= MAX_LINES) {
+                suppressed++;
+                return;
+            }
+            LINES.add(line);
+        }
+
+        /** 关键节点：立刻单独一条（仍受本类限速约束）。 */
+        static synchronized void key(String line) {
+            emit(line);
+        }
+
+        /** 把缓冲里的诊断合并发出。 */
+        static synchronized void flush() {
+            if (LINES.isEmpty()) {
+                return;
+            }
+            StringBuilder chunk = new StringBuilder();
+            for (String line : LINES) {
+                String clipped = line.length() <= MAX_CHARS
+                        ? line : line.substring(0, MAX_CHARS);
+                if (chunk.length() > 0 && chunk.length() + clipped.length() + 1 > MAX_CHARS) {
+                    emit(chunk.toString());
+                    chunk.setLength(0);
+                }
+                if (chunk.length() > 0) {
+                    chunk.append('\n');
+                }
+                chunk.append(clipped);
+            }
+            if (chunk.length() > 0) {
+                emit(chunk.toString());
+            }
+            LINES.clear();
+        }
+
+        private static void emit(String message) {
+            if (message == null || message.isEmpty()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (now - windowStart >= WINDOW_MS) {
+                windowStart = now;
+                sent = 0;
+                if (suppressed > 0) {
+                    // 汇总走 W 级：HookLog 给 W/E 留了独立名额，不会被 I 级挤掉
+                    HookLog.w(LOG_TAG, "评论诊断限流：上一秒有 " + suppressed
+                            + " 行被延后或丢弃（本类每秒上限 " + BUDGET_PER_WINDOW + " 条）");
+                    suppressed = 0;
+                }
+            }
+            if (sent >= BUDGET_PER_WINDOW) {
+                suppressed++;
+                if (DEFERRED.size() < MAX_DEFERRED) {
+                    DEFERRED.add(message);
+                } else {
+                    suppressed++;
+                }
+                return;
+            }
+            sent++;
+            /* 用 W 级而不是 I 级。
+             *
+             * 日志默认关闭时 I/D 不转发，只有 W/E 始终转发（见 HookLog.enqueue）。
+             * 评论诊断恰恰是「出问题才需要看」的东西 —— 走 I 级的话，用户不去
+             * 设置里开日志就永远看不到，等于白做。它本来也不是正常流水，
+             * 只在长按评论时产生，且这里每秒最多 3 条、有缓冲合并，量可控。
+             */
+            HookLog.w(LOG_TAG, message);
+            while (sent < BUDGET_PER_WINDOW && !DEFERRED.isEmpty()) {
+                sent++;
+                HookLog.w(LOG_TAG, DEFERRED.poll());
+            }
+        }
+    }
+
+    /** 触发时提取的纯字符串快照：之后不再持有任何宿主对象。 */
+    static final class Media {
+        /** 每张评论图片的候选 URL：同一张图的多个镜像在一组里。 */
+        final List<List<String>> imageCandidates = new ArrayList<>();
+        /** 语音候选：main_url 解码版在前，原串 / backup_url 兜底。 */
+        final List<String> audioCandidates = new ArrayList<>();
+
+        boolean hasImages() {
+            return !imageCandidates.isEmpty();
+        }
+
+        boolean hasAudio() {
+            return !audioCandidates.isEmpty();
+        }
+
+        boolean isEmpty() {
+            return !hasImages() && !hasAudio();
+        }
+
+        /** 防重复下载的去重键：首个图片/语音候选足够区分。 */
+        String cacheKey() {
+            String image = imageCandidates.isEmpty()
+                    ? "" : imageCandidates.get(0).get(0);
+            String audio = audioCandidates.isEmpty()
+                    ? "" : audioCandidates.get(0);
+            return image + '|' + audio;
+        }
+    }
+}

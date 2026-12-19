@@ -2,11 +2,14 @@ package com.knightlsy.douyin.data
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import com.knightlsy.douyin.MainActivity
 import com.knightlsy.douyin.R
 import java.util.concurrent.ConcurrentHashMap
 
@@ -20,6 +23,23 @@ class DownloadNotificationHelper(private val context: Context) {
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastUpdateTime = ConcurrentHashMap<String, Long>()
+
+    /**
+     * 点通知回到 App。
+     *
+     * 三条通知原来都没设 contentIntent —— 下载完成点一下什么都不会发生，
+     * 而用户恰恰是在通知栏看到「下载完成」的，第一反应就是点它去看结果。
+     */
+    private val contentIntent: PendingIntent by lazy {
+        PendingIntent.getActivity(
+            context,
+            0,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
 
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -48,6 +68,7 @@ class DownloadNotificationHelper(private val context: Context) {
             .setSilent(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setContentIntent(contentIntent)
             .build()
         mainHandler.post {
             notificationManager.notify(taskId.hashCode(), notification)
@@ -64,6 +85,7 @@ class DownloadNotificationHelper(private val context: Context) {
             .setOngoing(false)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setContentIntent(contentIntent)
             .build()
         mainHandler.post {
             notificationManager.notify(taskId.hashCode(), notification)
@@ -79,6 +101,7 @@ class DownloadNotificationHelper(private val context: Context) {
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)
+            .setContentIntent(contentIntent)
             .build()
         mainHandler.post {
             notificationManager.notify(taskId.hashCode(), notification)

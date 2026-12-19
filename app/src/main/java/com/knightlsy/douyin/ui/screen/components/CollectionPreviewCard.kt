@@ -2,8 +2,6 @@ package com.knightlsy.douyin.ui.screen.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,8 +24,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -34,6 +33,9 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.ui.components.BgCheckBox
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.components.BgGlassTier
+import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -58,6 +60,14 @@ fun CollectionPreviewCard(
     collection: ContentInfo.ImageCollection,
     onDownloadSelected: (List<String>) -> Unit,
     onImageClick: (Int) -> Unit,
+    /**
+     * 请求弹出「选图浮层」。
+     *
+     * 浮层不在这里渲染 —— 本卡是 LazyColumn 的 item，item 被回收（滚动、数据刷新）时
+     * 内部的一切都会被销毁，全屏 Dialog 寄生在这里会跟着消失。
+     * 提到调用方那层渲染才稳。
+     */
+    onRequestPick: (ContentInfo.ImageCollection) -> Unit = { onDownloadSelected(it.imageUrls) },
     modifier: Modifier = Modifier,
 ) {
     val c = LocalBgColors.current
@@ -69,7 +79,7 @@ fun CollectionPreviewCard(
     }
 
     val liveCount = collection.animatedUrls.count { it != null }
-    val selectedUrls = selected.sorted().map { collection.imageUrls[it] }
+
 
     Column(modifier.fillMaxWidth().padding(horizontal = BgSpace.gutter)) {
 
@@ -90,8 +100,10 @@ fun CollectionPreviewCard(
                 Text(
                     text = if (liveCount > 0) "▦ 图集 · ${liveCount}张实况" else "▦ 图集",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 8.5.sp,
-                    letterSpacing = 0.6.sp,
+                    // 8.5sp 低于可读下限，中文等宽小标签 10sp 起（审查 B 条目 10）。
+                    // 字号提上来后字距要收：等宽中文本就宽，1.0 以上会散开。
+                    fontSize = 10.sp,
+                    letterSpacing = 0.4.sp,
                     color = c.ink3,
                 )
             }
@@ -106,15 +118,19 @@ fun CollectionPreviewCard(
             Spacer(Modifier.width(8.dp))
             Box(
                 Modifier
-                    .clip(RoundedCornerShape(BgRadius.r1))
-                    .background(c.raise)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
+                    // pressable 放在 clip/background 之前：按压缩放把底色一起带上。
+                    // 小 chip 用 0.94 的幅度，缩太小看不出来。
+                    .pressable(
                         onClick = {
                             selected = if (selected.size == total) emptySet() else collection.imageUrls.indices.toSet()
                         },
+                        pressedScale = 0.94f,
                     )
+                    // 触摸区扩到 48dp，视觉尺寸一点不变 —— 小 chip 靠加大 padding
+                    // 会让它视觉上变胖，靠这个 API 只扩热区。
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(BgRadius.r1))
+                    .background(c.raise)
                     .padding(horizontal = 9.dp, vertical = 4.dp)
             ) {
                 Text(
@@ -131,12 +147,15 @@ fun CollectionPreviewCard(
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(BgRadius.r2))
-                .background(c.surface)
+                // 临时面档：图集网格是「看完就走的」临时内容，不该和信息卡等重
+                .bgGlassSurface(BgRadius.r2, BgGlassTier.EPHEMERAL)
         ) {
+                    // 分组结果按图集 id 缓存：原来 chunked(3) 在一次重组里算两遍（遍历 + lastIndex），
+                    // 图集有二十张时就是白白构造两个 List<List<String>>。
+                    val rows = remember(collection.id) { collection.imageUrls.chunked(3) }
             Box {
                 Column(Modifier.fillMaxWidth().padding(2.dp)) {
-                    collection.imageUrls.chunked(3).forEachIndexed { rowIdx, row ->
+                    rows.forEachIndexed { rowIdx, row ->
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -160,7 +179,7 @@ fun CollectionPreviewCard(
                                 Box(Modifier.weight(1f).aspectRatio(1f))
                             }
                         }
-                        if (rowIdx != collection.imageUrls.chunked(3).lastIndex) {
+                        if (rowIdx != rows.lastIndex) {
                             Spacer(Modifier.height(2.dp))
                         }
                     }
@@ -200,30 +219,43 @@ fun CollectionPreviewCard(
             Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .clip(RoundedCornerShape(BgRadius.r2))
-                .background(if (selected.isEmpty()) c.hair else c.success)
-                .then(
-                    if (selected.isNotEmpty()) {
-                        Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { onDownloadSelected(selectedUrls) },
+                // pressable 放在 clip/background 之前：整颗按钮（含底色）一起按压
+                .pressable(
+                    onClick = {
+                        // 留一条日志：出问题时能一眼分清是「点击没触发」
+                        // 还是「浮层没渲染」。adb logcat -s ImagePicker
+                        android.util.Log.i(
+                            "ImagePicker",
+                            "点开选图：${collection.imageUrls.size} 张",
                         )
-                    } else Modifier
-                ),
+                        onRequestPick(collection)
+                    },
+                )
+                .clip(RoundedCornerShape(BgRadius.r2))
+                // 不再依赖「先勾再点」：按钮始终可点，点开浮层在里面选。
+                .background(c.success),
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = if (selected.isEmpty()) "请先选择图片" else "↓  下载 ${selected.size} 张图片",
+                text = if (selected.isEmpty()) {
+                    "↓  选择并下载图片"
+                } else {
+                    "↓  下载 ${selected.size} 张图片"
+                },
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.5.sp,
                 letterSpacing = 1.4.sp,
-                color = if (selected.isEmpty()) c.ink3 else Color(0xFF052A2A),
+                // 不能硬编码深青（#052A2A）：那个色是照深色主题的绿底（#6FD3A8）选的，
+                // 浅色主题的绿是 #287A60，深青压上去只有约 2.9:1，低于 AA 的 4.5:1。
+                // 用 paper 让两种主题都成立：深色主题 paper 是深色、压在浅绿上；
+                // 浅色主题 paper 是白、压在深绿上。与分段控件选中态的处理一致。
+                // （这个函数里没有 c，直接取 CompositionLocal）
+                color = LocalBgColors.current.paper,
             )
         }
     }
-}
 
+}
 /**
  * 网格单元。
  *
@@ -244,14 +276,11 @@ private fun GridCell(
     Box(
         modifier
             .aspectRatio(1f)
+            // 大面积格子缩放轻一点（0.985），整片网格一起晃会很闹
+            .pressable(onClick = onClick, pressedScale = 0.985f)
             .clip(RoundedCornerShape(BgRadius.r1))
             .background(c.raise)
             .then(if (selected) Modifier.border(2.dp, c.accent) else Modifier)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
     ) {
         AsyncImage(
             model = url,

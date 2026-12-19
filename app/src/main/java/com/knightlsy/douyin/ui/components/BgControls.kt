@@ -1,13 +1,17 @@
 package com.knightlsy.douyin.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,25 +22,37 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 
 /* ═══════════════════════════════════════════════════════
    细线
@@ -74,9 +90,12 @@ fun BgProgressLine(
     trackColor: Color = LocalBgColors.current.hair,
     height: Dp = 2.dp,
 ) {
+    // spring 而不是 tween：下载进度的回调不均匀（一次几十 KB、一次几 MB），
+    // 固定时长的线性补间在这种频率下会显成一跳一跳；spring 自带速度延续，
+    // 密集更新时平滑接上，稀疏更新时轻微过冲再回落（超出部分被外层 clip 吃掉）
     val animated by animateFloatAsState(
         targetValue = progress.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 320),
+        animationSpec = BgMotion.progressSpring(),
         label = "bgProgress",
     )
     Box(
@@ -100,10 +119,29 @@ fun BgProgressLine(
    ═══════════════════════════════════════════════════════ */
 
 /**
- * 方角勾选框。
+ * 勾选框弹簧：直接用 theme 层 token [BgMotion.checkSpring]。
+ *
+ * 改前：调用处用 liquidSpring 裸参数覆盖 dampingRatio = 1f —— theme 层
+ * checkSpring 默认还是 0.50 强弹档时的补丁。现在工厂已修正为临界阻尼
+ * （apple-design §4：勾选是点击触发、没有动量，强弹过冲属于装饰性弹跳），
+ * 本地覆盖换成 token，改手感只动 BgMotion 一处。
+ */
+private val CheckCornerSpec = BgMotion.checkSpring<Dp>()
+private val CheckScaleSpec = BgMotion.checkSpring<Float>()
+
+/**
+ * 方角勾选框（选中时方→圆）。
  *
  * Material 的 Checkbox 是 18dp 圆角 + 40dp 触摸区。这里视觉 17dp 方角，
  * 但外层用 44dp 的透明触摸区包住 —— 视觉不变，可点面积达标。
+ *
+ * 动效（规范 ⑤）：圆角 9dp→50%（方形变圆）、背景 透明→强调绿、
+ * 勾号 scale(0)→scale(1)。形变（圆角/勾号缩放）走临界阻尼 spring
+ * （apple-design §4：点击无动量，过冲属于装饰性弹跳），弹簧参数取自
+ * theme 层 token [BgMotion.checkSpring]；reduced-motion 时形变 snapTo
+ * 终值（§14），颜色过渡保留 tween（非位移，§14 允许）。
+ *
+ * 按下反馈走 [Modifier.pressable]（pointer-down 即缩放，不裸 clickable）。
  *
  * @param overlay true 表示叠在图片上（需要半透明白边，否则深色图上会消失）
  */
@@ -116,44 +154,81 @@ fun BgCheckBox(
     onToggle: () -> Unit,
 ) {
     val c = LocalBgColors.current
-    val borderColor = if (overlay) Color.White.copy(alpha = 0.85f) else c.hair
-    val fillColor = when {
-        checked -> c.accent
-        overlay -> Color.Black.copy(alpha = 0.35f)
-        else -> Color.Transparent
+    val reduced = rememberReducedMotion()
+    // 圆角：规范写「9dp → 50%」。17dp 的框上 9dp 圆角正好被钳到一半尺寸
+    // （即 50% 圆），所以选中目标取 9dp、非选中保持现行方角 r1，视觉即「方形变圆」
+    //
+    // reduced-motion（apple-design §14）：改前无论系统设置如何圆角都走 spring
+    // 过渡 —— 方→圆是形变（位移类），reduced 时必须直达终值，不能只缩短时长。
+    // 这里改用 snap()：一步到位；底色/描边的颜色过渡保留（非位移，§14 允许）。
+    val corner by animateDpAsState(
+        targetValue = if (checked) BgMotion.CHECK_CORNER_ROUND else BgRadius.r1,
+        animationSpec = if (reduced) snap<Dp>() else CheckCornerSpec,
+        label = "bgCheckCorner",
+    )
+    // 勾号 scale(0)→scale(1)。remember 捕获初值：首帧已选中的不播「弹出」
+    //
+    // reduced-motion（apple-design §14）：改前勾号缩放没有适配 —— scale 是
+    // 形变，系统「移除动画」开启时必须 snapTo 终值，不能 animateTo。
+    val checkScale = remember { Animatable(if (checked) 1f else 0f) }
+    LaunchedEffect(checked, reduced) {
+        val target = if (checked) 1f else 0f
+        if (reduced) {
+            checkScale.snapTo(target)
+        } else {
+            checkScale.animateTo(target, CheckScaleSpec)
+        }
     }
+    // 颜色补间走 CHECK_MS，和形变同步起落，避免「形状到了颜色还没到」的生硬切换。
+    // 选中底色按色彩语义用强调绿（选中），不再借用主 CTA 的橙 —— 一色一义
+    val fillColor by animateColorAsState(
+        targetValue = when {
+            checked -> c.success
+            overlay -> Color.Black.copy(alpha = 0.35f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(BgMotion.CHECK_MS),
+        label = "bgCheckFill",
+    )
+    val edgeColor by animateColorAsState(
+        targetValue = when {
+            checked -> c.success
+            overlay -> Color.White.copy(alpha = 0.85f)
+            else -> c.hair
+        },
+        animationSpec = tween(BgMotion.CHECK_MS),
+        label = "bgCheckEdge",
+    )
+    val shape = RoundedCornerShape(corner)
     Box(
         modifier
             .size(44.dp)
-            .then(
-                if (enabled) {
-                    Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onToggle,
-                    )
-                } else Modifier
-            )
-            .alpha(if (enabled) 1f else 0.45f),
+            // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现；
+            // disabled 由 pressable 的 enabled 直接关掉点击
+            .pressable(onClick = onToggle, enabled = enabled)
+            .alpha(if (enabled) 1f else 0.55f),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             Modifier
                 .size(17.dp)
-                .clip(RoundedCornerShape(BgRadius.r1))
+                .clip(shape)
                 .background(fillColor)
-                .border(BorderStroke(1.2.dp, if (checked) c.accent else borderColor),
-                    RoundedCornerShape(BgRadius.r1)),
+                .border(BorderStroke(1.2.dp, edgeColor), shape),
             contentAlignment = Alignment.Center,
         ) {
-            if (checked) {
-                Text(
-                    text = "✓",
-                    fontSize = 9.sp,
-                    lineHeight = 9.sp,
-                    color = if (overlay) Color.White else c.accentInk,
-                )
-            }
+            // 勾号常驻组合树（scale 0 即不可见），否则取消选中时没有「缩回去」的过程
+            Text(
+                text = "✓",
+                fontSize = 9.sp,
+                lineHeight = 9.sp,
+                color = if (overlay) Color.White else c.paper,
+                modifier = Modifier.graphicsLayer {
+                    // 形变走 graphicsLayer（draw 阶段），不触发 measure/layout
+                    scaleX = checkScale.value
+                    scaleY = checkScale.value
+                },
+            )
         }
     }
 }
@@ -162,60 +237,46 @@ fun BgCheckBox(
    分段控件
    ═══════════════════════════════════════════════════════ */
 
-/**
- * 分段控件。用于「跟随系统 / 深色 / 浅色」这类少量固定选项。
- * 一格反色，没有胶囊外形 —— 视觉上更接近印刷品的表格。
- */
-@Composable
-fun <T> BgSegmented(
-    options: List<T>,
-    selected: T,
-    onSelect: (T) -> Unit,
-    label: (T) -> String,
-    modifier: Modifier = Modifier,
-) {
-    val c = LocalBgColors.current
-    Row(
-        modifier
-            .clip(RoundedCornerShape(BgRadius.r2))
-            .border(BorderStroke(1.dp, c.hair), RoundedCornerShape(BgRadius.r2))
-    ) {
-        options.forEachIndexed { idx, opt ->
-            val isOn = opt == selected
-            Box(
-                Modifier
-                    .weight(1f)
-                    .background(if (isOn) c.ink else Color.Transparent)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { onSelect(opt) }
-                    .padding(vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label(opt),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    letterSpacing = 0.3.sp,
-                    color = if (isOn) c.paper else c.ink3,
-                    maxLines = 1,
-                )
-            }
-            if (idx != options.lastIndex) {
-                Box(Modifier.width(1.dp).height(26.dp).background(c.hair))
-            }
-        }
-    }
-}
+// 旧版泛型 BgSegmented（一格反色的「印刷表格」）已删除：全仓库零调用者，
+// 且功能不全（无滑块、无动效）。带拖尾滑块的正式版见 BgSegmented.kt
+// —— API 改为 (options: List<String>, selectedIndex: Int, onSelect: (Int) -> Unit)。
 
 /* ═══════════════════════════════════════════════════════
    按钮
    ═══════════════════════════════════════════════════════ */
 
+// 按压缩放走共享实现 BgInteraction.rememberPressScale（本文件原来的私有副本已删）：
+// 同一曲线、同一交互源消费方式，且自带 reduced-motion 直达终值的适配。
+// 按下 160ms tween 直压到 0.972（快、无迟滞），松手 spring 回弹
+// ——「按下快、松手慢」才有按进软胶的手感。
+//
+// 注意：返回 Animatable 而不是 Float —— 缩放值留给 graphicsLayer 在 draw
+// 阶段读，压按全程不触发每帧重组。
+
 /**
- * 主按钮。粉底反白，方角。
- * 全屏里最多出现一次 —— 粉是「主行动」的信号，出现两次就失效。
+ * 内阴影：沿圆角边框向内描一圈半透明黑。
+ *
+ * 液态玻璃受压时边缘先暗下去，和缩放一起形成「按进软胶」的深度感。
+ * 用 drawBehind 而不是 elevation —— elevation 是外投影，玻璃要的是内暗边。
+ * [shadowAlpha] 由调用处用 BgMotion.BUTTON_SHADOW_REST/PRESSED 补间。
+ */
+private fun Modifier.bgInnerShadow(shadowAlpha: Float): Modifier = drawBehind {
+    val stroke = BgMotion.BUTTON_SHADOW_STROKE.toPx()
+    drawRoundRect(
+        color = Color.Black.copy(alpha = shadowAlpha),
+        topLeft = Offset(stroke / 2f, stroke / 2f),
+        size = Size(size.width - stroke, size.height - stroke),
+        cornerRadius = CornerRadius(BgRadius.r2.toPx()),
+        style = Stroke(width = stroke),
+    )
+}
+
+/**
+ * 主按钮。橙底反白，方角。
+ * 全屏里最多出现一次 —— 橙是「主行动」的信号，出现两次就失效。
+ *
+ * 液态玻璃动效（规范 ④）：按下 scale .972 + 内阴影加深，松手 spring 回弹；
+ * 另有一条 420ms 的斜向高光每次按下从左扫到右（一次性，不循环）。
  */
 @Composable
 fun BgPrimaryButton(
@@ -224,18 +285,84 @@ fun BgPrimaryButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     height: Dp = 48.dp,
+    /** 加载中：转圈 + [loadingText]，期间不可点击，底色降为 hair。 */
+    loading: Boolean = false,
+    loadingText: String = "处理中",
 ) {
     val c = LocalBgColors.current
+    // interactionSource 提出来共享：clickable 消费按下事件，动画层读同一个源
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale = rememberPressScale(interactionSource)
+    // 内阴影透明度补间：160ms 加深，短动画走组合阶段即可
+    val shadowAlpha by animateFloatAsState(
+        targetValue = if (pressed) BgMotion.BUTTON_SHADOW_PRESSED else BgMotion.BUTTON_SHADOW_REST,
+        animationSpec = BgMotion.pressInSpec(),
+        label = "primaryShadow",
+    )
+    // 高光扫过：每次按下从 0 跑到 1，一次性动画（省电，也不干扰阅读）
+    //
+    // reduced-motion（apple-design §14）：改前系统「移除动画」开启时扫过照播
+    // —— 它是纯装饰的空间位移，reduced 时应直接跳过而不是缩短时长。
+    // snapTo(1f) 即终值：draw 阶段只在 0 < f < 1 时画高光，等于整个不画。
+    val sweep = remember { Animatable(0f) }
+    val reduced = rememberReducedMotion()
+    LaunchedEffect(pressed, reduced) {
+        if (!pressed) return@LaunchedEffect
+        if (reduced) {
+            sweep.snapTo(1f)
+        } else {
+            sweep.snapTo(0f)
+            sweep.animateTo(1f, BgMotion.highlightSweepSpec())
+        }
+    }
     Box(
         modifier
             .fillMaxWidth()
             .height(height)
+            .graphicsLayer {
+                // 形变走 graphicsLayer（draw 阶段），不触发 measure/layout
+                scaleX = scale.value
+                scaleY = scale.value
+            }
             .clip(RoundedCornerShape(BgRadius.r2))
-            .background(if (enabled) c.accent else c.hair)
+            // 禁用态用「淡化的主色」而不是 hair 灰：
+            // 灰块看起来像「这个按钮本来就是灰的」，用户不知道它是主操作；
+            // 淡橙则一眼能认出「是主按钮，但现在还不能点」。
+            .background(
+                when {
+                    loading -> c.hair
+                    enabled -> c.accent
+                    else -> c.accent.copy(alpha = 0.30f)
+                }
+            )
+            // 禁用/加载中不画内阴影：底是 hair 时内阴影会变成一圈深边，看起来像脏边
+            .bgInnerShadow(if (enabled && !loading) shadowAlpha else 0f)
+            .drawWithContent {
+                drawContent()
+                // 斜向白渐变带从左到右扫过；读 sweep.value 在 draw 阶段，不触发重组
+                val f = sweep.value
+                if (f > 0f && f < 1f) {
+                    val band = size.width * BgMotion.BUTTON_HIGHLIGHT_WIDTH
+                    val x = -band + (size.width + band) * f
+                    drawRoundRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                Color.White.copy(alpha = BgMotion.BUTTON_HIGHLIGHT_ALPHA),
+                                Color.Transparent,
+                            ),
+                            start = Offset(x, 0f),
+                            end = Offset(x + band, size.height),
+                        ),
+                        cornerRadius = CornerRadius(BgRadius.r2.toPx()),
+                    )
+                }
+            }
             .then(
-                if (enabled) {
+                if (enabled && !loading) {
                     Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
+                        interactionSource = interactionSource,
                         indication = null,
                         onClick = onClick,
                     )
@@ -243,17 +370,38 @@ fun BgPrimaryButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (enabled) c.accentInk else c.ink3,
-            textAlign = TextAlign.Center,
-        )
+        if (loading) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.5.dp,
+                    color = c.ink3,
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = loadingText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.ink2,
+                )
+            }
+        } else {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                // 禁用态底是 30% 淡橙，白字在上面看不清，改用深色文字
+                color = if (enabled) c.accentInk else c.ink2,
+                textAlign = TextAlign.Center,
+            )
+        }
     }
 }
 
 /**
  * 次级按钮。只有一圈细线，无边无影。
+ *
+ * 按压反馈与主按钮共享同一组曲线（规范 ④），但不加高光扫过
+ * —— 高光是主 CTA 的专属信号，次级按钮也发光会稀释它。
  */
 @Composable
 fun BgGhostButton(
@@ -261,20 +409,37 @@ fun BgGhostButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    height: Dp = 42.dp,
+    // 触控目标下限（apple-design §10 / BgMotion.TOUCH_HEIGHT_MIN）：42dp 差 2dp 不达标
+    height: Dp = BgMotion.TOUCH_HEIGHT_MIN,
     color: Color = LocalBgColors.current.ink2,
 ) {
     val c = LocalBgColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    // 共享按压缩放实现（BgInteraction），自带 reduced-motion 适配
+    val scale = rememberPressScale(interactionSource, BgMotion.BUTTON_PRESS_SCALE)
+    val shadowAlpha by animateFloatAsState(
+        targetValue = if (pressed) BgMotion.BUTTON_SHADOW_PRESSED else BgMotion.BUTTON_SHADOW_REST,
+        animationSpec = BgMotion.pressInSpec(),
+        label = "ghostShadow",
+    )
     Box(
         modifier
             .height(height)
+            .graphicsLayer {
+                // 形变走 graphicsLayer（draw 阶段），不触发 measure/layout
+                scaleX = scale.value
+                scaleY = scale.value
+            }
             .clip(RoundedCornerShape(BgRadius.r2))
-            .border(BorderStroke(1.dp, c.hair), RoundedCornerShape(BgRadius.r2))
-            .alpha(if (enabled) 1f else 0.45f)
+            // 次按钮描边压淡，避免和主按钮抢注意力
+            .border(BorderStroke(1.dp, c.hair.copy(alpha = 0.6f)), RoundedCornerShape(BgRadius.r2))
+            .alpha(if (enabled) 1f else 0.55f)
+            .bgInnerShadow(shadowAlpha)
             .then(
                 if (enabled) {
                     Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
+                        interactionSource = interactionSource,
                         indication = null,
                         onClick = onClick,
                     )
@@ -320,11 +485,8 @@ fun BgWarn(
             .fillMaxWidth()
             .then(
                 if (onAction != null) {
-                    Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onAction,
-                    )
+                    // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现
+                    Modifier.pressable(onClick = onAction)
                 } else Modifier
             )
             .padding(vertical = 10.dp)
@@ -371,13 +533,17 @@ fun BgWarn(
 
 /**
  * 一切小标签的统一样式入口。调用方负责 .uppercase()。
+ *
+ * [size] 是 Float（sp），不做 Int 截断 —— 之前 `size: Int = 9.5f.toInt()`
+ * 把设计值 9.5sp 在编译期静默砍成 9sp，参数与实际渲染对不上（apple-design §16 Craft：
+ * 每个值都应是能自我辩护的刻意选择）。
  */
 @Composable
 fun BgMonoLabel(
     text: String,
     modifier: Modifier = Modifier,
     color: Color = LocalBgColors.current.ink3,
-    size: Int = 9.5f.toInt(),
+    size: Float = 9.5f,
     tracking: Float = 1.6f,
 ) {
     Text(
@@ -403,21 +569,25 @@ fun BgSectionLabel(
 ) {
     val c = LocalBgColors.current
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        // 中文用小节标题的字重和字号 —— 它是这一段的标题，要能一眼抓到。
+        // 之前是 9.5sp 等宽 + 字距 1.6，比正文小还撑散了，读起来像水印。
+        // 等宽字体只留给英文标签和数字：中文笔画密度高，等宽字面窄，纯粹是自找难读。
         Text(
-            text = text.uppercase(),
-            fontFamily = FontFamily.Monospace,
-            fontSize = 9.5.sp,
-            letterSpacing = 1.6.sp,
-            color = c.ink3,
+            text = text,
+            fontFamily = FontFamily.SansSerif,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.sp,
+            color = c.ink,
         )
         if (accent != null) {
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(7.dp))
             Text(
                 text = accent,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.5.sp,
                 letterSpacing = 1.0.sp,
-                color = c.accent,
+                color = c.accent.copy(alpha = 0.75f),
             )
         }
     }

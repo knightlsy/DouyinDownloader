@@ -1,0 +1,81 @@
+name: Compile Check
+
+# 只给重构分支用：验证能否编译通过。
+# 不打包、不签名、不发布、不碰 error-report 分支 —— 跟 build.yml 完全隔离，
+# 免得重构过程中往 main 推东西触发正式构建。
+on:
+  push:
+    branches:
+      - 'refactor/**'
+  workflow_dispatch:
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+
+      - name: Restore signing key
+        env:
+          DOUYIN_KEYSTORE_B64: ${{ secrets.DOUYIN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DOUYIN_KEYSTORE_B64" ]; then
+            echo "$DOUYIN_KEYSTORE_B64" | base64 -d > release-key.jks
+          fi
+
+      # 编译整个 debug 变体，不只是 Kotlin。
+      #
+      # 原来只跑 compileDebugKotlin —— 它不依赖 compileDebugJavaWithJavac，
+      # 所以 hook 层的 Java 代码（com.zz.douyin.*）根本没有被编译过。一个漏写
+      # 的 import（cannot find symbol）能一路绿到发版时才在 release 构建里爆出来。
+      # assembleDebug 会跑完整编译链，多花一分钟，换掉「发版才发现编译不过」。
+      - name: Compile debug (Kotlin + Java)
+        env:
+          DOUYIN_SYNC_API_URL: ${{ secrets.DOUYIN_SYNC_API_URL }}
+          DOUYIN_SYNC_API_KEY: ${{ secrets.DOUYIN_SYNC_API_KEY }}
+          DOUYIN_STORE_PASSWORD: ${{ secrets.DOUYIN_STORE_PASSWORD }}
+          DOUYIN_KEY_PASSWORD: ${{ secrets.DOUYIN_KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee compile.log
+
+      # 单元测试一直没进过 CI，等于不存在：改 A 坏 B 全靠发版后用户撞。
+      # 基线已确认全绿（2026-12-10 的 Compile Check 测试步骤 success），改成阻断。
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee test.log
+
+      - name: Show test summary
+        if: always()
+        run: |
+          {
+            echo "## 单元测试"
+            echo '```'
+            grep -E "tests completed|FAILED|BUILD (SUCCESSFUL|FAILED)" test.log | tail -40 || echo "没有测试输出"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show errors
+        if: failure()
+        run: |
+          {
+            echo "## 编译失败"
+            echo '```'
+            grep -E "(^e: |error:|FAILURE|What went wrong)" -A 3 compile.log | head -150
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,5 +1,6 @@
 package com.knightlsy.douyin.viewmodel
 
+import com.knightlsy.douyin.data.WallpaperTint
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,10 +10,12 @@ import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.knightlsy.douyin.data.AppDatabase
 import com.knightlsy.douyin.data.CloudSyncRepository
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
+import com.knightlsy.douyin.data.DownloadKeepAliveService
 import com.knightlsy.douyin.data.DownloadNotificationHelper
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
@@ -20,9 +23,14 @@ import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.data.ParseDiag
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.ParseRecord
+import com.knightlsy.douyin.data.PendingTaskEntity
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.data.ThemePreferences
 import com.knightlsy.douyin.data.VideoRepository
+// 纯函数已搬到 ui 包的顶层文件（UrlExtractor.kt / ErrorMessages.kt）：
+// 不再以 private 方法形式困在 God ViewModel 里，单测可以零依赖地直接覆盖它们。
+import com.knightlsy.douyin.ui.extractUrl
+import com.knightlsy.douyin.ui.humanizeParseError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,21 +41,62 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import com.knightlsy.douyin.data.DailyUpdateGate
+import com.knightlsy.douyin.data.UpdateChecker
+import kotlinx.coroutines.withTimeoutOrNull
+import com.knightlsy.douyin.BuildConfig
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val repository = VideoRepository()
-    private val historyRepository = HistoryRepository(application)
-    private val themePreferences = ThemePreferences(application)
-    private val notificationHelper = DownloadNotificationHelper(application)
-    private val cloudSyncRepository = CloudSyncRepository(application)
+class MainViewModel @JvmOverloads constructor(
+    application: Application,
+    private val repository: VideoRepository = VideoRepository(),
+    private val historyRepository: HistoryRepository = HistoryRepository(application),
+    private val themePreferences: ThemePreferences = ThemePreferences(application),
+    private val notificationHelper: DownloadNotificationHelper = DownloadNotificationHelper(application),
+    private val cloudSyncRepository: CloudSyncRepository = CloudSyncRepository(application),
+) : AndroidViewModel(application) {
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val downloadSemaphore = Semaphore(5)
+
+    /**
+     * 进行中下载任务的 Room 记录。
+     *
+     * 任务开始时插入、正常收尾（完成/失败/取消/移除）时删除；
+     * 进程被杀时来不及删的残留，就是下次启动时的「上次有 N 个下载未完成」。
+     */
+    private val pendingTaskDao = AppDatabase.getDatabase(application).pendingTaskDao()
+
+    /**
+     * 启动时发现上次有未完成下载的一次性提示。null = 无提示；
+     * 由 MainScreen 显示，用户点「知道了」后调 [clearInterruptedNotice] 清空。
+     */
+    private val _interruptedNotice = MutableStateFlow<String?>(null)
+    val interruptedNotice: StateFlow<String?> = _interruptedNotice.asStateFlow()
+
+    fun clearInterruptedNotice() { _interruptedNotice.value = null }
+
+    init {
+        // 启动恢复：残留的 pending 记录 = 上次进程死亡时未完成的下载。
+        // 协程早已不存在，不能也不该恢复成「下载中」—— 只提示用户，然后清表，
+        // 保证下一次启动不会重复弹同一条提示。
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val leftover = pendingTaskDao.getAll()
+                if (leftover.isNotEmpty()) {
+                    pendingTaskDao.deleteAll()
+                    _interruptedNotice.value = "上次有 ${leftover.size} 个下载未完成，已清除记录"
+                }
+            } catch (e: Exception) {
+                Log.w("MainVM", "Restore pending tasks failed: ${e.message}")
+            }
+        }
+    }
 
     /** 解析任务的句柄。没有它就无法中断正在跑的解析 —— 网络卡住时用户只能杀 App。 */
     private var parseJob: Job? = null
@@ -55,6 +104,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         /** 解析超时：超过这个时间基本可判定网络或链接有问题，不该让用户干等。 */
         const val PARSE_TIMEOUT_MS = 25_000L
+
+        /** 每日更新检查最多等这么久。超时就当没查到，直接解析 —— 不能因为更新服务慢把人卡住。 */
+        private const val UPDATE_CHECK_TIMEOUT_MS = 8_000L
     }
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -71,6 +123,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _themeMode = MutableStateFlow(themePreferences.mode())
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+    /**
+     * 壁纸相关两个开关。默认都关，此时整个 WallpaperManager 都不会被碰。
+     *
+     * 这两个状态放 ViewModel 而不是留在设置页本地，是因为 Theme 需要读它们：
+     * 设置页直接写 Preferences 的话，Theme 不会重组，开关看起来「没反应」。
+     */
+    private val _wallpaperMood = MutableStateFlow(themePreferences.wallpaperMood())
+    val wallpaperMood: StateFlow<Boolean> = _wallpaperMood.asStateFlow()
+
+    private val _accentFromWallpaper = MutableStateFlow(themePreferences.accentFromWallpaper())
+    val accentFromWallpaper: StateFlow<Boolean> = _accentFromWallpaper.asStateFlow()
+
+    fun setWallpaperMood(enabled: Boolean) {
+        themePreferences.setWallpaperMood(enabled)
+        _wallpaperMood.value = enabled
+        if (enabled) refreshWallpaperDiag()
+    }
+
+    fun setAccentFromWallpaper(enabled: Boolean) {
+        themePreferences.setAccentFromWallpaper(enabled)
+        _accentFromWallpaper.value = enabled
+        if (enabled) refreshWallpaperDiag()
+    }
+
+    /** 壁纸读取诊断（设置页显示）。开关打开时立即取一次，失败原因直接可见。 */
+    private val _wallpaperDiag = MutableStateFlow("")
+    val wallpaperDiag: StateFlow<String> = _wallpaperDiag.asStateFlow()
+
+    /** 从相册选了一张背景图：复制进私有目录 + 立刻刷新诊断。 */
+    fun applyCustomBackdrop(uri: android.net.Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = WallpaperTint.saveCustomBackdrop(getApplication<Application>(), uri)
+            withContext(Dispatchers.Main) {
+                _wallpaperDiag.value = if (ok) "已设置自定义背景图" else "背景图保存失败"
+                _hasCustomBackdrop.value = ok
+                _wallpaperTick.value += 1        // 触发 Theme 重算
+            }
+        }
+    }
+
+    fun clearCustomBackdrop() {
+        viewModelScope.launch(Dispatchers.IO) {
+            WallpaperTint.clearCustomBackdrop(getApplication<Application>())
+            withContext(Dispatchers.Main) {
+                _wallpaperDiag.value = "已清除自定义背景"
+                _hasCustomBackdrop.value = false
+                _wallpaperTick.value += 1
+            }
+        }
+    }
+
+    /** 让 Theme 的 remember 重新执行（壁纸/背景图变化时）。 */
+    private val _wallpaperTick = MutableStateFlow(0)
+    val wallpaperTick: StateFlow<Int> = _wallpaperTick.asStateFlow()
+
+    private val _hasCustomBackdrop = MutableStateFlow(themePreferences.customBackdrop() != null)
+    val hasCustomBackdrop: StateFlow<Boolean> = _hasCustomBackdrop.asStateFlow()
+
+    fun refreshWallpaperDiag() {
+        _wallpaperDiag.value = runCatching { WallpaperTint.get(getApplication<Application>()).diag }
+            .getOrElse { "诊断读取失败：${it.message}" }
+    }
+
     /** 在「跟随系统 → 浅色 → 深色」之间循环切换。 */
     fun cycleThemeMode() {
         val next = when (_themeMode.value) {
@@ -82,21 +197,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         themePreferences.setMode(next)
     }
 
+    /**
+     * 直接切到目标模式（设置页分段控件用）。
+     *
+     * 和 [cycleThemeMode] 的区别：那个是「下一档」，点一次只走一步；分段控件是
+     * 「就要这一档」，如果沿用循环实现，从「跟随系统」点到「深色」会连调两次
+     * 切主题 —— 圆形揭示动画会在半途被第二次变更打断，看到的是闪一下。
+     * 同模式重复点直接返回，不写盘也不触发重组。
+     */
+    fun setThemeMode(mode: ThemeMode) {
+        if (_themeMode.value == mode) return
+        _themeMode.value = mode
+        themePreferences.setMode(mode)
+    }
+
     /** 兼容旧调用点：当前是否呈现深色（跟随系统时返回系统值由 UI 层决定，这里保守返回 false）。 */
     val isDarkMode: StateFlow<Boolean> = _themeMode
         .map { it == ThemeMode.DARK }
         .stateIn(viewModelScope, SharingStarted.Eagerly, themePreferences.mode() == ThemeMode.DARK)
 
     fun toggleDarkMode() = cycleThemeMode()
-
-    private val urlPatterns = listOf(
-        Regex("https?://v\\.douyin\\.com/[\\w-]+/?"),
-        Regex("https?://vm\\.tiktok\\.com/[\\w-]+/?"),
-        Regex("https?://www\\.douyin\\.com/video/\\d+"),
-        Regex("https?://www\\.douyin\\.com/note/\\d+"),
-        Regex("https?://www\\.iesdouyin\\.com/share/[\\w]+/\\d+")
-    )
-    private val fallbackPattern = Regex("https?://[\\w.-]+(?:\\.com|\\.cn)/[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]*")
 
     fun onUrlChanged(url: String) {
         if (url.contains("douyin.com") || url.contains("tiktok.com")) {
@@ -136,45 +256,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun extractUrl(text: String): String? {
-        for (p in urlPatterns) {
-            val match = p.find(text)
-            if (match != null) return match.value
-        }
-        return fallbackPattern.find(text)?.value
-    }
-
-
-    /**
-     * 把技术异常翻译成人话。
-     *
-     * 之前是 `error = "解析失败: ${e.message}"`，直接把异常原文甩给用户 ——
-     * 视频被作者删掉、设成私密、或者链接过期时，用户看到的是
-     * 「HTTP响应状态异常」「HTTP 403」这种，既不知道发生了什么，也不知道要不要重试。
-     *
-     * 这里只翻译能确定的几种（403/404/410 = 内容侧没了；超时/DNS = 网络侧），
-     * 其余统一收敛成一句「稍后重试」，不再暴露原始异常文本 ——
-     * 原文仍然通过 ParseDiag 进诊断（复制到剪贴板），排查能力不受影响。
-     */
-    private fun humanizeParseError(raw: String?): String {
-        if (raw.isNullOrBlank()) return "解析失败，请稍后重试"
-        val m = raw.lowercase()
-        return when {
-            // 抖音对已删除/私密内容常见的几种返回
-            m.contains("403") || m.contains("404") || m.contains("410") ->
-                "视频已被作者删除，或已设为私密"
-            m.contains("http") && (m.contains("状态") || m.contains("status") || m.contains("code")) ->
-                "视频已被作者删除，或已设为私密"
-            m.contains("timeout") || m.contains("timed out") || m.contains("超时") ->
-                "请求超时，请检查网络后重试"
-            m.contains("unable to resolve host") || m.contains("unknownhost") || m.contains("dns") ->
-                "网络不可用，请检查网络连接"
-            m.contains("connect") || m.contains("socket") || m.contains("network") ->
-                "网络连接失败，请检查网络后重试"
-            else -> "解析失败，请稍后重试"
-        }
-    }
-
     /**
      * 有没有可用网络。
      *
@@ -194,16 +275,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (url.isEmpty()) { _uiState.value = _uiState.value.copy(error = "请输入视频链接"); return }
         // 没网时直接说清楚，别让用户对着"解析中"干等 25 秒才发现是断网了
         if (!hasNetwork()) {
+            LogStore.w("parse", "解析未开始：当前没有网络连接")
             _uiState.value = _uiState.value.copy(isLoading = false, error = "当前没有网络连接，检查一下 WiFi 或流量再试")
             return
         }
+        LogStore.i("parse", "开始解析: ${url.take(120)}")
         // 上一次还没结束就先掐掉：否则两次解析并行跑，state 会互相覆盖
         parseJob?.cancel()
         parseJob = viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true, error = null, contentInfo = null, contentType = null)
+
+            /* 每天第一次解析时顺手查一次更新。
+             *
+             * 查失败、超时、拿不到更新信息 —— 一律当作「没有更新」继续解析。
+             * 更新检查是附加动作，绝不能因为它坏了就让用户解析不了视频。
+             * 只有明确查到有新版本才拦人（拦的理由是旧版可能已经解析不了新版抖音链接）。
+             */
+            if (DailyUpdateGate.shouldCheckToday(getApplication()) && DailyUpdateGate.tryAcquire()) {
+                try {
+                    LogStore.i("update", "每日更新检查开始")
+                    val check = runCatching {
+                        withTimeoutOrNull(UPDATE_CHECK_TIMEOUT_MS) {
+                            UpdateChecker(getApplication()).checkForUpdate(BuildConfig.VERSION_NAME)
+                        }
+                    }.getOrNull()
+                    DailyUpdateGate.markChecked(getApplication())
+                    if (check != null && check.hasUpdate) {
+                        LogStore.i("update", "发现新版本 ${check.version}，先更新再继续")
+                        DailyUpdateGate.publish(check)
+                        _uiState.value = _uiState.value.copy(isLoading = false)
+                        return@launch
+                    }
+                    LogStore.i("update", if (check == null) "更新检查没拿到结果，直接解析" else "已是最新版本，直接解析")
+                } catch (error: Throwable) {
+                    // 走到这里说明 runCatching 都没兜住（比如取 context 失败），同样放行
+                    LogStore.w("update", "更新检查异常，直接解析：${error.message}")
+                    DailyUpdateGate.markChecked(getApplication())
+                } finally {
+                    DailyUpdateGate.release()
+                }
+            }
+
             try {
                 val contentId = repository.extractVideoId(url)
-                if (contentId == null) { _uiState.value = _uiState.value.copy(isLoading = false, error = "无法识别链接"); return@launch }
+                if (contentId == null) {
+                    LogStore.w("parse", "解析失败：链接里识别不出作品 ID（${url.take(80)}）")
+                    _uiState.value = _uiState.value.copy(isLoading = false, error = "无法识别链接"); return@launch
+                }
                 // 这一步走网络。加超时是为了「卡死时自己会结束」，不至于永远停在"解析中"；
                 // 用户也可以随时点取消主动打断。
                 val contentInfo = withTimeout(PARSE_TIMEOUT_MS) {
@@ -212,13 +330,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (contentInfo == null) {
                     // 失败时附带诊断信息（各环节耗时/结果），并自动复制到剪贴板，便于直接粘贴反馈
                     val diag = ParseDiag.dump()
+                    LogStore.e("parse", "解析失败：拿不到作品信息（$contentId），环节日志见上面 parse 各行")
                     // 主提示说人话，诊断信息折叠在后面（仍然可复制）
                     val head = "视频可能已被作者删除，或已设为私密"
                     val msg = if (diag != null) "$head\n\n$diag" else head
-                    if (diag != null) {
-                        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("parse_diag", "无法获取内容信息\n$diag"))
-                    }
+                    // 不再把诊断文本塞进剪贴板。
+                    //
+                    // 原来这里 setPrimaryClip 会**静默覆盖用户刚复制的分享链接** ——
+                    // 而「抖音复制 → 切回 App 自动识别」正是本应用引导用户养成的核心流程。
+                    // 一次解析失败之后，自动填充和「粘贴」按钮会同时失灵（剪贴板里
+                    // 已经是诊断文本），用户完全不知道为什么。
+                    // 诊断信息仍保留在 msg 里，由界面上的「复制诊断」按钮按需触发。
                     _uiState.value = _uiState.value.copy(isLoading = false, error = msg)
                     return@launch
                 }
@@ -265,8 +387,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.value = _uiState.value.copy(isLoading = false)
                 throw e
             } catch (e: Exception) {
-                // 原始异常留给诊断日志，界面上只说人话
+                // 原始异常留给日志，界面上只说人话
                 ParseDiag.log("解析异常: ${e.message?.take(60)}")
+                LogStore.e("parse", "解析异常: ${e.message?.take(120)}")
                 _uiState.value = _uiState.value.copy(
                     isLoading = false,
                     error = humanizeParseError(e.message),
@@ -336,28 +459,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun downloadFromUrl(url: String) { _uiState.value = _uiState.value.copy(inputUrl = url); parseAndPreview() }
 
     private fun performDownload(taskId: String, contentInfo: ContentInfo, originalUrl: String = "") {
+        // 下载开始/失败原因是用户报「下不了」时唯一能看的线索，进统一日志
+        LogStore.i(
+            "dl",
+            "开始下载: ${contentInfo.title}（${contentInfo.id}）任务=$taskId",
+        )
         val job = viewModelScope.launch(Dispatchers.IO) {
             downloadSemaphore.withPermit {
                 try {
+                    // 落一条「运行中」记录：进程若在此后被杀，重启时据此提示用户。
+                    // 插在 job 体最前面而非 launch 外 —— 外面是主线程，不能阻塞写库。
+                    val pendingType = when (contentInfo) {
+                        is ContentInfo.Video -> ContentType.VIDEO
+                        is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
+                    }
+                    try {
+                        pendingTaskDao.insert(
+                            PendingTaskEntity(
+                                id = taskId,
+                                title = contentInfo.title,
+                                contentId = contentInfo.id,
+                                contentType = pendingType.name,
+                                originalUrl = originalUrl,
+                                statusName = DownloadStatus.DOWNLOADING.name,
+                                createdAt = System.currentTimeMillis(),
+                            )
+                        )
+                    } catch (e: Exception) {
+                        // 记录失败不该挡住下载本身
+                        Log.w("MainVM", "Insert pending task failed: ${e.message}")
+                    }
                     updateTaskStatus(taskId, DownloadStatus.DOWNLOADING)
+                    var lastNotifiedPercent = -1
+                    var lastUiPercent = -1
                     val result = repository.downloadContent(getApplication(), contentInfo,
                         onProgress = { p ->
-                            updateTaskProgress(taskId, p)
-                            if (p < 1f) notificationHelper.showProgress(taskId, contentInfo.title, (p * 100).toInt(), 100)
+                            val percent = (p * 100).toInt().coerceIn(0, 100)
+                            // UI 节流：进度条按 1% 粒度刷新。
+                            // onProgress 是按 chunk 回调的，100MB 文件会来回上千次；
+                            // 每次都 copy 整个任务列表 → StateFlow 发射 → Compose 重组，
+                            // 纯属浪费。1% 在屏幕上看不出差别，但能砍掉九成以上重组。
+                            if (percent != lastUiPercent) {
+                                lastUiPercent = percent
+                                updateTaskProgress(taskId, p)
+                            }
+                            // 通知再粗一档：5% 才跨进程 notify 一次（IPC 比重组还贵）
+                            if (p < 1f && percent >= lastNotifiedPercent + 5) {
+                                lastNotifiedPercent = percent
+                                notificationHelper.showProgress(taskId, contentInfo.title, percent, 100)
+                            }
                         }, onFileSaved = { addDownloadedFile(taskId, it) })
                     if (result.success) {
                         updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f)
                         _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, successDownloads = _stats.value.successDownloads + 1)
-                        _uiState.value = _uiState.value.copy(successMessage = "下载完成！已保存到相册")
                         notificationHelper.showCompleted(taskId, contentInfo.title, result.filePaths.size)
-                        LogStore.log("dl", "成功: ${contentInfo.title} (${result.filePaths.size}个文件)")
+                        LogStore.i("dl", "成功: ${contentInfo.title} (${result.filePaths.size}个文件)")
                         val contentType = when (contentInfo) {
                             is ContentInfo.Video -> ContentType.VIDEO
                             is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
                         }
                         try {
+                            // 稳定历史键（②）：同一作品重复下载只留一条 —— HistoryEntity 的
+                            // 主键就是 id 且 insert 是 REPLACE，id 稳定后 REPLACE 才真正去重。
+                            // 语义对齐 hook 侧 "xposed-<aid>-<kind>"（id 不带时间戳）。
+                            val kind = if (contentType == ContentType.IMAGE_COLLECTION) "image" else "video"
                             historyRepository.add(DownloadHistoryItem(
-                                id = taskId, contentId = contentInfo.id, title = contentInfo.title,
+                                id = "app-${contentInfo.id}-$kind", contentId = contentInfo.id, title = contentInfo.title,
                                 author = contentInfo.author, coverUrl = contentInfo.coverUrl,
                                 contentType = contentType, originalUrl = originalUrl.ifEmpty { contentInfo.id },
                                 downloadTime = System.currentTimeMillis(), downloadedFiles = result.filePaths
@@ -369,17 +536,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         updateTaskStatus(taskId, DownloadStatus.FAILED, error = result.error)
                         _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, failedDownloads = _stats.value.failedDownloads + 1)
                         notificationHelper.showError(taskId, result.error ?: "下载失败")
-                        LogStore.log("dl", "失败: ${contentInfo.title} → ${result.error ?: "未知错误"}")
+                        LogStore.e("dl", "失败: ${contentInfo.title} → ${result.error ?: "未知错误"}")
                     }
+                } catch (e: CancellationException) {
+                    // 用户主动取消不是失败：状态已由 cancelDownload 置为 CANCELLED，
+                    // 这里只管上抛，不要覆盖成 FAILED、也不要计进失败数。
+                    // （原来被下面的 catch(Exception) 吞掉，取消后界面显示"下载失败"）
+                    throw e
                 } catch (e: Exception) {
                     updateTaskStatus(taskId, DownloadStatus.FAILED, error = e.message ?: "下载出错")
                     _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, failedDownloads = _stats.value.failedDownloads + 1)
                     notificationHelper.showError(taskId, e.message ?: "下载出错")
-                    LogStore.log("dl", "异常: ${contentInfo.title} → ${e.message ?: "未知异常"}")
-                } finally { activeJobs.remove(taskId) }
+                    LogStore.e("dl", "异常: ${contentInfo.title} → ${e.message ?: "未知异常"}")
+                }
             }
         }
         activeJobs[taskId] = job
+        // 下载开始：拉起前台服务保活。
+        // 没有它的话，用户切到别的 App 被系统回收时，onCleared 会取消所有 job，
+        // 而通知栏还挂着「下载中 x%」—— 给人的预期恰恰是能后台。
+        DownloadKeepAliveService.start(getApplication<Application>())
+        // 两参 remove：只删自己这条。（不能写在 launch 体内的 finally 里 ——
+        // `val job = launch { ... job ... }` 的 lambda 内看不到正在初始化的 job。
+        // 任务极快完成时单参 remove 会把同 taskId 的**新** job 一起摘掉，留下残留条目）
+        job.invokeOnCompletion {
+            activeJobs.remove(taskId, job)
+            // 任务以任何方式收尾（完成/失败/取消）都删掉持久化记录：
+            // 只有进程被杀时这条删除来不及执行，残留即「中断」。
+            deletePendingTask(taskId)
+            // 最后一个任务结束时撤掉保活，避免常驻通知白挂着
+            if (activeJobs.isEmpty()) {
+                DownloadKeepAliveService.stop(getApplication<Application>())
+            }
+        }
+    }
+
+    /** 异步删除一条持久化任务记录（IO，不阻塞主线程；失败只记日志）。 */
+    private fun deletePendingTask(taskId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                pendingTaskDao.deleteById(taskId)
+            } catch (e: Exception) {
+                Log.w("MainVM", "Delete pending task failed: ${e.message}")
+            }
+        }
     }
 
     fun retryDownload(taskId: String) {
@@ -401,6 +601,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun removeTask(taskId: String) {
         cancelDownload(taskId)
         _downloadTasks.value = _downloadTasks.value.filter { it.id != taskId }
+        // 持久化记录同步删除（invokeOnCompletion 里的删除依赖 viewModelScope，这里兜底）
+        deletePendingTask(taskId)
     }
 
     fun clearCompletedTasks() {
@@ -414,6 +616,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         activeJobs.clear()
         _downloadTasks.value = emptyList()
+        // 清空列表的同时清空持久化记录，避免残留下次被当成「中断」
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                pendingTaskDao.deleteAll()
+            } catch (e: Exception) {
+                Log.w("MainVM", "Clear pending tasks failed: ${e.message}")
+            }
+        }
     }
 
     private fun addTask(task: DownloadTask) {
