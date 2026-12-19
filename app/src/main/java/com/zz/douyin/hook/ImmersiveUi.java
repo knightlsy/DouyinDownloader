@@ -29,9 +29,22 @@ import java.util.WeakHashMap;
 
 final class ImmersiveUi {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final long SCAN_INTERVAL_MS = 100L;
+    private static final Runnable SCAN_TASK = ImmersiveUi::scan;
     private static final long FALLBACK_CONTENT_CHECK_INTERVAL_MS = 900L;
     private static final long UI_TRANSITION_HOLD_MS = 3_000L;
+    /**
+     * 稳态看门狗间隔。
+     *
+     * 原来 scan() 的 finally 里无条件重排 100ms，等于常驻 10Hz 轮询。现在只在真正
+     * 依赖时间的变化上排短定时（见 nextScanDelay）：触摸 / 翻页 / 播放状态变化等
+     * 事件直接 scheduleScan(0) 叫醒；这个 2 秒看门狗只兜「宿主自己弹出来、没有任何
+     * 事件」的 UI。
+     */
+    private static final long IDLE_SCAN_INTERVAL_MS = 2_000L;
+    /** 评论区面板打开期间的复查间隔：面板是宿主 UI，关闭没有事件可挂。 */
+    private static final long COMMENT_POLL_INTERVAL_MS = 500L;
+    /** 内容过滤 armed 窗口内的复查间隔，对齐 checkCurrentFeedContent 的 220ms 最小间隔。 */
+    private static final long CONTENT_CHECK_ACTIVE_INTERVAL_MS = 230L;
     private static final Map<View, SavedView> HIDDEN =
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final Set<View> GESTURE_PATHS =
@@ -87,6 +100,8 @@ final class ImmersiveUi {
     private static WeakReference<Activity> active = new WeakReference<>(null);
     private static WeakReference<View> activeRoot = new WeakReference<>(null);
     private static boolean scanScheduled;
+    /** 已排扫描的到期时刻（uptimeMillis）；配合 scanScheduled 支持「事件提前抢占」。 */
+    private static long scanDueAt;
     private static boolean swipeRunning;
     private static long swipeToken;
     private static boolean videoMissingLogged;
@@ -425,6 +440,8 @@ final class ImmersiveUi {
                     : touchDownObservedAid;
             touchDownEngine = PlaybackState.engine();
             touchDownEngineState = PlaybackState.engineState(touchDownEngine);
+            // 触摸会改变宿主的控件状态（抬手后控件才真正显示/隐藏），事件到达即扫。
+            scheduleScan(0L);
             return;
         }
         if (action == MotionEvent.ACTION_CANCEL) {
@@ -440,6 +457,10 @@ final class ImmersiveUi {
             return;
         }
         lastHandledTouchDownTime = gestureId;
+
+        // 抬手后宿主会显示控件，或手势已经改变了内容状态 —— 立刻扫一次，
+        // 不再等固定轮询。下面各分支仍可自行 scheduleScan(0)。
+        scheduleScan(0L);
 
         float dx = event.getRawX() - touchDownX;
         float dy = event.getRawY() - touchDownY;
@@ -556,6 +577,8 @@ final class ImmersiveUi {
             if (confirmedPause) {
                 restoreAll(activity, decor);
                 maybeShowPauseHint(activity);
+                // 立刻重排下一次扫描：nextScanDelay 会把暂停宽限期（600ms）到点复查排上。
+                scheduleScan(0L);
                 return;
             }
             if (attemptsLeft > 1) {
@@ -630,6 +653,14 @@ final class ImmersiveUi {
         });
     }
 
+    /** 播放错误回调：原来靠 100ms 轮询才发现 errorAt，现在由事件叫醒，900ms 后确认。 */
+    static void onPlaybackError() {
+        MAIN.post(() -> {
+            if (!moduleEnabled) return;
+            scheduleScan(0L);
+        });
+    }
+
     static void onPlaybackCompleted(String reason) {
         MAIN.post(() -> {
             if (!moduleEnabled) return;
@@ -644,15 +675,21 @@ final class ImmersiveUi {
     }
 
     private static void scheduleScan(long delayMs) {
-        if (scanScheduled) {
+        long delay = Math.max(0L, delayMs);
+        long dueAt = SystemClock.uptimeMillis() + delay;
+        if (scanScheduled && scanDueAt <= dueAt) {
+            // 已经排了一个更早（或同一时刻）的扫描，这次不用抢。
             return;
         }
+        MAIN.removeCallbacks(SCAN_TASK);
         scanScheduled = true;
-        MAIN.postDelayed(ImmersiveUi::scan, delayMs);
+        scanDueAt = dueAt;
+        MAIN.postDelayed(SCAN_TASK, delay);
     }
 
     private static void scan() {
         scanScheduled = false;
+        scanDueAt = 0L;
         try {
             scanOnce();
         } catch (Throwable error) {
@@ -664,7 +701,7 @@ final class ImmersiveUi {
             }
         } finally {
             if (!scanScheduled) {
-                scheduleScan(SCAN_INTERVAL_MS);
+                scheduleScan(nextScanDelay());
             }
         }
     }
@@ -716,7 +753,7 @@ final class ImmersiveUi {
 
         if (!keepUiHidden) {
             restoreAll(activity, decor);
-            scheduleScan(SCAN_INTERVAL_MS);
+            scheduleScan(nextScanDelay());
             return;
         }
 
@@ -792,10 +829,62 @@ final class ImmersiveUi {
     }
 
     private static void scheduleNextScan() {
-        long delay = SystemClock.uptimeMillis() < transitionBoostUntil
-                ? 16L
-                : SCAN_INTERVAL_MS;
-        scheduleScan(delay);
+        scheduleScan(nextScanDelay());
+    }
+
+    /**
+     * 事件驱动调度：把下一次扫描排到「下一次可能有变化」的时刻。
+     *
+     * 只有真正依赖时间判断的几处才排短定时（过渡窗口 16ms、内容过滤 armed 窗口、
+     * 评论区面板打开、播放中片尾采样、播放错误确认、用户暂停宽限），其余时间退到
+     * {@link #IDLE_SCAN_INTERVAL_MS} 看门狗 —— 平时由触摸 / 翻页 / 播放状态变化 /
+     * 生命周期等事件直接 {@code scheduleScan(0)} 叫醒。
+     */
+    private static long nextScanDelay() {
+        long now = SystemClock.uptimeMillis();
+        long delay = IDLE_SCAN_INTERVAL_MS;
+
+        if (now < transitionBoostUntil) {
+            delay = Math.min(delay, 16L);
+        }
+        if (commentsOpenedAt > 0L) {
+            // 评论区面板是宿主 UI，关闭没有回调可挂，打开期间只能低频复查。
+            delay = Math.min(delay, COMMENT_POLL_INTERVAL_MS);
+        }
+        long contentDelay = contentPollDelay(now);
+        if (contentDelay >= 0L) {
+            delay = Math.min(delay, contentDelay);
+        }
+        long loopDelay = PlaybackState.nextLoopBoundaryProbeDelay();
+        if (loopDelay >= 0L) {
+            delay = Math.min(delay, loopDelay);
+        }
+        long errorDelay = PlaybackState.nextPlaybackErrorCheckDelay(now);
+        if (errorDelay >= 0L) {
+            delay = Math.min(delay, errorDelay);
+        }
+        long pauseGraceDelay = PlaybackState.nextUserPauseRecheckDelay(now);
+        if (pauseGraceDelay >= 0L) {
+            delay = Math.min(delay, pauseGraceDelay);
+        }
+        return delay;
+    }
+
+    /** 内容过滤还需要多久复查一次；-1 = 不在窗口内，交给看门狗与事件。 */
+    private static long contentPollDelay(long now) {
+        boolean candidatePending =
+                filterCandidateCount > 0 && now - filterCandidateAt <= 900L;
+        if (candidatePending) {
+            // confirmFilterCandidate 要求在 750ms 内凑够 3 次确认。
+            return CONTENT_CHECK_ACTIVE_INTERVAL_MS;
+        }
+        if (now < contentCheckNotBefore) {
+            return contentCheckNotBefore - now;
+        }
+        if (now <= contentCheckUntil) {
+            return CONTENT_CHECK_ACTIVE_INTERVAL_MS;
+        }
+        return -1L;
     }
 
     private static void boostTransitionWindow() {
