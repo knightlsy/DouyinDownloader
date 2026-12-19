@@ -419,6 +419,12 @@ final class FeedContentTracker {
                 reason = "video keyword: " + keyword;
             }
         }
+        boolean animated;
+        Object animatedInfo = readField(type, aweme, "animatedImageInfo");
+        if (animatedInfo == null) {
+            animatedInfo = readSerializedField(aweme, "animated_image_info");
+        }
+        animated = animatedInfo != null;
         return new Snapshot(
                 aid,
                 awemeType,
@@ -431,6 +437,7 @@ final class FeedContentTracker {
                 imageCount,
                 imageInfoCount,
                 live,
+                animated,
                 hostImage,
                 hostMultiImage,
                 slides,
@@ -1354,6 +1361,11 @@ final class FeedContentTracker {
         final int imageCount;
         final int imageInfoCount;
         final boolean live;
+        /**
+         * 抖音「动图」标记：aweme.animatedImageInfo（AnimatedImageStruct{effect,type}）非空。
+         * 视频作品带动态封面时会有这个标记 —— 选择框据此多给一项「实况（Live Photo）」。
+         */
+        final boolean animated;
         final boolean hostImage;
         final boolean hostMultiImage;
         final boolean slides;
@@ -1383,6 +1395,7 @@ final class FeedContentTracker {
                 int imageCount,
                 int imageInfoCount,
                 boolean live,
+                boolean animated,
                 boolean hostImage,
                 boolean hostMultiImage,
                 boolean slides,
@@ -1406,6 +1419,7 @@ final class FeedContentTracker {
             this.imageCount = imageCount;
             this.imageInfoCount = imageInfoCount;
             this.live = live;
+            this.animated = animated;
             this.hostImage = hostImage;
             this.hostMultiImage = hostMultiImage;
             this.slides = slides;
@@ -1468,6 +1482,7 @@ final class FeedContentTracker {
                     + " images=" + imageCount
                     + " imageInfos=" + imageInfoCount
                     + " live=" + live
+                    + " animated=" + animated
                     + " hostImage=" + hostImage
                     + " hostMultiImage=" + hostMultiImage
                     + " slides=" + slides

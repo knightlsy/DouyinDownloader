@@ -103,6 +103,12 @@ final class VideoDownloader {
                     + (quality.isEmpty() ? "" : " · " + quality)
                     + "）");
             kinds.add(Kind.VIDEO);
+            if (snapshot.animated) {
+                // 带「动图」标的视频（aweme.animatedImageInfo 非空）：
+                // 多给一项 —— 封面静帧 + 视频合成 Motion Photo（Live Photo）。
+                labels.add("实况（Live Photo）");
+                kinds.add(Kind.LIVE);
+            }
             labels.add("音频（MP3）");
             kinds.add(Kind.AUDIO);
         }
@@ -236,6 +242,7 @@ final class VideoDownloader {
                     case AUDIO -> downloadAudio(context, snapshot, baseName + ".mp3", refresher);
                     case IMAGE -> downloadImages(context, snapshot, baseName, selectedIndices);
                     case VIDEO -> downloadVideo(context, snapshot, baseName + ".mp4", refresher);
+                    case LIVE -> downloadLivePhoto(context, snapshot, baseName + "_live.jpg", refresher);
                 };
             } catch (Throwable error) {
                 Log.e(DouyinModule.TAG,
@@ -601,6 +608,97 @@ final class VideoDownloader {
     }
 
     /** 图片先解码校验，AVIF/HEIC 转成 JPEG，避免相册把合法图片显示成乱码。 */
+
+    /**
+     * 「实况（Live Photo）」下载：封面静帧 + 整段视频 → Motion Photo。
+     *
+     * 视频作品的「动图」标记（aweme.animatedImageInfo）跟图文实况的 images[i].live_photo_type
+     * 不是一个东西：接口里没有现成的静帧+短片对，所以这里拿封面 JPEG 当静帧、视频 MP4 当动态，
+     * 复用图文实况那套 MotionPhotoMuxer。
+     */
+    private static DownloadResult downloadLivePhoto(
+            Context context,
+            FeedContentTracker.Snapshot snapshot,
+            String fileName,
+            SnapshotSupplier refresher
+    ) throws IOException {
+        String coverUrl = snapshot.coverUrl;
+        if (coverUrl == null || coverUrl.isEmpty()) {
+            throw new IOException("没有封面地址，无法合成实况");
+        }
+        ensureEnabled();
+
+        File coverTemp = resumableTempFile(context, "livecover", coverUrl, ".tmp");
+        File coverJpeg = null;
+        boolean coverComplete = false;
+        try {
+            String contentType = downloadToFile(coverUrl, coverTemp);
+            coverComplete = true;
+            String mime = sniffImageMime(coverTemp);
+            if (mime == null) {
+                mime = imageMimeFrom(contentType);
+            }
+            if (mime == null) {
+                throw new IOException("封面数据无效（" + probe(coverTemp)
+                        + " type=" + contentType + "）");
+            }
+            PreparedImage normalized = normalizeImage(context, coverTemp, mime);
+            // 主图必须是 JPEG 才能塞 Motion Photo 的 FFE1 段（与图文实况同一条约束）。
+            if (!"image/jpeg".equals(normalized.mime)) {
+                throw new IOException("封面不是 JPEG（" + normalized.mime + "），无法合成实况");
+            }
+            coverJpeg = normalized.file;
+        } finally {
+            if (coverComplete && coverTemp != null && coverTemp != coverJpeg
+                    && !coverTemp.delete()) {
+                Log.w(DouyinModule.TAG, "could not delete temporary live cover");
+            }
+        }
+
+        try {
+            Throwable lastError = null;
+            List<FeedContentTracker.PlayUrl> attempts = new ArrayList<>(snapshot.playUrls);
+            boolean refreshed = false;
+            for (int index = 0; index < attempts.size(); index++) {
+                FeedContentTracker.PlayUrl candidate = attempts.get(index);
+                File live = null;
+                try {
+                    ensureEnabled();
+                    live = buildLivePhoto(context, coverJpeg, candidate.url);
+                    long size = live.length();
+                    publishFile(context, live, fileName, "image/jpeg");
+                    Log.i(DouyinModule.TAG,
+                            "live photo saved: aid=" + snapshot.aid
+                                    + " source=" + candidate.source
+                                    + " bytes=" + size
+                                    + " file=" + fileName);
+                    return DownloadResult.completed(fileName);
+                } catch (IOException | RuntimeException error) {
+                    lastError = error;
+                    Log.w(DouyinModule.TAG,
+                            "live photo candidate failed: aid=" + snapshot.aid
+                                    + " source=" + candidate.source,
+                            error);
+                    if (!refreshed && index == attempts.size() - 1) {
+                        refreshed = true;
+                        attempts.addAll(freshPlayUrls(snapshot, refresher));
+                    }
+                } finally {
+                    if (live != null && !live.delete()) {
+                        Log.w(DouyinModule.TAG, "could not delete live photo temp");
+                    }
+                }
+            }
+            Log.e(DouyinModule.TAG,
+                    "all playback download URLs failed for live photo: aid=" + snapshot.aid,
+                    lastError);
+            return DownloadResult.failed(lastError == null ? "实况下载失败" : describe(lastError));
+        } finally {
+            if (coverJpeg != null && !coverJpeg.delete()) {
+                Log.w(DouyinModule.TAG, "could not delete live cover jpeg");
+            }
+        }
+    }
 
     /**
      * 把静图与实况视频合成一张动态照片。
@@ -1527,6 +1625,7 @@ final class VideoDownloader {
 
     private enum Kind {
         VIDEO("视频", "开始下载无水印视频"),
+        LIVE("实况", "开始保存 Live Photo"),
         AUDIO("音频", "开始下载音频，完成后保存为 MP3"),
         IMAGE("图片", "开始保存无水印图片");
 
