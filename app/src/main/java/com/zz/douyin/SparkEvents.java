@@ -181,8 +181,9 @@ public final class SparkEvents {
             Log.w(TAG, "结果 JSON 构造失败: " + t);
             return;
         }
+        final String payload = json;
         send(context, ACTION_RESULT, intent -> {
-            intent.putExtra(EXTRA_JSON, json);
+            intent.putExtra(EXTRA_JSON, payload);
             intent.putExtra(EXTRA_AT, System.currentTimeMillis());
         });
     }
