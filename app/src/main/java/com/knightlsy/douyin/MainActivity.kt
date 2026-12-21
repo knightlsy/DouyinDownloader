@@ -1,6 +1,7 @@
 package com.knightlsy.douyin
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -67,9 +68,35 @@ class MainActivity : ComponentActivity() {
         wallpaperTick.intValue++
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // configChanges 已声明、launchMode 默认 standard 时分享可能走新实例，
+        // 但 singleTop/任务复用时走这里；两种路径都要处理分享文本。
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /**
+     * 处理「分享到抖音下载器」。
+     *
+     * Manifest 声明了 ACTION_SEND text/plain，但原来 onCreate/onNewIntent
+     * 都不读 EXTRA_TEXT —— 在抖音点分享选本 App，打开后链接没进来，
+     * 只能靠剪贴板自动填充兜底（剪贴板里还不一定是这条）。
+     * 提取与解析复用 ViewModel 的剪贴板同款逻辑（extractUrl + parseAndPreview）。
+     */
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: return
+        mainViewModel.onSharedText(text)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermission()
+        requestLegacyStoragePermission()
+        // 只在冷启动处理分享：重建（savedInstanceState != null）时 intent 还是
+        // 旧的那条，重复处理会把用户正在看的解析结果冲掉再解析一遍。
+        if (savedInstanceState == null) handleShareIntent(intent)
         setContent {
             val mainViewModel: MainViewModel = viewModel()
             val themeMode by mainViewModel.themeMode.collectAsState()
@@ -158,6 +185,23 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    /**
+     * Android 8/9（API 26-28）保存到公共 Movies/Pictures 目录需要
+     * WRITE_EXTERNAL_STORAGE 运行时权限。Manifest 里声明了（maxSdk 28），
+     * 但原来从未申请 —— 老设备下载写文件直接 Permission denied，
+     * 重试 3 次后报「下载失败」，用户完全不知道是权限问题。
+     * API 29+ 走 MediaStore 不需要这个权限，不要多申请。
+     */
+    private fun requestLegacyStoragePermission() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                    if (!granted) mainViewModel.onLegacyStoragePermissionDenied()
+                }.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
     }

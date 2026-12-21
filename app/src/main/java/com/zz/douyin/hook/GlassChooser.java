@@ -270,7 +270,12 @@ final class GlassChooser {
                     }
                     handled[0] = true;
                     dismissQuietly(shown);
-                    onPick.onPick(picked);
+                    // 回调跑在宿主点击分发里，抛异常就是崩宿主，必须隔离。
+                    try {
+                        onPick.onPick(picked);
+                    } catch (Throwable error) {
+                        Log.w(TAG, "glass chooser pick callback failed", error);
+                    }
                 });
                 panel.addView(row);
             }
@@ -338,6 +343,12 @@ final class GlassChooser {
                 }
             });
 
+            // 构建期间 Activity 可能已经 finish/destroy（用户切后台、宿主
+            // 回收页面），show 前再查一次，免得 BadToken 抛到宿主脸上；
+            // 即便查完瞬间又销毁，下面的 catch 也兜得住并退回 AlertDialog。
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                return null;
+            }
             dialog.show();
             // 兜底：OnShow 没触发 / 动画被吞时也要看得见弹窗。
             try {

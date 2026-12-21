@@ -529,7 +529,6 @@ class UpdateChecker(private val context: Context) {
                 .build()
             val t0 = System.nanoTime()
             probeClient.newCall(req).execute().use { resp ->
-                val ms = (System.nanoTime() - t0) / 1_000_000
                 if (resp.code != 206 && resp.code !in 200..299 && resp.code !in 300..399) {
                     Log.d(TAG, "probe fail ${resp.code}: ${url.take(60)}")
                     return null
@@ -547,6 +546,10 @@ class UpdateChecker(private val context: Context) {
                     }
                     total.toLong()
                 } ?: 0L
+                // 计时必须在样本读完之后再取：t0 到这里包含握手 + 首包 + 128KB 传输，
+                // 才是注释里说的「真实传输速度」。旧版在读 body 前就取了 ms，
+                // 测的其实还是首字节延迟，「握手快、限速狠」的镜像照样会被误选。
+                val ms = (System.nanoTime() - t0) / 1_000_000
                 if (bytes <= 0L || ms <= 0L) return null
                 (bytes / 1024L) * 1000L / ms
             }

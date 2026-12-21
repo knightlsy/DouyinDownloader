@@ -59,6 +59,16 @@ public final class SparkEvents {
     public static final String EXTRA_JSON = "json";
     public static final String EXTRA_AT = "at";
 
+    /**
+     * 单条广播 JSON 的字节上限（兜底）。
+     *
+     * Binder 事务池约 1MB 且全进程共享，超限的广播会静默丢失 ——
+     * 结果广播丢了，一次性请求标记就清不掉，重启后可能重复发送。
+     * 快照在构建侧已截到 100KB，这里再兜一层；结果的 detail 超限时
+     * 直接去掉 detail 只发摘要，摘要本身绝不能丢。
+     */
+    private static final int MAX_BROADCAST_JSON_BYTES = 256 * 1024;
+
     private SparkEvents() {
     }
 
@@ -71,10 +81,53 @@ public final class SparkEvents {
         if (context == null || snapshotJson == null) {
             return;
         }
+        String fitted = fitSnapshotJson(snapshotJson);
+        if (fitted == null) {
+            // 空快照不发：会把 App 里上一份好列表清空（冷启动读不到会话时最常见）
+            Log.w(TAG, "快照为空，不发布");
+            return;
+        }
         send(context, ACTION_SNAPSHOT, intent -> {
-            intent.putExtra(EXTRA_JSON, snapshotJson);
+            intent.putExtra(EXTRA_JSON, fitted);
             intent.putExtra(EXTRA_AT, System.currentTimeMillis());
         });
+    }
+
+    /**
+     * 快照发送前兜底：空数组返回 null（不发）；超限时从尾部丢会话直到装得下
+     * （构建侧已按重要性排序，尾部是最不重要的）。
+     */
+    private static String fitSnapshotJson(String json) {
+        try {
+            org.json.JSONArray array = new org.json.JSONArray(json);
+            if (array.length() == 0) {
+                return null;
+            }
+            if (json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                    <= MAX_BROADCAST_JSON_BYTES) {
+                return json;
+            }
+            org.json.JSONArray fitted = new org.json.JSONArray();
+            int bytes = 2;
+            for (int i = 0; i < array.length(); i++) {
+                org.json.JSONObject item = array.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                int itemBytes = item.toString()
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
+                if (bytes + itemBytes > MAX_BROADCAST_JSON_BYTES) {
+                    continue;
+                }
+                bytes += itemBytes;
+                fitted.put(item);
+            }
+            Log.w(TAG, "快照超限截断：" + array.length() + " → " + fitted.length());
+            return fitted.length() == 0 ? null : fitted.toString();
+        } catch (Throwable t) {
+            Log.w(TAG, "快照 JSON 校验失败，不发布: " + t);
+            return null;
+        }
     }
 
     /**
@@ -116,12 +169,21 @@ public final class SparkEvents {
             }
             object.put("at", System.currentTimeMillis());
             json = object.toString();
+            if (json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                    > MAX_BROADCAST_JSON_BYTES) {
+                // detail 太大就只发摘要：结果广播丢了比少一份明细糟得多
+                // （App 靠它清一次性请求标记）
+                object.remove("detail");
+                json = object.toString();
+                Log.w(TAG, "结果 detail 超限，已去掉 detail 只发摘要");
+            }
         } catch (Throwable t) {
             Log.w(TAG, "结果 JSON 构造失败: " + t);
             return;
         }
+        final String payload = json;
         send(context, ACTION_RESULT, intent -> {
-            intent.putExtra(EXTRA_JSON, json);
+            intent.putExtra(EXTRA_JSON, payload);
             intent.putExtra(EXTRA_AT, System.currentTimeMillis());
         });
     }

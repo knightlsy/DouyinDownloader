@@ -967,25 +967,48 @@ final class CommentHook {
             imageKind.add(Boolean.FALSE);
         }
 
+        // Activity 已 finish/destroy 时 Builder.create()/show() 抛
+        // BadTokenException，直接崩宿主；入口先查，show 再包一层兜底。
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
         dismissChooser();
-        chooser = new AlertDialog.Builder(activity)
-                .setTitle("保存评论媒体")
-                .setItems(labels.toArray(new String[0]), (dialog, which) ->
-                        startDownload(activity, media, imageKind.get(which)))
-                .setNegativeButton("取消", null)
-                .create();
-        chooser.setOnDismissListener(dialog -> {
-            if (chooser == dialog) {
-                chooser = null;
-            }
-        });
-        chooser.show();
+        try {
+            chooser = new AlertDialog.Builder(activity)
+                    .setTitle("保存评论媒体")
+                    .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                        // 回调跑在宿主点击分发里，抛异常就是崩宿主，必须隔离。
+                        try {
+                            startDownload(activity, media, imageKind.get(which));
+                        } catch (Throwable error) {
+                            Log.w(TAG, "comment chooser pick failed", error);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .create();
+            chooser.setOnDismissListener(dialog -> {
+                if (chooser == dialog) {
+                    chooser = null;
+                }
+            });
+            chooser.show();
+        } catch (Throwable error) {
+            Log.w(TAG, "comment chooser show failed", error);
+            chooser = null;
+        }
     }
 
     private static void dismissChooser() {
-        if (chooser != null) {
-            chooser.dismiss();
-            chooser = null;
+        AlertDialog current = chooser;
+        chooser = null;
+        if (current != null) {
+            try {
+                if (current.isShowing()) {
+                    current.dismiss();
+                }
+            } catch (Throwable ignored) {
+                // window 可能随 Activity 一起没了
+            }
         }
     }
 

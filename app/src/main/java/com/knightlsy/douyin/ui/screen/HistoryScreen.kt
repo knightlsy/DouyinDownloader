@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,11 +34,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,7 +55,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
-import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.BgMonoLabel
 import com.knightlsy.douyin.ui.components.BgSegmented
@@ -73,8 +73,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import com.knightlsy.douyin.data.ModuleHistoryReader
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /**
  * 下载历史。
@@ -109,44 +107,40 @@ fun HistoryScreen(
     // 正在查看内容的历史记录（null = 没在看）
     var viewingItem by remember { mutableStateOf<DownloadHistoryItem?>(null) }
 
-    // 加载态：HistoryViewModel 没暴露 loading（不在本次改动范围），
-    // 在这层自己做三态（加载中 / 空 / 有数据）。
-    // 做法：先用同一个数据源在 IO 线程热读一次 —— 热读结果为空说明
-    // 「真空历史」，直接撤加载态；非空则等 ViewModel 的 items 回流后再撤，
-    // 避免「首帧假空态」让用户以为历史丢了。
-    var isLoading by remember { mutableStateOf(true) }
-    LaunchedEffect(Unit) {
-        val warm = withContext(Dispatchers.IO) {
-            runCatching { HistoryRepository(context).getAll() }.getOrDefault(emptyList())
-        }
-        viewModel.loadHistory()
-        if (warm.isEmpty()) isLoading = false
-    }
-    LaunchedEffect(items) { if (items.isNotEmpty()) isLoading = false }
+    // 加载态/分页/是否有历史都由 ViewModel 暴露。
+    // 原来这层自己热读一遍全量数据判空、再调两次 loadHistory，
+    // 进页面等于 Room 全表 + JSONL 全量解析读三遍；现在只加载一次第一页。
+    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val hasAny by viewModel.hasAny.collectAsStateWithLifecycle()
+    val hasMore by viewModel.hasMore.collectAsStateWithLifecycle()
 
-    /* ── 搜索 + 类型过滤（纯 UI 层，不动仓库）──
-       查询词 / 过滤下标是 State，在 derivedStateOf 里被读取后按依赖重算：
-       敲一个字符只重算一次过滤，其余重组不会反复跑 contains。 */
+    LaunchedEffect(Unit) { viewModel.loadHistory() }
+
+    /* ── 搜索 + 类型过滤（下推到数据层）──
+       分页后 UI 手里只有已加载的页，在这层过滤会漏掉没翻到的记录；
+       条件变化时通知 ViewModel 从第一页按新条件查，仍覆盖全部历史。 */
     var searchQuery by remember { mutableStateOf("") }
     var typeFilter by remember { mutableStateOf(0) } // 0=全部 1=视频 2=图集
 
-    val filteredItems by remember(items) {
-        derivedStateOf {
-            val q = searchQuery.trim()
-            items.filter { item ->
-                val typeOk = when (typeFilter) {
-                    1 -> item.contentType == ContentType.VIDEO
-                    2 -> item.contentType == ContentType.IMAGE_COLLECTION
-                    else -> true
-                }
-                typeOk && (q.isEmpty() ||
-                    item.title.contains(q, ignoreCase = true) ||
-                    item.author.contains(q, ignoreCase = true))
-            }
-        }
+    LaunchedEffect(searchQuery, typeFilter) {
+        viewModel.setFilter(
+            searchQuery,
+            when (typeFilter) {
+                1 -> ContentType.VIDEO
+                2 -> ContentType.IMAGE_COLLECTION
+                else -> null
+            },
+        )
     }
 
-    LaunchedEffect(Unit) { viewModel.loadHistory() }
+    // 滚动接近底部（还剩 10 条）时取下一页
+    val listState = rememberLazyListState()
+    LaunchedEffect(listState, hasMore) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .collect { lastVisible ->
+                if (hasMore && lastVisible >= items.size - 10) viewModel.loadMore()
+            }
+    }
 
     Column(
         Modifier
@@ -200,7 +194,7 @@ fun HistoryScreen(
                     onClick = { viewModel.toggleSelectMode() },
                 )
             } else {
-                if (items.isNotEmpty()) {
+                if (hasAny) {
                     HistoryToolbarAction(
                         text = "清空",
                         color = c.ink3,
@@ -216,7 +210,7 @@ fun HistoryScreen(
            只在非选择模式且列表非空时出现：选择态下顶栏已经被「已选/全选/删除/取消」
            占满，再叠一行搜索框会和选择操作打架。样式沿用 LinkInputCard 的输入框
            （圆角 r2 + raise 底 + 等宽字 12sp + accent 光标）。 */
-        if (!isSelectMode && items.isNotEmpty()) {
+        if (!isSelectMode && hasAny) {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -284,7 +278,7 @@ fun HistoryScreen(
                     }
                 }
             }
-            items.isEmpty() -> {
+            !hasAny -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
@@ -301,7 +295,7 @@ fun HistoryScreen(
                     }
                 }
             }
-            filteredItems.isEmpty() -> {
+            items.isEmpty() -> {
                 // 有记录但全被搜索/过滤掉了：和「暂无历史」区分开，不然用户以为数据丢了
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -321,10 +315,11 @@ fun HistoryScreen(
             }
             else -> {
             LazyColumn(
-                Modifier.fillMaxSize(),
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 32.dp),
             ) {
-                items(filteredItems, key = { it.id }) { item ->
+                items(items, key = { it.id }) { item ->
                     HistoryItemCard(
                         item = item,
                         isSelected = item.id in selectedIds,

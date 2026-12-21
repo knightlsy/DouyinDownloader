@@ -15,6 +15,12 @@ final class PlaybackState {
     private static final long AUTO_SWITCH_GRACE_MS = 2_500L;
     private static final long ERROR_CONFIRM_MS = 900L;
     private static final long PENDING_SWITCH_PLAYER_MAX_AGE_MS = 1_000L;
+    /**
+     * 暂停状态下「另一个引擎在播」需要持续多久才认作真的切了新视频。
+     * 预加载/回收引擎的 play 回调是瞬时的；真正的新视频会持续处于 state=1，
+     * 700ms 后复查仍在播，就不是预加载噪音了。
+     */
+    private static final long PENDING_SWITCH_CONFIRM_MS = 700L;
     /** 片尾窗口内的采样间隔（与原先 100ms 轮询相比只在这个窗口内保持高频）。 */
     private static final long LOOP_SAMPLE_INTERVAL_MS = 200L;
 
@@ -99,13 +105,35 @@ final class PlaybackState {
                             || confirmedPlaying
                             || playbackState(player) == 1);
             if (now > expectedVideoSwitchUntil && !sameEngineResumed) {
-                if (player != null
-                        && (confirmedPlaying || playbackState(player) == 1)) {
-                    pendingSwitchPlayer =
-                            new WeakReference<>(player);
-                    pendingSwitchPlayerAt = now;
+                /*
+                 * 预期切换窗口外另一个引擎开始播：先登记 pending，不立刻清暂停，
+                 * 免得预加载引擎的瞬时 play 把用户暂停冲掉。但原来登记完就 return，
+                 * 之后再也没有路径清 userPaused —— 从相关推荐/个人页跳回新视频时
+                 * 暂停标志永久残留，界面从此永不沉浸。
+                 * 现在：同一 pending 引擎持续播放满 PENDING_SWITCH_CONFIRM_MS
+                 * （本次回调或 shouldKeepUiHidden 的复查确认）就认作真切了新视频。
+                 */
+                boolean pendingConfirmed =
+                        player != null
+                                && player == pendingSwitchPlayer.get()
+                                && player != pausedPlayer
+                                && now - pendingSwitchPlayerAt
+                                        >= PENDING_SWITCH_CONFIRM_MS
+                                && (confirmedPlaying
+                                        || playbackState(player) == 1);
+                if (!pendingConfirmed) {
+                    if (player != null
+                            && (confirmedPlaying || playbackState(player) == 1)) {
+                        if (player != pendingSwitchPlayer.get()) {
+                            pendingSwitchPlayer =
+                                    new WeakReference<>(player);
+                            pendingSwitchPlayerAt = now;
+                        }
+                    }
+                    return;
                 }
-                return;
+                Log.i(DouyinModule.TAG,
+                        "pending player kept playing; treating as new video");
             }
             clearUserPause = true;
         }
@@ -299,16 +327,34 @@ final class PlaybackState {
     static synchronized boolean shouldKeepUiHidden() {
         if (userPaused) {
             Object pausedPlayer = userPausedEngine.get();
-            long pauseAge = SystemClock.uptimeMillis() - userPausedAt;
+            long now = SystemClock.uptimeMillis();
+            long pauseAge = now - userPausedAt;
+            /*
+             * 暂停后另一个引擎持续播放满确认时长 = 已经切到新视频（可能没有
+             * 第二次 play 回调来触发 markPlaying 的确认路径），在这里兜底清掉，
+             * 否则 userPaused 永久残留、界面永不沉浸。scan 周期性调用本方法，
+             * 保证这条兜底一定会被走到。
+             */
+            Object pending = pendingSwitchPlayer.get();
+            if (pending != null
+                    && pending != pausedPlayer
+                    && now - pendingSwitchPlayerAt >= PENDING_SWITCH_CONFIRM_MS
+                    && playbackState(pending) == 1) {
+                Log.i(DouyinModule.TAG,
+                        "cleared user pause: another video is playing");
+                clearUserPauseLocked();
+                engine = new WeakReference<>(pending);
+                resetProgressTracking(pending);
+                playing = true;
+                pausedAt = 0L;
+                generation++;
+                return true;
+            }
             if (pausedPlayer == null) {
                 if (pauseAge < 1_500L) {
                     return false;
                 }
-                userPaused = false;
-                userPausedAt = 0L;
-                userPausedEngine.clear();
-                userPausedAid = null;
-                clearPendingSwitchPlayer();
+                clearUserPauseLocked();
                 playing = true;
                 pausedAt = 0L;
                 Log.w(DouyinModule.TAG,
@@ -316,11 +362,7 @@ final class PlaybackState {
             } else if (pauseAge < 600L || playbackState(pausedPlayer) != 1) {
                 return false;
             } else {
-                userPaused = false;
-                userPausedAt = 0L;
-                userPausedEngine.clear();
-                userPausedAid = null;
-                clearPendingSwitchPlayer();
+                clearUserPauseLocked();
                 playing = true;
                 pausedAt = 0L;
                 Log.i(DouyinModule.TAG,
@@ -368,10 +410,13 @@ final class PlaybackState {
                 return false;
             }
 
-            boolean loopBoundary =
-                    isCompletedLoopBoundary(lastPosition, position, duration);
             long now = SystemClock.uptimeMillis();
-            long sampleGap = now - trackedSampleAt;
+            long sampleGap = trackedSampleAt > 0L
+                    ? now - trackedSampleAt
+                    : LOOP_SAMPLE_INTERVAL_MS;
+            boolean loopBoundary = isCompletedLoopBoundary(
+                    lastPosition, position, duration,
+                    trackedSpeedPermille, sampleGap);
             if (sampleGap > 0L) {
                 long advanced = position - lastPosition;
                 if (advanced > 0L) {
@@ -407,20 +452,53 @@ final class PlaybackState {
         return false;
     }
 
+    /**
+     * 上一采样在片尾窗口内、这一采样已绕回片头 = 播完一圈。
+     *
+     * 窗口必须按「每个采样间隔位置推进多少」放宽：采样间隔 200ms、3 倍速时
+     * 一步跳 600ms 播放位置，主线程再卡一帧就是 900ms+。原来窗口固定
+     * 250~750ms，上一采样落在 duration-900（窗口外）、下一采样已绕回片头，
+     * 整段跳过窗口 → 自动翻页失效、视频无限循环。
+     * 放宽量 = 实测速度 × 采样间隔（一步的推进量），上限封在 duration/3，
+     * 保证片尾/片头窗口不重叠，不会把「中段回跳」误判成播完。
+     */
     static boolean isCompletedLoopBoundary(
             long previousPosition,
             long currentPosition,
-            long duration
+            long duration,
+            long speedPermille,
+            long sampleGapMs
     ) {
         if (duration < 1_000L
                 || previousPosition < 0L
                 || currentPosition < 0L) {
             return false;
         }
-        long endWindow = Math.max(250L, Math.min(750L, duration / 20L));
-        long startWindow = Math.max(100L, Math.min(500L, duration / 20L));
+        long endWindow = loopEndWindowMs(duration, speedPermille, sampleGapMs);
+        long startWindow = loopStartWindowMs(duration, speedPermille, sampleGapMs);
         return previousPosition >= duration - endWindow
                 && currentPosition <= startWindow;
+    }
+
+    /** 一步采样推进的播放毫秒数（倍速 × 间隔），窗口放宽的依据。 */
+    private static long loopStepAdvanceMs(long speedPermille, long sampleGapMs) {
+        long speed = Math.max(500L, Math.min(4_000L, speedPermille));
+        long gap = Math.max(LOOP_SAMPLE_INTERVAL_MS, sampleGapMs);
+        return speed * gap / 1_000L;
+    }
+
+    private static long loopEndWindowMs(
+            long duration, long speedPermille, long sampleGapMs) {
+        long base = Math.max(250L, Math.min(750L, duration / 20L));
+        return Math.min(duration / 3L,
+                base + loopStepAdvanceMs(speedPermille, sampleGapMs));
+    }
+
+    private static long loopStartWindowMs(
+            long duration, long speedPermille, long sampleGapMs) {
+        long base = Math.max(100L, Math.min(500L, duration / 20L));
+        return Math.min(duration / 3L,
+                base + loopStepAdvanceMs(speedPermille, sampleGapMs));
     }
 
     /**
@@ -456,7 +534,10 @@ final class PlaybackState {
             // 与 consumeLoopBoundary 的判定同口径：下一次扫描会建立新基准，马上采一次。
             return 0L;
         }
-        long endWindow = Math.max(250L, Math.min(750L, duration / 20L));
+        // 与 consumeLoopBoundary 的判定窗口同口径（含倍速放宽），
+        // 否则倍速下采样排得太晚，窗口已经跳过去了。
+        long endWindow = loopEndWindowMs(
+                duration, trackedSpeedPermille, LOOP_SAMPLE_INTERVAL_MS);
         long untilWindowPlayback = duration - lastPosition - endWindow;
         if (untilWindowPlayback <= 0L) {
             // 已在片尾窗口里：保持采样，直到检测到绕回片头。
@@ -483,12 +564,23 @@ final class PlaybackState {
         if (!userPaused) {
             return -1L;
         }
+        long delay = -1L;
         long grace = userPausedEngine.get() == null ? 1_500L : 600L;
         long age = now - userPausedAt;
-        if (age >= grace) {
-            return -1L;
+        if (age < grace) {
+            delay = grace - age + 20L;
         }
-        return grace - age + 20L;
+        // pending 引擎持续播放的确认时刻也要叫醒扫描，否则只能等 2s 看门狗，
+        // 暂停标志多残留一截、界面晚一截才恢复沉浸。
+        Object pending = pendingSwitchPlayer.get();
+        if (pending != null && pending != userPausedEngine.get()) {
+            long confirmIn = PENDING_SWITCH_CONFIRM_MS
+                    - (now - pendingSwitchPlayerAt) + 20L;
+            if (confirmIn > 0L) {
+                delay = delay < 0L ? confirmIn : Math.min(delay, confirmIn);
+            }
+        }
+        return delay;
     }
 
     static synchronized boolean consumePlaybackError() {
@@ -722,6 +814,16 @@ final class PlaybackState {
     private static void clearPendingSwitchPlayer() {
         pendingSwitchPlayer.clear();
         pendingSwitchPlayerAt = 0L;
+    }
+
+    /** 清掉用户暂停的全部关联状态。调用方须持有类锁（synchronized 方法内）。 */
+    private static void clearUserPauseLocked() {
+        userPaused = false;
+        userPausedAt = 0L;
+        userPausedEngine.clear();
+        userPausedAid = null;
+        clearPendingSwitchPlayer();
+        expectedVideoSwitchUntil = 0L;
     }
 
     static synchronized void confirmVideoSwitch() {

@@ -7,6 +7,11 @@ package com.knightlsy.douyin.data
  * 和映射层可以各自独立文件、独立测试，而所有既有引用（ItemObj 等）无需改 import。
  *
  * internal 而非 public：只在模块内可见，单测可直接访问。
+ *
+ * 注意 Gson 的坑：JSON 里字段显式为 null 时，Gson 会绕过 Kotlin 的非空声明
+ * 直接把 null 塞进来（默认值只在字段缺失时生效）。所以这里的 String/List
+ * 非空类型只是「通常非空」，消费处（ContentMapper）必须按可空处理，
+ * 字段被风控剥空时降级而不是整单解析失败。
  */
 
 data class ItemObj(

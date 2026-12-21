@@ -6,8 +6,12 @@ import android.content.Intent;
 import android.os.Build;
 import android.util.Log;
 
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 抖音进程 → 本应用的续火花数据通道。
@@ -40,7 +44,20 @@ public final class SparkReceiver extends BroadcastReceiver {
 
     private static final String TAG = "DouyinSpark";
 
-    private static final ExecutorService WRITER = Executors.newSingleThreadExecutor();
+    /**
+     * 有界写入队列。广播可被伪造（校验是弱校验），无界队列会被洪泛打爆内存；
+     * 满时丢弃并计数 —— 正常流量一轮只有一两条，256 的容量绰绰有余。
+     */
+    private static final ExecutorService WRITER = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(256));
+    private static final AtomicLong DROPPED = new AtomicLong();
+
+    /** 单条广播 JSON 上限，超限直接拒绝（正常快照 ≤100KB、结果 ≤256KB）。 */
+    private static final int MAX_JSON_CHARS = 512 * 1024;
+
+    /** 已接受的最新快照/结果时间戳：主/push 进程乱序时旧包不许覆盖新包。 */
+    private static volatile long lastSnapshotAt = 0L;
+    private static volatile long lastResultAt = 0L;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -58,8 +75,20 @@ public final class SparkReceiver extends BroadcastReceiver {
             return;
         }
         final String json = intent.getStringExtra(SparkEvents.EXTRA_JSON);
-        if (json == null || json.trim().isEmpty()) {
+        if (json == null || json.trim().isEmpty() || json.length() > MAX_JSON_CHARS) {
             return;
+        }
+        final long at = intent.getLongExtra(SparkEvents.EXTRA_AT, 0L);
+        if (at > 0L) {
+            // 旧包后到直接丢弃：覆盖写快照最怕旧状态盖掉新状态
+            if (isSnapshot && at < lastSnapshotAt) {
+                Log.w(TAG, "丢弃过期的会话快照 at=" + at);
+                return;
+            }
+            if (isResult && at < lastResultAt) {
+                Log.w(TAG, "丢弃过期的执行结果 at=" + at);
+                return;
+            }
         }
 
         final PendingResult pending = goAsync();
@@ -69,9 +98,15 @@ public final class SparkReceiver extends BroadcastReceiver {
                 try {
                     if (isSnapshot) {
                         if (SparkStore.writeSnapshot(appContext, json)) {
+                            if (at > lastSnapshotAt) {
+                                lastSnapshotAt = at;
+                            }
                             Log.i(TAG, "收到会话快照");
                         }
                     } else {
+                        if (at > lastResultAt) {
+                            lastResultAt = at;
+                        }
                         SparkStore.appendResult(appContext, json);
                         if (!isRefreshResult(json)) {
                             clearOneShotRequests(json);
@@ -84,6 +119,12 @@ public final class SparkReceiver extends BroadcastReceiver {
                     pending.finish();
                 }
             });
+        } catch (RejectedExecutionException full) {
+            pending.finish();
+            long dropped = DROPPED.incrementAndGet();
+            if (dropped % 100 == 1) {
+                Log.w(TAG, "续火花写入队列已满，累计丢弃 " + dropped + " 条");
+            }
         } catch (Throwable error) {
             pending.finish();
             Log.w(TAG, "无法排入续火花写入队列", error);

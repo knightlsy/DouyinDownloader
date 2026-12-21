@@ -29,12 +29,17 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -59,6 +64,28 @@ final class VideoDownloader {
                     + "Chrome/126.0.0.0 Mobile Safari/537.36";
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 30_000;
+
+    /* 下载大小/总时长上限。hook 跑在抖音进程里：无上限的慢速滴流会写满
+     * 宿主缓存并占死下载线程，超大文件还会把合成/转码的内存峰值打爆。
+     * 超限直接中止并删半成品 —— 续传也救不了一个本身就超限的文件。 */
+    private static final long MAX_IMAGE_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_BINARY_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_AUDIO_SOURCE_BYTES = 512L * 1024 * 1024;
+    private static final long MAX_VIDEO_BYTES = 1536L * 1024 * 1024;
+    private static final long MAX_GUNZIP_BYTES = 64L * 1024 * 1024;
+    private static final long IMAGE_DEADLINE_MS = 5 * 60_000L;
+    private static final long VIDEO_DEADLINE_MS = 30 * 60_000L;
+
+    /** 失败半成品的保留时长：留给断点续传，但不能在宿主 cache 里只涨不消。 */
+    private static final long TEMP_TTL_MS = 24 * 3600_000L;
+    private static volatile long lastTempCleanupAt = 0L;
+
+    /** 文件本身超过大小上限。与网络中断区分：这种失败不该留半成品续传。 */
+    private static final class SizeLimitException extends IOException {
+        SizeLimitException(String message) {
+            super(message);
+        }
+    }
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicInteger DOWNLOAD_THREAD_IDS = new AtomicInteger();
     private static final AtomicInteger IMAGE_THREAD_IDS = new AtomicInteger();
@@ -217,8 +244,9 @@ final class VideoDownloader {
 
         Context context = activity.getApplicationContext();
         String baseName = buildBaseName(snapshot.aid);
-        String key = snapshot.aid + ':' + kind
-                + ':' + (snapshot.playUrls.isEmpty() ? "" : snapshot.playUrls.get(0).url.hashCode());
+        // 去重键只用作品+类型：带上首选 URL 的话，地址一刷新同一作品就能并发下两次，
+        // 两个线程还会同写一个续传 temp
+        String key = snapshot.aid + ':' + kind;
         if (!ACTIVE.add(key)) {
             showProgress(context, "当前" + kind.label + "正在下载");
             return;
@@ -237,6 +265,7 @@ final class VideoDownloader {
         WORKER.execute(() -> {
             DownloadResult result;
             try {
+                cleanupStaleTemps(context);
                 ensureEnabled();
                 result = switch (kind) {
                     case AUDIO -> downloadAudio(context, snapshot, baseName + ".mp3", refresher);
@@ -414,6 +443,15 @@ final class VideoDownloader {
         if (candidates.isEmpty()) {
             throw new IOException("没有可下载的图片");
         }
+        // 图集里重复 URL 去重：同一张图下两次没意义，多线程同写一个续传 temp 还会串话
+        Map<String, FeedContentTracker.ImageUrl> deduped = new LinkedHashMap<>();
+        for (FeedContentTracker.ImageUrl image : candidates) {
+            String dedupeKey = image.urls.isEmpty()
+                    ? "idx-" + deduped.size()
+                    : image.urls.get(0);
+            deduped.putIfAbsent(dedupeKey, image);
+        }
+        candidates = new ArrayList<>(deduped.values());
         int total = candidates.size();
         AtomicInteger completedCount = new AtomicInteger();
         List<Callable<ImageItemResult>> tasks = new ArrayList<>(total);
@@ -426,7 +464,7 @@ final class VideoDownloader {
                 try {
                     // 每张开始前都检查总开关；单张失败只记自己的结果，不取消其它图片。
                     ensureEnabled();
-                    return downloadOneImage(context, image, baseName, position, total);
+                    return downloadOneImage(context, image, baseName, position, total, snapshot.aid);
                 } catch (IOException | RuntimeException | OutOfMemoryError error) {
                     return ImageItemResult.failure(describe(error));
                 } finally {
@@ -489,12 +527,13 @@ final class VideoDownloader {
             FeedContentTracker.ImageUrl image,
             String baseName,
             int position,
-            int total
+            int total,
+            String aid
     ) {
         String lastError = null;
         for (String url : image.urls) {
             // URL 决定路径：本次换 UA/镜像重试及用户再次点击，都能复用未下完的字节。
-            File temp = resumableTempFile(context, "image", url, ".tmp");
+            File temp = resumableTempFile(context, "image", aid, url, ".tmp");
             File prepared = null;
             boolean downloadComplete = false;
             try {
@@ -536,7 +575,7 @@ final class VideoDownloader {
                     // 实况图：只存静帧等于把动态效果丢了。
                     // 合成失败就退回静态图 —— 有张图总比报错好，但要留下日志。
                     try {
-                        File liveFile = buildLivePhoto(context, prepared, image.liveVideoUrl);
+                        File liveFile = buildLivePhoto(context, prepared, image.liveVideoUrl, aid);
                         String liveName = total == 1
                                 ? baseName + "_live.jpg"
                                 : baseName + '_' + position + "_live.jpg";
@@ -578,8 +617,8 @@ final class VideoDownloader {
                         error);
             } finally {
                 // 半截响应必须留下供 Range 续传；完整下载后才恢复原有一律清理的行为。
-                if (downloadComplete && temp != null && !temp.delete()) {
-                    Log.w(DouyinModule.TAG, "could not delete temporary image");
+                if (downloadComplete && temp != null) {
+                    deleteResumable(temp);
                 }
                 if (prepared != null && prepared != temp && !prepared.delete()) {
                     Log.w(DouyinModule.TAG, "could not delete converted image");
@@ -628,7 +667,7 @@ final class VideoDownloader {
         }
         ensureEnabled();
 
-        File coverTemp = resumableTempFile(context, "livecover", coverUrl, ".tmp");
+        File coverTemp = resumableTempFile(context, "livecover", snapshot.aid, coverUrl, ".tmp");
         File coverJpeg = null;
         boolean coverComplete = false;
         try {
@@ -649,9 +688,8 @@ final class VideoDownloader {
             }
             coverJpeg = normalized.file;
         } finally {
-            if (coverComplete && coverTemp != null && coverTemp != coverJpeg
-                    && !coverTemp.delete()) {
-                Log.w(DouyinModule.TAG, "could not delete temporary live cover");
+            if (coverComplete && coverTemp != null && coverTemp != coverJpeg) {
+                deleteResumable(coverTemp);
             }
         }
 
@@ -664,7 +702,7 @@ final class VideoDownloader {
                 File live = null;
                 try {
                     ensureEnabled();
-                    live = buildLivePhoto(context, coverJpeg, candidate.url);
+                    live = buildLivePhoto(context, coverJpeg, candidate.url, snapshot.aid);
                     long size = live.length();
                     publishFile(context, live, fileName, "image/jpeg");
                     Log.i(DouyinModule.TAG,
@@ -706,22 +744,27 @@ final class VideoDownloader {
      * 单独走一个下载函数而不是复用 downloadToFile —— 后者写死了
      * `Accept: image/jpeg,...`，拿它下 mp4 会被 CDN 拒绝或返回错误内容。
      */
-    private static File buildLivePhoto(Context context, File jpeg, String videoUrl)
+    private static File buildLivePhoto(Context context, File jpeg, String videoUrl, String aid)
             throws IOException {
-        File mp4 = resumableTempFile(context, "live", videoUrl, ".mp4");
+        File mp4 = resumableTempFile(context, "live", aid, videoUrl, ".mp4");
         File out = File.createTempFile("douxianren-livejpg-", ".jpg", context.getCacheDir());
         boolean downloadComplete = false;
         try {
             downloadBinary(videoUrl, mp4, "video/mp4,video/*;q=0.9,*/*;q=0.5");
             downloadComplete = true;
-            byte[] mp4Bytes = readAllBytes(mp4);
+            // 合成是全内存的（jpeg + mp4 + mux 结果三份），先按文件大小把关再读
+            if (jpeg.length() + mp4.length() > 24L * 1024 * 1024) {
+                throw new IOException("实况素材过大，跳过合成：jpeg=" + jpeg.length()
+                        + " mp4=" + mp4.length());
+            }
+            byte[] mp4Bytes = readAllBytes(mp4, 16L * 1024 * 1024);
             // 只判大小是不够的：CDN 的错误页动辄几十 KB，靠 >1KB 拦不住。
             // 看 ftyp 盒才是真的在验「这是不是 MP4」。
             if (!MotionPhotoMuxer.looksLikeMp4(mp4Bytes)) {
                 throw new IOException("实况视频不是 MP4（" + mp4Bytes.length
                         + " 字节，缺少 ftyp 盒）");
             }
-            byte[] muxed = MotionPhotoMuxer.mux(readAllBytes(jpeg), mp4Bytes);
+            byte[] muxed = MotionPhotoMuxer.mux(readAllBytes(jpeg, 16L * 1024 * 1024), mp4Bytes);
             try (OutputStream output = new FileOutputStream(out)) {
                 output.write(muxed);
             }
@@ -733,8 +776,8 @@ final class VideoDownloader {
             throw error;
         } finally {
             // 网络中断时保留半截 MP4 供下次 Range 续传，完整下载后才清理。
-            if (downloadComplete && !mp4.delete()) {
-                Log.w(DouyinModule.TAG, "清理临时实况视频失败");
+            if (downloadComplete) {
+                deleteResumable(mp4);
             }
         }
     }
@@ -762,13 +805,21 @@ final class VideoDownloader {
                 long bytes;
                 try (InputStream input = connection.getInputStream();
                      OutputStream output = new FileOutputStream(target, download.append)) {
-                    bytes = copy(input, output);
+                    bytes = copyLimited(input, output,
+                            MAX_BINARY_BYTES - download.offset, IMAGE_DEADLINE_MS);
                 }
                 long expected = connection.getContentLengthLong();
                 if (bytes <= 0 || (expected > 0 && bytes != expected)) {
                     throw new IOException("响应不完整");
                 }
                 return;
+            } catch (SizeLimitException tooBig) {
+                // 文件本身超限：换 UA 重试没用，半成品删掉直接报
+                if (connection != null) {
+                    connection.disconnect();
+                }
+                deleteResumable(target);
+                throw tooBig;
             } catch (IOException | RuntimeException error) {
                 // 成功路径只关闭输入/输出流，让 OkHttp 归还并复用连接；异常才主动断开。
                 if (connection != null) {
@@ -782,16 +833,14 @@ final class VideoDownloader {
         throw lastError == null ? new IOException("实况视频下载失败") : lastError;
     }
 
-    private static byte[] readAllBytes(File file) throws IOException {
+    private static byte[] readAllBytes(File file, long maxBytes) throws IOException {
         long length = file.length();
-        // 32MB 上限（原 128MB）。实况视频正常只有几百 KB 到几 MB。
-        //
-        // 为什么降到 32MB：buildLivePhoto 是**全内存**合成 ——
+        // 上限由调用方给。buildLivePhoto 是**全内存**合成 ——
         // readAllBytes(mp4) + readAllBytes(jpeg) + MotionPhotoMuxer.mux 拼出的
-        // 第三份等长数组，瞬时峰值约为单文件大小的 3 倍。128MB 上限意味着
-        // 峰值可能到 384MB，而这占用的是**抖音进程的堆**：抖音自身已接近
-        // 上限时会先被 LMK 杀掉（进程级 OOM），我们这边只捕获到表面的异常。
-        if (length <= 0 || length > 32L * 1024 * 1024) {
+        // 第三份等长数组，瞬时峰值约为素材总大小的 2 倍上下，而这占用的是
+        // **抖音进程的堆**：抖音自身已接近上限时会先被 LMK 杀掉（进程级 OOM），
+        // 我们这边只捕获到表面的异常。
+        if (length <= 0 || length > maxBytes) {
             throw new IOException("文件大小异常：" + length);
         }
         byte[] data = new byte[(int) length];
@@ -863,13 +912,17 @@ final class VideoDownloader {
             throws IOException {
         int sampleSize = 1;
         long pixels = (long) bounds.outWidth * bounds.outHeight;
-        while (pixels / ((long) sampleSize * sampleSize) > 24_000_000L
-                && sampleSize < 8) {
+        // 1200 万像素 + RGB_565（2 字节/像素）≈ 24MB 峰值。
+        // 原来 2400 万像素默认 ARGB_8888 是约 96MB，图集 3 路并发能打爆宿主堆；
+        // 转 JPEG 用 565 的色阶损失可接受。
+        while (pixels / ((long) sampleSize * sampleSize) > 12_000_000L
+                && sampleSize < 16) {
             sampleSize *= 2;
         }
         while (true) {
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = sampleSize;
+            options.inPreferredConfig = Bitmap.Config.RGB_565;
             try {
                 Bitmap bitmap = BitmapFactory.decodeFile(
                         source.getAbsolutePath(),
@@ -880,7 +933,7 @@ final class VideoDownloader {
                 }
                 return bitmap;
             } catch (OutOfMemoryError error) {
-                if (sampleSize >= 8) {
+                if (sampleSize >= 16) {
                     throw new IOException("图片过大，无法转码", error);
                 }
                 sampleSize *= 2;
@@ -919,7 +972,8 @@ final class VideoDownloader {
         boolean ok = false;
         try (InputStream input = new GZIPInputStream(new FileInputStream(source));
              OutputStream output = new FileOutputStream(expanded)) {
-            copy(input, output);
+            // gzip 炸弹防护：解压后大小有上限，不许把宿主缓存写满
+            copyLimited(input, output, MAX_GUNZIP_BYTES, 0L);
             ok = true;
         } finally {
             if (!ok && !expanded.delete()) {
@@ -981,7 +1035,8 @@ final class VideoDownloader {
                     long bytes;
                     try (InputStream input = connection.getInputStream();
                          OutputStream output = new FileOutputStream(source)) {
-                        bytes = copy(input, output);
+                        bytes = copyLimited(input, output,
+                                MAX_AUDIO_SOURCE_BYTES, VIDEO_DEADLINE_MS);
                     }
                     long expected = connection.getContentLengthLong();
                     if (bytes == 0 || (expected > 0 && bytes != expected)) {
@@ -1030,7 +1085,7 @@ final class VideoDownloader {
             FeedContentTracker.PlayUrl candidate = attempts.get(index);
             HttpURLConnection connection = null;
             // 每个 URL 使用固定缓存名，重试和再次点击都能从已有长度继续。
-            File temp = resumableTempFile(context, "video", candidate.url, ".mp4");
+            File temp = resumableTempFile(context, "video", snapshot.aid, candidate.url, ".mp4");
             boolean downloadComplete = false;
             try {
                 ensureEnabled();
@@ -1052,7 +1107,8 @@ final class VideoDownloader {
                 long bytes;
                 try (InputStream input = connection.getInputStream();
                      OutputStream output = new FileOutputStream(temp, download.append)) {
-                    bytes = copy(input, output);
+                    bytes = copyLimited(input, output,
+                            MAX_VIDEO_BYTES - download.offset, VIDEO_DEADLINE_MS);
                 }
                 long expected = connection.getContentLengthLong();
                 if (bytes <= 0L || (expected > 0 && expected != bytes)) {
@@ -1083,6 +1139,10 @@ final class VideoDownloader {
                 if (connection != null) {
                     connection.disconnect();
                 }
+                if (error instanceof SizeLimitException) {
+                    // 超限的半成品续传也没用，删掉免得占宿主缓存
+                    deleteResumable(temp);
+                }
                 lastError = error;
                 Log.w(DouyinModule.TAG,
                         "download candidate failed: aid=" + snapshot.aid
@@ -1096,8 +1156,8 @@ final class VideoDownloader {
                 }
             } finally {
                 // 半截文件是下次续传的依据；完整文件在 publish/校验结束后照常删除。
-                if (downloadComplete && !temp.delete()) {
-                    Log.w(DouyinModule.TAG, "could not delete temporary video");
+                if (downloadComplete) {
+                    deleteResumable(temp);
                 }
             }
         }
@@ -1233,7 +1293,8 @@ final class VideoDownloader {
                 long bytes;
                 try (InputStream input = connection.getInputStream();
                      OutputStream output = new FileOutputStream(target, download.append)) {
-                    bytes = copy(input, output);
+                    bytes = copyLimited(input, output,
+                            MAX_IMAGE_BYTES - download.offset, IMAGE_DEADLINE_MS);
                 }
                 // 206 的 Content-Length 是本次剩余字节数，不包含已经落盘的 offset。
                 long expected = connection.getContentLengthLong();
@@ -1241,6 +1302,10 @@ final class VideoDownloader {
                     throw new IOException("图片数据不完整");
                 }
                 return contentType;
+            } catch (SizeLimitException tooBig) {
+                if (connection != null) connection.disconnect();
+                deleteResumable(target);
+                throw tooBig;
             } catch (IOException | RuntimeException error) {
                 // 流正常读完并 close 后由 OkHttp 复用连接，异常时才需要 disconnect。
                 if (connection != null) connection.disconnect();
@@ -1253,19 +1318,137 @@ final class VideoDownloader {
         throw lastError == null ? new IOException("图片下载失败") : lastError;
     }
 
-    /** 同一 URL 始终映射到同一缓存文件，随机临时名会让断点字节在下一次请求时找不到。 */
+    /**
+     * 同一作品同一 URL 始终映射到同一缓存文件，随机临时名会让断点字节在下一次请求时找不到。
+     *
+     * 文件名 = 类型 + 作品 ID + URL 的 SHA-256 前 16 位。原来只有 URL 的
+     * 32 位 hashCode：不同作品/不同图撞名时，续传会把两个文件拼到一起，
+     * 发布出损坏文件，而且极难排查。
+     */
     private static File resumableTempFile(
             Context context,
             String kind,
+            String aid,
             String url,
             String extension
     ) {
-        return new File(context.getCacheDir(),
-                "douxianren-" + kind + '-' + Integer.toHexString(url.hashCode()) + extension);
+        String safeAid = aid == null ? "" : aid.replaceAll("[^0-9A-Za-z_-]", "");
+        if (safeAid.length() > 24) {
+            safeAid = safeAid.substring(0, 24);
+        }
+        String name = "douxianren-" + kind + '-'
+                + (safeAid.isEmpty() ? "" : safeAid + '-')
+                + sha256Prefix(url) + extension;
+        return new File(context.getCacheDir(), name);
+    }
+
+    private static String sha256Prefix(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest((value == null ? "" : value).getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                hex.append(Character.forDigit((digest[i] >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(digest[i] & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException impossible) {
+            // SHA-256 是平台必备算法；真拿不到就退回旧的弱哈希，总比崩宿主强
+            return Integer.toHexString(value == null ? 0 : value.hashCode());
+        }
+    }
+
+    /** 续传元数据边车文件：记录上次响应的 ETag 与总长，续传时校验是不是同一个文件。 */
+    private static File metaFile(File target) {
+        return new File(target.getParentFile(), target.getName() + ".meta");
+    }
+
+    private static Properties readMeta(File target) {
+        Properties props = new Properties();
+        File meta = metaFile(target);
+        if (meta.isFile()) {
+            try (InputStream in = new FileInputStream(meta)) {
+                props.load(in);
+            } catch (Throwable ignored) {
+                // 元数据坏了就当没有，续传校验会退回 Content-Range 一项
+            }
+        }
+        return props;
+    }
+
+    private static void writeMeta(File target, String etag, long total) {
+        try {
+            Properties props = new Properties();
+            if (etag != null && !etag.isEmpty()) {
+                props.setProperty("etag", etag);
+            }
+            if (total > 0L) {
+                props.setProperty("total", String.valueOf(total));
+            }
+            try (OutputStream out = new FileOutputStream(metaFile(target))) {
+                props.store(out, "resume meta");
+            }
+        } catch (Throwable ignored) {
+            // 写不进去只是少一层校验，不能因此让下载失败
+        }
+    }
+
+    /** 删续传 temp 时连元数据一起删，免得下次拿旧 ETag 校验新文件。 */
+    private static void deleteResumable(File target) {
+        if (target == null) {
+            return;
+        }
+        if (target.exists() && !target.delete()) {
+            Log.w(DouyinModule.TAG, "could not delete temporary file " + target.getName());
+        }
+        File meta = metaFile(target);
+        if (meta.exists() && !meta.delete()) {
+            Log.w(DouyinModule.TAG, "could not delete resume meta " + meta.getName());
+        }
     }
 
     /**
-     * 打开支持续传的响应。200 覆盖、206 追加、已有文件收到 416 时删除并只重试一次普通请求。
+     * 清理过期半成品（每小时最多扫一次）。
+     *
+     * 失败的 temp 原来只留不删：签名 URL 每次刷新哈希都变，孤儿文件在
+     * 抖音 cache 里只涨不消。超过 TTL 的一律删 —— 正在下载的文件
+     * 修改时间是新的，不会误伤。
+     */
+    private static void cleanupStaleTemps(Context context) {
+        long now = System.currentTimeMillis();
+        if (now - lastTempCleanupAt < 3600_000L) {
+            return;
+        }
+        lastTempCleanupAt = now;
+        try {
+            File[] files = context.getCacheDir().listFiles();
+            if (files == null) {
+                return;
+            }
+            int deleted = 0;
+            for (File file : files) {
+                if (file.isFile()
+                        && file.getName().startsWith("douxianren-")
+                        && now - file.lastModified() > TEMP_TTL_MS
+                        && file.delete()) {
+                    deleted++;
+                }
+            }
+            if (deleted > 0) {
+                Log.i(DouyinModule.TAG, "清理过期下载临时文件 " + deleted + " 个");
+            }
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "清理过期临时文件失败", error);
+        }
+    }
+
+    /**
+     * 打开支持续传的响应。200 覆盖、206 追加。
+     *
+     * 续传前校验「是不是同一个文件」：带 If-Range（ETag）发请求，206 时再核对
+     * Content-Range 的起始偏移与总长、ETag 是否与上次一致。任何一项对不上
+     * （CDN 换了编码变体、签名 URL 指向了新文件）就删半成品从头下，
+     * 绝不把两个不同文件拼到一起。已有文件收到 416 同样清理后重试一次。
      */
     private static ResumableDownload openResumableDownload(
             String url,
@@ -1273,39 +1456,106 @@ final class VideoDownloader {
             boolean appAgent,
             String accept
     ) throws IOException {
-        long offset = target.isFile() ? target.length() : 0L;
-        HttpURLConnection connection = null;
-        try {
-            connection = openConnection(url, appAgent);
-            if (accept != null) connection.setRequestProperty("Accept", accept);
-            if (offset > 0L) {
-                connection.setRequestProperty("Range", "bytes=" + offset + '-');
-            }
-            int status = connection.getResponseCode();
-            if (status == 416 && offset > 0L) {
-                // 本地长度可能已等于完整文件，也可能是旧坏块；不能直接追加，清掉后从头下。
-                connection.disconnect();
-                if (target.exists() && !target.delete()) {
-                    throw new IOException("HTTP 416，且无法清理旧缓存");
-                }
-                offset = 0L;
+        for (int restart = 0; restart <= 1; restart++) {
+            long offset = target.isFile() ? target.length() : 0L;
+            Properties meta = offset > 0L ? readMeta(target) : new Properties();
+            String savedEtag = meta.getProperty("etag", "");
+            long savedTotal = parseLongOr(meta.getProperty("total"), 0L);
+            HttpURLConnection connection = null;
+            try {
                 connection = openConnection(url, appAgent);
                 if (accept != null) connection.setRequestProperty("Accept", accept);
-                status = connection.getResponseCode();
-            }
-            boolean append = offset > 0L && status == HttpURLConnection.HTTP_PARTIAL;
-            if (append) {
-                String contentRange = connection.getHeaderField("Content-Range");
-                String expectedPrefix = "bytes " + offset + '-';
-                if (contentRange == null || !contentRange.trim().startsWith(expectedPrefix)) {
-                    throw new IOException("Content-Range 起始位置不匹配：" + contentRange);
+                if (offset > 0L) {
+                    connection.setRequestProperty("Range", "bytes=" + offset + '-');
+                    if (!savedEtag.isEmpty()) {
+                        // 文件变了服务器应回 200 全量，而不是 206 拼错文件
+                        connection.setRequestProperty("If-Range", savedEtag);
+                    }
                 }
+                int status = connection.getResponseCode();
+                if (status == 416 && offset > 0L) {
+                    // 本地长度可能已等于完整文件，也可能是旧坏块；不能直接追加，清掉后从头下。
+                    connection.disconnect();
+                    deleteResumable(target);
+                    continue;
+                }
+                boolean append = offset > 0L && status == HttpURLConnection.HTTP_PARTIAL;
+                long rangeTotal = -1L;
+                if (append) {
+                    String contentRange = connection.getHeaderField("Content-Range");
+                    long[] parsed = parseContentRange(contentRange);
+                    if (parsed == null || parsed[0] != offset) {
+                        connection.disconnect();
+                        if (restart == 0) {
+                            Log.w(DouyinModule.TAG,
+                                    "Content-Range 起始位置不匹配，删半成品重下：" + contentRange);
+                            deleteResumable(target);
+                            continue;
+                        }
+                        throw new IOException("Content-Range 起始位置不匹配：" + contentRange);
+                    }
+                    rangeTotal = parsed[1];
+                    String etag = connection.getHeaderField("ETag");
+                    boolean etagMismatch = !savedEtag.isEmpty()
+                            && etag != null && !etag.isEmpty()
+                            && !savedEtag.equals(etag);
+                    boolean totalMismatch = savedTotal > 0L
+                            && rangeTotal > 0L && rangeTotal != savedTotal;
+                    if (etagMismatch || totalMismatch) {
+                        connection.disconnect();
+                        if (restart == 0) {
+                            Log.w(DouyinModule.TAG, "续传文件已变化（etag/total 不符），删半成品重下");
+                            deleteResumable(target);
+                            continue;
+                        }
+                        throw new IOException("续传文件已变化");
+                    }
+                }
+                // 记录本次响应的 ETag/总长，供下次续传校验（写失败不影响下载）
+                long total = append && rangeTotal > 0L
+                        ? rangeTotal
+                        : (append ? savedTotal : connection.getContentLengthLong());
+                writeMeta(target, connection.getHeaderField("ETag"), total);
+                return new ResumableDownload(connection, status, append ? offset : 0L, append);
+            } catch (IOException | RuntimeException error) {
+                // helper 内部失败时调用方还拿不到 connection，必须在这里完成异常清理。
+                if (connection != null) connection.disconnect();
+                throw error;
             }
-            return new ResumableDownload(connection, status, offset, append);
-        } catch (IOException | RuntimeException error) {
-            // helper 内部失败时调用方还拿不到 connection，必须在这里完成异常清理。
-            if (connection != null) connection.disconnect();
-            throw error;
+        }
+        throw new IOException("续传重试后仍失败");
+    }
+
+    /** 解析 "bytes start-end/total"，total 未知（*）时为 -1；格式不对返回 null。 */
+    private static long[] parseContentRange(String contentRange) {
+        if (contentRange == null) {
+            return null;
+        }
+        try {
+            String value = contentRange.trim();
+            if (!value.startsWith("bytes ")) {
+                return null;
+            }
+            value = value.substring("bytes ".length());
+            int dash = value.indexOf('-');
+            int slash = value.indexOf('/');
+            if (dash <= 0 || slash <= dash) {
+                return null;
+            }
+            long start = Long.parseLong(value.substring(0, dash).trim());
+            String totalText = value.substring(slash + 1).trim();
+            long total = "*".equals(totalText) ? -1L : Long.parseLong(totalText);
+            return new long[]{start, total};
+        } catch (RuntimeException error) {
+            return null;
+        }
+    }
+
+    private static long parseLongOr(String value, long fallback) {
+        try {
+            return value == null ? fallback : Long.parseLong(value.trim());
+        } catch (RuntimeException error) {
+            return fallback;
         }
     }
 
@@ -1483,6 +1733,38 @@ final class VideoDownloader {
     private static String appUserAgent() {
         String agent = System.getProperty("http.agent");
         return agent == null || agent.isBlank() ? BROWSER_USER_AGENT : agent;
+    }
+
+    /**
+     * 带大小/总时长上限的拷贝（网络下载专用）。
+     *
+     * @param maxBytes   本次流最多写多少字节，超限抛 {@link SizeLimitException}
+     * @param deadlineMs 总时长上限，0 表示不限；慢速滴流靠它兜底
+     *                   （单次 read 有 30 秒超时，但一滴一滴能拖几小时）
+     */
+    private static long copyLimited(InputStream input, OutputStream output,
+                                    long maxBytes, long deadlineMs) throws IOException {
+        if (maxBytes <= 0L) {
+            throw new SizeLimitException("文件超过大小上限");
+        }
+        byte[] buffer = new byte[64 * 1024];
+        long total = 0L;
+        long startedAt = System.currentTimeMillis();
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            ensureEnabled();
+            total += read;
+            if (total > maxBytes) {
+                throw new SizeLimitException("文件超过大小上限 " + (maxBytes / 1024 / 1024) + "MB");
+            }
+            if (deadlineMs > 0L
+                    && System.currentTimeMillis() - startedAt > deadlineMs) {
+                throw new IOException("下载超时（超过 " + (deadlineMs / 60_000L) + " 分钟）");
+            }
+            output.write(buffer, 0, read);
+        }
+        output.flush();
+        return total;
     }
 
     private static long copy(InputStream input, OutputStream output) throws IOException {

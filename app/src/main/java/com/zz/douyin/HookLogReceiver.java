@@ -11,8 +11,12 @@ import com.knightlsy.douyin.data.LogStore;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 接收 hook 在抖音进程里发的日志批次，写进统一的日志仓库（来源 HOOK）。
@@ -39,7 +43,16 @@ public final class HookLogReceiver extends BroadcastReceiver {
 
     private static final String TAG = "HookLog";
 
-    private static final ExecutorService WRITER = Executors.newSingleThreadExecutor();
+    /** 有界队列：广播可被伪造，洪泛时丢弃并计数，不许把内存打爆。 */
+    private static final ExecutorService WRITER = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(256));
+    private static final AtomicLong DROPPED = new AtomicLong();
+
+    /** 入库上限：正常一批 ≤10 条、单条 ≤500 字（HookLog 侧已限流截断）。 */
+    private static final int MAX_BATCH_CHARS = 256 * 1024;
+    private static final int MAX_BATCH_ITEMS = 200;
+    private static final int MAX_MSG_CHARS = 2_000;
+    private static final int MAX_TAG_CHARS = 64;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -51,7 +64,7 @@ public final class HookLogReceiver extends BroadcastReceiver {
             return;
         }
         final String batch = intent.getStringExtra(HookLog.EXTRA_BATCH);
-        if (batch == null || batch.isEmpty()) {
+        if (batch == null || batch.isEmpty() || batch.length() > MAX_BATCH_CHARS) {
             return;
         }
         /* 这里不再按开关丢弃。
@@ -73,6 +86,12 @@ public final class HookLogReceiver extends BroadcastReceiver {
                     pending.finish();
                 }
             });
+        } catch (RejectedExecutionException full) {
+            pending.finish();
+            long dropped = DROPPED.incrementAndGet();
+            if (dropped % 100 == 1) {
+                Log.w(TAG, "hook 日志入库队列已满，累计丢弃 " + dropped + " 批");
+            }
         } catch (Throwable error) {
             pending.finish();
             Log.w(TAG, "无法排入 hook 日志入库队列", error);
@@ -89,15 +108,16 @@ public final class HookLogReceiver extends BroadcastReceiver {
             Log.w(TAG, "hook 日志批次解析失败: " + error);
             return;
         }
-        for (int i = 0; i < array.length(); i++) {
+        int count = Math.min(array.length(), MAX_BATCH_ITEMS);
+        for (int i = 0; i < count; i++) {
             JSONObject object = array.optJSONObject(i);
             if (object == null) {
                 continue;
             }
             String level = object.optString("l", "I");
             char levelChar = level.isEmpty() ? 'I' : level.charAt(0);
-            String tag = object.optString("t", "hook");
-            String msg = object.optString("m", "");
+            String tag = clip(object.optString("t", "hook"), MAX_TAG_CHARS);
+            String msg = clip(object.optString("m", ""), MAX_MSG_CHARS);
             if (tag.isEmpty()) {
                 tag = "hook";
             }
@@ -114,6 +134,13 @@ public final class HookLogReceiver extends BroadcastReceiver {
                 LogStore.logFromHook(levelChar, tag, msg);
             }
         }
+    }
+
+    private static String clip(String value, int max) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= max ? value : value.substring(0, max);
     }
 
     /**

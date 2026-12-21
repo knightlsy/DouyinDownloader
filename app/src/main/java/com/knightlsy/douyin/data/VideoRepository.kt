@@ -2,16 +2,20 @@ package com.knightlsy.douyin.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -59,6 +63,30 @@ class VideoRepository {
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
         .build()
+
+    /**
+     * 阻塞式 OkHttp execute 的取消桥。
+     *
+     * execute() 阻塞在 IO 线程上读 socket，协程取消对它毫无作用 ——
+     * 原来点「取消」后下载照常跑完，再把 CANCELLED 覆盖成 COMPLETED。
+     * 这里把协程取消接到 Call.cancel()：socket 被关，阻塞读立刻抛
+     * IOException，再由各 catch 里的 ensureActive() 还原成 CancellationException。
+     */
+    private suspend fun <T> executeCancellable(call: okhttp3.Call, block: suspend (okhttp3.Response) -> T): T {
+        val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) call.cancel()
+        }
+        try {
+            val response = call.execute()
+            try {
+                return block(response)
+            } finally {
+                response.close()
+            }
+        } finally {
+            handle?.dispose()
+        }
+    }
 
     private val baseHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Xiaomi 14 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
@@ -110,6 +138,8 @@ class VideoRepository {
                 }
                 ck
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "ttwid fetch failed", e)
             null
@@ -162,6 +192,8 @@ class VideoRepository {
             }
             Log.d(TAG, "No ID found in: $processedUrl")
             null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Extract video ID failed", e)
             null
@@ -317,6 +349,8 @@ class VideoRepository {
 
                     Log.d(TAG, "No parseable data in this page")
                     ParseDiag.log("HTML无可解析数据(${html.length}B)")
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed: $sharePageUrl - ${e.message}")
                     ParseDiag.log("HTML异常: ${e.message?.take(40)}")
@@ -346,6 +380,8 @@ class VideoRepository {
                 Log.w(TAG, "WebView parse returned null")
                 ParseDiag.log("WebView返回空(超时/未命中接口)")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "WebView fallback failed: ${e.message}")
             ParseDiag.log("WebView异常: ${e.message?.take(40)}")
@@ -374,6 +410,9 @@ class VideoRepository {
                         try {
                             val r = downloadVideoWithRetry(context, u, "Douyin_Video_${contentInfo.id}", onProgress)
                             if (r != null) { saved = r; break }
+                        } catch (e: CancellationException) {
+                            // 取消不是「这一档失败」：不能降级重试，更不能吞掉
+                            throw e
                         } catch (e: Exception) { lastErr = e.message }
                         if (i < candidates.size - 1) {
                             Log.w(TAG, "清晰度降级: ${u.take(60)} 失败，尝试下一档")
@@ -384,10 +423,24 @@ class VideoRepository {
                     else DownloadResult(false, error = lastErr ?: "下载视频失败")
                 }
                 is ContentInfo.ImageCollection -> {
-                    val r = downloadImages(context, contentInfo.imageUrls, "Douyin_${contentInfo.id}", contentInfo.animatedUrls, onProgress, onFileSaved)
-                    DownloadResult(r.isNotEmpty(), r, if (r.isEmpty()) "下载图片失败" else null)
+                    val (r, failed) = downloadImages(context, contentInfo.imageUrls, "Douyin_${contentInfo.id}", contentInfo.animatedUrls, onProgress, onFileSaved)
+                    // 部分失败不能报全成功：20 张只下到 1 张时旧代码 success=true，
+                    // 界面显示完成、计成功数，用户根本不知道丢了图。
+                    // 全失败=失败；部分成功=success 但 error 带明丢了几张，
+                    // 上层据此在任务卡上提示（DownloadStatus 无部分成功档，不新增枚举）。
+                    when {
+                        r.isEmpty() -> DownloadResult(false, r, "下载图片失败")
+                        failed > 0 -> DownloadResult(
+                            true, r,
+                            "部分图片下载失败：成功 ${r.size} 张，失败 $failed 张（共 ${contentInfo.imageUrls.size} 张）"
+                        )
+                        else -> DownloadResult(true, r)
+                    }
                 }
             }
+        } catch (e: CancellationException) {
+            // 取消必须上抛：吞掉会让上层把 CANCELLED 覆盖成 FAILED/COMPLETED
+            throw e
         } catch (e: Exception) { DownloadResult(false, error = e.message) }
     }
 
@@ -403,16 +456,22 @@ class VideoRepository {
                     // 不带这个头时服务端实际回 webp，会让 Motion Photo 合成被跳过（实况变静图）。
                     addHeader("Accept", "image/jpeg,image/*;q=0.9,*/*;q=0.8")
                 }.build()
-                val result = client.newCall(request).execute().use { response ->
+                val job = currentCoroutineContext()[Job]
+                val result = executeCancellable(client.newCall(request)) { response ->
                     if (!response.isSuccessful) {
                         lastError = java.io.IOException("HTTP ${response.code}")
-                        return@use null
+                        return@executeCancellable null
                     }
-                    val body = response.body ?: return@use null
-                    saveVideoFile(context, body.byteStream(), body.contentLength(), fileName, onProgress)
+                    val body = response.body ?: return@executeCancellable null
+                    saveVideoFile(context, body.byteStream(), body.contentLength(), fileName, onProgress, job)
                 }
                 if (result != null) return result
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                // Call.cancel() 让阻塞读抛的是 IOException，不是 CancellationException；
+                // 已取消时 ensureActive 在这里把它还原成取消，阻止无谓重试
+                currentCoroutineContext().ensureActive()
                 lastError = e
                 if (attempt < MAX_RETRY - 1) delay(RETRY_DELAY * (attempt + 1))
             }
@@ -420,7 +479,7 @@ class VideoRepository {
         throw lastError ?: Exception("Download failed")
     }
 
-    private fun saveVideoFile(context: Context, inputStream: InputStream, contentLength: Long, fileName: String, onProgress: (Float) -> Unit): String? {
+    private fun saveVideoFile(context: Context, inputStream: InputStream, contentLength: Long, fileName: String, onProgress: (Float) -> Unit, job: Job? = null): String? {
         val fullFileName = "${fileName}_${System.currentTimeMillis()}.mp4"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cv = ContentValues().apply {
@@ -431,8 +490,13 @@ class VideoRepository {
             }
             val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
             try {
-                context.contentResolver.openFileDescriptor(uri, "w")?.use { pfd ->
-                    FileOutputStream(pfd.fileDescriptor).use { writeWithProgress(inputStream, it, contentLength, onProgress) }
+                // openFileDescriptor 返回 null 时旧代码 ?.use 直接跳过写入，
+                // 随后照样 IS_PENDING=0 报成功，相册里留一个 0 字节文件。
+                // null 必须判失败，走 catch 把空条目删掉。
+                val pfd = context.contentResolver.openFileDescriptor(uri, "w")
+                    ?: throw IOException("openFileDescriptor 返回 null: $uri")
+                pfd.use {
+                    FileOutputStream(it.fileDescriptor).use { out -> writeWithProgress(inputStream, out, contentLength, onProgress, job) }
                 }
                 cv.clear(); cv.put(MediaStore.Video.Media.IS_PENDING, 0)
                 context.contentResolver.update(uri, cv, null, null)
@@ -450,23 +514,28 @@ class VideoRepository {
             var written = false
             try {
                 FileOutputStream(file).use {
-                    writeWithProgress(inputStream, it, contentLength, onProgress)
+                    writeWithProgress(inputStream, it, contentLength, onProgress, job)
                 }
                 written = true
             } finally {
                 if (!written) file.delete()
             }
+            // legacy 直写公共目录不经 MediaStore，不扫描相册就看不到这个文件
+            MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf("video/mp4"), null)
             return file.absolutePath
         }
     }
 
-    private fun writeWithProgress(inputStream: InputStream, outputStream: OutputStream, totalSize: Long, onProgress: (Float) -> Unit) {
+    private fun writeWithProgress(inputStream: InputStream, outputStream: OutputStream, totalSize: Long, onProgress: (Float) -> Unit, job: Job? = null) {
         val buffer = ByteArray(BUFFER_SIZE)
         var totalRead = 0L
         var lastPct = -1
         var lastEmitMs = 0L
         var bytesRead: Int
         while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+            // 每块查一次取消：阻塞读靠 Call.cancel() 打断，但读已返回的
+            // 这一块仍会落盘；没有这行，取消后还会把剩余缓冲写完才停。
+            job?.ensureActive()
             outputStream.write(buffer, 0, bytesRead)
             totalRead += bytesRead
             if (totalSize > 0) {
@@ -482,19 +551,32 @@ class VideoRepository {
                 }
             }
         }
+        // 完整性校验：固定长度响应提前断流时 OkHttp 会抛异常，但 chunked
+        // 响应（contentLength=-1 以外）被截断可能静默结束。声明了长度就必须
+        // 对得上，对不上判失败，由上层删半成品（MediaStore 条目/legacy 文件）。
+        if (totalSize > 0 && totalRead != totalSize) {
+            throw IOException("下载不完整: 期望 $totalSize 字节，实际 $totalRead 字节")
+        }
         outputStream.flush(); onProgress(1f)
     }
 
     /**
      * 批量下载图集。animatedUrls 与 imageUrls 一一对应：非 null 表示该图是实况图(Live Photo)，
      * 同时下载其动态视频版本（MP4，存 Movies/Douyin），小米等支持动态照片的相册可辨识。
+     *
+     * 返回 (成功落盘的路径, 失败张数)。失败必须计数并记日志 ——
+     * 旧实现单张失败被 catch 吞成 null，上层只看成功列表非空就报全成功。
      */
     private suspend fun downloadImages(
         context: Context, imageUrls: List<String>, baseName: String,
         animatedUrls: List<String?> = List(imageUrls.size) { null },
         onProgress: (Float) -> Unit, onFileSaved: (String) -> Unit
-    ): List<String> = coroutineScope {
+    ): Pair<List<String>, Int> = coroutineScope {
         val results = mutableListOf<String>()
+        val failedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        // 进度按「已完成张数」上报，不按下标：并发完成顺序乱序时
+        // 按下标 (index+1)/size 上报会让进度条来回倒退。
+        val doneCount = java.util.concurrent.atomic.AtomicInteger(0)
         // ttwid 下载前统一取一次，避免每张图重复请求
         val ttwid = fetchTtwid()
         imageUrls.mapIndexed { index, url ->
@@ -503,16 +585,29 @@ class VideoRepository {
                     try {
                         val liveUrl = animatedUrls.getOrNull(index)
                         val r = downloadSingleImage(context, url, "${baseName}_${index + 1}", ttwid, liveUrl)
-                        r?.let { synchronized(results) { results.add(it) }; onFileSaved(it) }
-                        onProgress((index + 1).toFloat() / imageUrls.size); r
+                        if (r != null) {
+                            synchronized(results) { results.add(r) }; onFileSaved(r)
+                        } else {
+                            failedCount.incrementAndGet()
+                            Log.w(TAG, "图集第 ${index + 1}/${imageUrls.size} 张保存失败（无路径返回）")
+                            LogStore.w("dl", "图集第 ${index + 1} 张下载失败")
+                        }
+                        r
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        failedCount.incrementAndGet()
+                        Log.w(TAG, "图集第 ${index + 1}/${imageUrls.size} 张下载失败: ${e.message}")
+                        LogStore.w("dl", "图集第 ${index + 1} 张下载失败: ${e.message?.take(60)}")
                         null
+                    } finally {
+                        if (imageUrls.isNotEmpty()) {
+                            onProgress(doneCount.incrementAndGet().toFloat() / imageUrls.size)
+                        }
                     }
                 }
             }
-        }.awaitAll(); results.toList()
+        }.awaitAll(); results.toList() to failedCount.get()
     }
 
     /**
@@ -533,7 +628,8 @@ class VideoRepository {
                     // 不带这个头时服务端实际回 webp，会让 Motion Photo 合成被跳过（实况变静图）。
                     addHeader("Accept", "image/jpeg,image/*;q=0.9,*/*;q=0.8")
                 }.build()
-                return client.newCall(request).execute().use { response ->
+                // body.bytes() 是阻塞全量读，同样要接取消桥（见 executeCancellable）
+                return executeCancellable(client.newCall(request)) { response ->
                     // 非 2xx 必须抛异常走重试。原来这里直接 return null 是**非局部返回**，
                     // 整个函数立刻退出、外层 repeat(MAX_RETRY) 完全没机会重试——
                     // CDN 限流回 403/429 时那张图会静默消失，上层还报「下载完成」。
@@ -558,14 +654,16 @@ class VideoRepository {
                                 baseHeaders.forEach { (k, v) -> addHeader(k, v) }
                                 ttwid?.let { addHeader("Cookie", it) }
                             }.build()
-                            val mp4Bytes = client.newCall(liveReq).execute().use { resp ->
+                            val mp4Bytes = executeCancellable(client.newCall(liveReq)) { resp ->
                                 if (!resp.isSuccessful) null else resp.body?.bytes()
                             }
                             if (mp4Bytes != null && mp4Bytes.size > 1024) {
                                 val motionBytes = MotionPhotoMuxer.mux(imageBytes, mp4Bytes)
                                 Log.d(TAG, "Motion Photo 合成: img=${imageBytes.size}B mp4=${mp4Bytes.size}B")
-                                return saveImageBytes(context, motionBytes, "${fileName}_live", "jpg")
+                                return@executeCancellable saveImageBytes(context, motionBytes, "${fileName}_live", "jpg")
                             }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Log.w(TAG, "Motion Photo 合成失败, 退回静图: ${e.message}")
                         }
@@ -576,6 +674,8 @@ class VideoRepository {
                 // 取消不是失败：直接上抛，让上层维持 CANCELLED 状态
                 throw e
             } catch (e: Exception) {
+                // Call.cancel() 抛的是 IOException；已取消则还原成取消，不重试
+                currentCoroutineContext().ensureActive()
                 lastError = e
                 if (attempt < MAX_RETRY - 1) delay(RETRY_DELAY)
             }
@@ -598,7 +698,10 @@ class VideoRepository {
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
             try {
-                context.contentResolver.openFileDescriptor(uri, "w")?.use { pfd -> FileOutputStream(pfd.fileDescriptor).use { inputStream.copyTo(it, BUFFER_SIZE) } }
+                // 同 saveVideoFile：pfd 为 null 必须判失败并删空条目，不能报成功
+                val pfd = context.contentResolver.openFileDescriptor(uri, "w")
+                    ?: throw IOException("openFileDescriptor 返回 null: $uri")
+                pfd.use { FileOutputStream(it.fileDescriptor).use { out -> inputStream.copyTo(out, BUFFER_SIZE) } }
                 cv.clear(); cv.put(MediaStore.Images.Media.IS_PENDING, 0); context.contentResolver.update(uri, cv, null, null)
                 return uri.toString()
             } catch (e: Exception) {
@@ -616,6 +719,8 @@ class VideoRepository {
             } finally {
                 if (!written) file.delete()
             }
+            // legacy 直写公共目录不经 MediaStore，不扫描相册就看不到这个文件
+            MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)
             return file.absolutePath
         }
     }
