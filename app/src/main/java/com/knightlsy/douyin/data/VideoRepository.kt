@@ -16,7 +16,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.invokeOnCancellation
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -74,7 +73,9 @@ class VideoRepository {
      * IOException，再由各 catch 里的 ensureActive() 还原成 CancellationException。
      */
     private suspend fun <T> executeCancellable(call: okhttp3.Call, block: suspend (okhttp3.Response) -> T): T {
-        val handle = currentCoroutineContext()[Job]?.invokeOnCancellation { call.cancel() }
+        val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) call.cancel()
+        }
         try {
             val response = call.execute()
             try {
