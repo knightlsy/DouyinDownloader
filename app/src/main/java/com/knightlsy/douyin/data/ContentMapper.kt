@@ -13,12 +13,16 @@ import android.util.Log
 private const val TAG = "VideoRepo"
 
 internal fun ItemObj.toContentInfo(): ContentInfo? {
-    val authorName = this.author?.nickname ?: "未知"
-    val title = this.desc.ifEmpty { "未命名" }
+    // Gson 显式 null 会绕过 DTO 的非空声明（见 DouyinModels 注释）：
+    // 这里所有 String/List 都按可空消费，字段被风控剥空时降级不整单失败。
+    val authorName = this.author?.nickname?.takeIf { it.isNotEmpty() } ?: "未知"
+    val title = this.desc.orEmpty().ifEmpty { "未命名" }
+    val awemeId = this.aweme_id.orEmpty()
 
-    val videoUrl = this.video?.play_addr?.url_list?.firstOrNull()
-        ?: this.video?.download_addr?.url_list?.firstOrNull()
-    val cover = this.video?.cover?.url_list?.firstOrNull() ?: ""
+    // url_list 本身或元素都可能是 null，挑第一个非空地址而不是盲取 [0]
+    val videoUrl = this.video?.play_addr?.url_list?.firstOrNull { !it.isNullOrEmpty() }
+        ?: this.video?.download_addr?.url_list?.firstOrNull { !it.isNullOrEmpty() }
+    val cover = this.video?.cover?.url_list?.firstOrNull { !it.isNullOrEmpty() } ?: ""
     val duration = this.video?.duration ?: 0
 
     if (!this.images.isNullOrEmpty()) {
@@ -39,7 +43,7 @@ internal fun ItemObj.toContentInfo(): ContentInfo? {
         // 某张图被风控剥空时两个列表长度不一致，实况视频会错位挂到别的静图上。
         val imageUrls = mutableListOf<String>()
         val animatedUrls = mutableListOf<String?>()
-        for (img in this.images) {
+        for (img in this.images.filterNotNull()) {
             val best = pickBestImageUrl(img.url_list) ?: pickBestImageUrl(img.download_url_list)
             if (best.isNullOrEmpty()) continue // 这张图没有可用地址：静态图和实况视频两边都跳过
             imageUrls.add(best)
@@ -60,7 +64,7 @@ internal fun ItemObj.toContentInfo(): ContentInfo? {
             // download_addr 仅作兜底：play_addr 为空时才用，用前尽量去掉 watermark 参数。
             val liveCount = animatedUrls.count { it != null }
             if (liveCount > 0) Log.d(TAG, "ImageCollection: ${imageUrls.size} images, live=$liveCount (play_addr/无水印优先)")
-            return ContentInfo.ImageCollection(this.aweme_id, title, authorName, imageUrls.first(), imageUrls, this.create_time, animatedUrls)
+            return ContentInfo.ImageCollection(awemeId, title, authorName, imageUrls.first(), imageUrls, this.create_time, animatedUrls)
         }
     }
 
@@ -71,7 +75,7 @@ internal fun ItemObj.toContentInfo(): ContentInfo? {
         val best = VideoQuality.rewrite(videoUrl, VideoQuality.LADDER.first())
         val candidates = VideoQuality.candidates(videoUrl).ifEmpty { listOf(best) }
         Log.d(TAG, "清晰度候选: ${candidates.size} 档, 最高 ${VideoQuality.BEST_LABEL}")
-        return ContentInfo.Video(this.aweme_id, title, authorName, cover, best, duration, this.create_time,
+        return ContentInfo.Video(awemeId, title, authorName, cover, best, duration, this.create_time,
             diggCount = this.statistics?.digg_count ?: 0,
             commentCount = this.statistics?.comment_count ?: 0,
             shareCount = this.statistics?.share_count ?: 0,
@@ -102,8 +106,8 @@ internal fun ItemObj.toContentInfo(): ContentInfo? {
  * 因此顺序是：play_addr[0] → download_addr 里能去水印的那条 → download_addr[0] 兜底。
  */
 internal fun pickLiveVideoUrl(v: ImageVideoObj): String? {
-    v.play_addr?.url_list?.firstOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
-    val dl = v.download_addr?.url_list?.filter { it.isNotEmpty() }.orEmpty()
+    v.play_addr?.url_list?.firstOrNull { !it.isNullOrEmpty() }?.let { return it }
+    val dl = v.download_addr?.url_list?.filterNotNull()?.filter { it.isNotEmpty() }.orEmpty()
     dl.firstOrNull { it.contains("/aweme/v1/play/") }?.let { return stripWatermarkParam(it) }
     return dl.firstOrNull()
 }
@@ -144,9 +148,9 @@ internal fun stripWatermarkParam(url: String): String {
  * 暗部与细纹理损失更明显; 且 jpg 主图才能合成 Motion Photo(实况图)。
  * 因此优先 jpeg/jpg, 其次 png(无损), 都没有才回退第一个可用地址。
  */
-internal fun pickBestImageUrl(urls: List<String>): String? {
-    if (urls.isEmpty()) return null
-    val usable = urls.filter { it.isNotEmpty() }
+internal fun pickBestImageUrl(urls: List<String>?): String? {
+    // urls 本身和元素都可能被 Gson 塞成 null（显式 null 绕过非空声明）
+    val usable = urls?.filterNotNull()?.filter { it.isNotEmpty() }.orEmpty()
     if (usable.isEmpty()) return null
     fun pathOf(u: String) = u.substringBefore('?').lowercase()
     return usable.firstOrNull { pathOf(it).endsWith(".jpeg") || pathOf(it).endsWith(".jpg") }

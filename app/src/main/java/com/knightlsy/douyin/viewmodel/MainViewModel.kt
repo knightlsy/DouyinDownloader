@@ -1,13 +1,17 @@
 package com.knightlsy.douyin.viewmodel
 
 import com.knightlsy.douyin.data.WallpaperTint
+import android.Manifest
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.knightlsy.douyin.data.AppDatabase
@@ -41,6 +45,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -100,6 +105,14 @@ class MainViewModel @JvmOverloads constructor(
 
     /** 解析任务的句柄。没有它就无法中断正在跑的解析 —— 网络卡住时用户只能杀 App。 */
     private var parseJob: Job? = null
+
+    /**
+     * 解析代次。连点两次解析时，旧 job 被 cancel 后它的 catch/结果仍可能
+     * 后到：旧的 CancellationException 把新任务刚置的 isLoading=true 打回
+     * false（界面闪退加载态），旧的成功结果覆盖新结果。
+     * 每次 parseAndPreview/cancelParse 递增代次，旧代次一律不许写 UI 状态。
+     */
+    @Volatile private var parseGeneration = 0
 
     private companion object {
         /** 解析超时：超过这个时间基本可判定网络或链接有问题，不该让用户干等。 */
@@ -229,6 +242,28 @@ class MainViewModel @JvmOverloads constructor(
         _uiState.value = _uiState.value.copy(inputUrl = url, error = null)
     }
 
+    /**
+     * 「分享到抖音下载器」的文本入口（MainActivity 转发 EXTRA_TEXT）。
+     * 与剪贴板粘贴同款处理：抽链接 → 填输入框 → 直接解析。
+     * 分享文案里抽不到链接时明确报错，不要静默无反应。
+     */
+    fun onSharedText(text: String) {
+        val url = extractUrl(text)
+        if (url != null) {
+            _uiState.update { it.copy(inputUrl = url, error = null) }
+            parseAndPreview()
+        } else {
+            _uiState.update { it.copy(error = "分享内容里没有识别到抖音链接") }
+        }
+    }
+
+    /** API 26-28 存储权限被拒时的明确提示（申请在 MainActivity）。 */
+    fun onLegacyStoragePermissionDenied() {
+        _uiState.update {
+            it.copy(error = "没有存储权限，下载的文件无法保存到相册。请在系统设置里允许「存储」权限后再试")
+        }
+    }
+
     fun pasteFromClipboard() {
         val ctx = getApplication<Application>()
         val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -280,8 +315,10 @@ class MainViewModel @JvmOverloads constructor(
             return
         }
         LogStore.i("parse", "开始解析: ${url.take(120)}")
-        // 上一次还没结束就先掐掉：否则两次解析并行跑，state 会互相覆盖
+        // 上一次还没结束就先掐掉：否则两次解析并行跑，state 会互相覆盖。
+        // 代次同步递增：旧 job 即使后到也不许再写 UI 状态（见 parseGeneration）。
         parseJob?.cancel()
+        val generation = ++parseGeneration
         parseJob = viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true, error = null, contentInfo = null, contentType = null)
 
@@ -303,7 +340,9 @@ class MainViewModel @JvmOverloads constructor(
                     if (check != null && check.hasUpdate) {
                         LogStore.i("update", "发现新版本 ${check.version}，先更新再继续")
                         DailyUpdateGate.publish(check)
-                        _uiState.value = _uiState.value.copy(isLoading = false)
+                        if (generation == parseGeneration) {
+                            _uiState.value = _uiState.value.copy(isLoading = false)
+                        }
                         return@launch
                     }
                     LogStore.i("update", if (check == null) "更新检查没拿到结果，直接解析" else "已是最新版本，直接解析")
@@ -318,6 +357,7 @@ class MainViewModel @JvmOverloads constructor(
 
             try {
                 val contentId = repository.extractVideoId(url)
+                if (generation != parseGeneration) return@launch
                 if (contentId == null) {
                     LogStore.w("parse", "解析失败：链接里识别不出作品 ID（${url.take(80)}）")
                     _uiState.value = _uiState.value.copy(isLoading = false, error = "无法识别链接"); return@launch
@@ -327,6 +367,8 @@ class MainViewModel @JvmOverloads constructor(
                 val contentInfo = withTimeout(PARSE_TIMEOUT_MS) {
                     repository.getContentInfo(getApplication<Application>(), contentId)
                 }
+                // 旧代次的结果不许覆盖新任务（阻塞网络不响应取消，结果可能后到）
+                if (generation != parseGeneration) return@launch
                 if (contentInfo == null) {
                     // 失败时附带诊断信息（各环节耗时/结果），并自动复制到剪贴板，便于直接粘贴反馈
                     val diag = ParseDiag.dump()
@@ -377,23 +419,31 @@ class MainViewModel @JvmOverloads constructor(
                 // 必须排在 CancellationException 之前 —— 它是 CancellationException 的子类
                 ParseDiag.log("解析超时: ${PARSE_TIMEOUT_MS}ms")
                 LogStore.log("parse", "解析超时 ${PARSE_TIMEOUT_MS}ms")
-                _uiState.value = _uiState.value.copy(
-                    isLoading = false,
-                    error = "解析超时（${PARSE_TIMEOUT_MS / 1000} 秒）。可能是网络不通，或视频已失效 —— 换个链接或稍后重试",
-                )
+                if (generation == parseGeneration) {
+                    _uiState.value = _uiState.value.copy(
+                        isLoading = false,
+                        error = "解析超时（${PARSE_TIMEOUT_MS / 1000} 秒）。可能是网络不通，或视频已失效 —— 换个链接或稍后重试",
+                    )
+                }
             } catch (e: CancellationException) {
-                // 用户点了取消：静默复位。这不是失败，不该弹错误
+                // 用户点了取消或被新一次解析取代：静默复位。这不是失败，不该弹错误。
+                // 只有当前代次才许复位 isLoading —— 旧 job 的取消不能把新任务
+                // 刚置的加载态打回去。
                 LogStore.log("parse", "用户取消解析")
-                _uiState.value = _uiState.value.copy(isLoading = false)
+                if (generation == parseGeneration) {
+                    _uiState.value = _uiState.value.copy(isLoading = false)
+                }
                 throw e
             } catch (e: Exception) {
                 // 原始异常留给日志，界面上只说人话
                 ParseDiag.log("解析异常: ${e.message?.take(60)}")
                 LogStore.e("parse", "解析异常: ${e.message?.take(120)}")
-                _uiState.value = _uiState.value.copy(
-                    isLoading = false,
-                    error = humanizeParseError(e.message),
-                )
+                if (generation == parseGeneration) {
+                    _uiState.value = _uiState.value.copy(
+                        isLoading = false,
+                        error = humanizeParseError(e.message),
+                    )
+                }
             }
         }
     }
@@ -406,6 +456,8 @@ class MainViewModel @JvmOverloads constructor(
      */
     fun cancelParse() {
         val wasActive = parseJob?.isActive == true
+        // 代次递增：被取消的 job 后到时不许再写 UI 状态
+        parseGeneration++
         parseJob?.cancel()
         parseJob = null
         _uiState.value = _uiState.value.copy(
@@ -459,6 +511,19 @@ class MainViewModel @JvmOverloads constructor(
     fun downloadFromUrl(url: String) { _uiState.value = _uiState.value.copy(inputUrl = url); parseAndPreview() }
 
     private fun performDownload(taskId: String, contentInfo: ContentInfo, originalUrl: String = "") {
+        // Android 8/9 保存到公共目录需要存储权限。启动时已申请（MainActivity），
+        // 这里再兜底校验：没权限就直接把任务标失败并说清原因，不要让它
+        // 在写文件时 Permission denied 重试 3 次后报一个看不懂的「下载失败」。
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(getApplication<Application>(), Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            val msg = "没有存储权限，文件无法保存到相册。请在系统设置里允许「存储」权限后重试"
+            updateTaskStatus(taskId, DownloadStatus.FAILED, error = msg)
+            _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
+            notificationHelper.showError(taskId, msg)
+            LogStore.e("dl", "未开始：API ${Build.VERSION.SDK_INT} 缺 WRITE_EXTERNAL_STORAGE 权限")
+            return
+        }
         // 下载开始/失败原因是用户报「下不了」时唯一能看的线索，进统一日志
         LogStore.i(
             "dl",
@@ -510,10 +575,18 @@ class MainViewModel @JvmOverloads constructor(
                             }
                         }, onFileSaved = { addDownloadedFile(taskId, it) })
                     if (result.success) {
-                        updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f)
-                        _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, successDownloads = _stats.value.successDownloads + 1)
+                        // 图集部分成功时 result.error 带「成功 X 张，失败 Y 张」：
+                        // 状态仍 COMPLETED（枚举无部分成功档），但 errorMessage
+                        // 必须带上，任务卡和日志都能看出丢了几张，不能报全成功。
+                        val partialNote = result.error
+                        updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f, error = partialNote)
+                        _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, successDownloads = it.successDownloads + 1) }
                         notificationHelper.showCompleted(taskId, contentInfo.title, result.filePaths.size)
-                        LogStore.i("dl", "成功: ${contentInfo.title} (${result.filePaths.size}个文件)")
+                        if (partialNote != null) {
+                            LogStore.w("dl", "部分成功: ${contentInfo.title} → $partialNote")
+                        } else {
+                            LogStore.i("dl", "成功: ${contentInfo.title} (${result.filePaths.size}个文件)")
+                        }
                         val contentType = when (contentInfo) {
                             is ContentInfo.Video -> ContentType.VIDEO
                             is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
@@ -534,7 +607,7 @@ class MainViewModel @JvmOverloads constructor(
                         }
                     } else {
                         updateTaskStatus(taskId, DownloadStatus.FAILED, error = result.error)
-                        _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, failedDownloads = _stats.value.failedDownloads + 1)
+                        _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
                         notificationHelper.showError(taskId, result.error ?: "下载失败")
                         LogStore.e("dl", "失败: ${contentInfo.title} → ${result.error ?: "未知错误"}")
                     }
@@ -545,7 +618,7 @@ class MainViewModel @JvmOverloads constructor(
                     throw e
                 } catch (e: Exception) {
                     updateTaskStatus(taskId, DownloadStatus.FAILED, error = e.message ?: "下载出错")
-                    _stats.value = _stats.value.copy(totalDownloads = _stats.value.totalDownloads + 1, failedDownloads = _stats.value.failedDownloads + 1)
+                    _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
                     notificationHelper.showError(taskId, e.message ?: "下载出错")
                     LogStore.e("dl", "异常: ${contentInfo.title} → ${e.message ?: "未知异常"}")
                 }
@@ -600,13 +673,13 @@ class MainViewModel @JvmOverloads constructor(
 
     fun removeTask(taskId: String) {
         cancelDownload(taskId)
-        _downloadTasks.value = _downloadTasks.value.filter { it.id != taskId }
+        _downloadTasks.update { tasks -> tasks.filter { it.id != taskId } }
         // 持久化记录同步删除（invokeOnCompletion 里的删除依赖 viewModelScope，这里兜底）
         deletePendingTask(taskId)
     }
 
     fun clearCompletedTasks() {
-        _downloadTasks.value = _downloadTasks.value.filter { it.status != DownloadStatus.COMPLETED }
+        _downloadTasks.update { tasks -> tasks.filter { it.status != DownloadStatus.COMPLETED } }
     }
 
     fun clearAllTasks() {
@@ -626,12 +699,15 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
+    // 任务列表的读-改-写一律走 update{} 原子更新：图集 4 线程同时回调
+    // addDownloadedFile 时，旧写法 _downloadTasks.value = value.map{...}
+    // 会互相覆盖，丢计数/丢文件条目。_stats 同理。
     private fun addTask(task: DownloadTask) {
-        _downloadTasks.value = _downloadTasks.value + task
+        _downloadTasks.update { it + task }
     }
 
     private fun updateTask(taskId: String, transform: (DownloadTask) -> DownloadTask) {
-        _downloadTasks.value = _downloadTasks.value.map { if (it.id == taskId) transform(it) else it }
+        _downloadTasks.update { tasks -> tasks.map { if (it.id == taskId) transform(it) else it } }
     }
 
     private fun updateTaskProgress(taskId: String, progress: Float) {

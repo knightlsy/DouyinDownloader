@@ -70,8 +70,15 @@ public final class SparkStore {
         if (context == null || json == null) {
             return false;
         }
+        // 空快照绝不覆盖上一份好快照：冷启动读不到会话时发来的空数组
+        // 会把用户列表清空，看起来像「火花全没了」
+        String trimmed = json.trim();
+        if (trimmed.isEmpty() || "[]".equals(trimmed)) {
+            Log.w(TAG, "空快照，拒绝覆盖已有快照");
+            return false;
+        }
         if (json.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES) {
-            Log.w(TAG, "快照过大，拒绝写入");
+            Log.w(TAG, "快照过大，拒绝写入（保留上一份好快照）");
             return false;
         }
         File tmp = new File(dir(context), SNAPSHOT_FILE + ".tmp");
@@ -83,8 +90,17 @@ public final class SparkStore {
             Log.w(TAG, "快照写入失败", t);
             return false;
         }
-        // 先写临时文件再原子改名：读的一方永远不会读到写了一半的 JSON
+        // 先写临时文件再原子改名：读的一方永远不会读到写了一半的 JSON。
+        // 改名前把当前好快照轮转成 .bak，新快照万一是坏数据还有一份可回退。
         File target = snapshotFile(context);
+        if (target.isFile()) {
+            File bak = new File(dir(context), SNAPSHOT_FILE + ".bak");
+            //noinspection ResultOfMethodCallIgnored
+            bak.delete();
+            if (!target.renameTo(bak)) {
+                Log.w(TAG, "旧快照轮转 .bak 失败，继续覆盖");
+            }
+        }
         if (!tmp.renameTo(target)) {
             Log.w(TAG, "快照改名失败");
             return false;
@@ -112,12 +128,29 @@ public final class SparkStore {
         }
     }
 
+    /** 单条执行流水上限。detail 再大也只是明细，超限先剥 detail 再存。 */
+    private static final int MAX_RESULT_BYTES = 64 * 1024;
+
     /**
      * 追加一条执行流水。最新在前，超过上限时裁掉尾部旧记录。
      */
     public static void appendResult(Context context, String json) {
         if (context == null || json == null || json.trim().isEmpty()) {
             return;
+        }
+        if (json.getBytes(StandardCharsets.UTF_8).length > MAX_RESULT_BYTES) {
+            // 防伪造/异常大包把流水文件撑爆：剥掉 detail 只留摘要，
+            // 剥完还超限就整条拒绝
+            try {
+                org.json.JSONObject object = new org.json.JSONObject(json);
+                object.remove("detail");
+                json = object.toString();
+            } catch (Throwable ignored) {
+            }
+            if (json.getBytes(StandardCharsets.UTF_8).length > MAX_RESULT_BYTES) {
+                Log.w(TAG, "执行流水单条过大，拒绝写入");
+                return;
+            }
         }
         List<String> kept = new ArrayList<>();
         kept.add(json);

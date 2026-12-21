@@ -67,6 +67,16 @@ public final class SparkImBridge {
     private static final int MAX_NAME = 24;
     private static final int MAX_STATE_TEXT = 16;
 
+    /**
+     * 快照 JSON 的字节上限。
+     *
+     * 广播走 Binder 事务（共享约 1MB 池），App 侧 SparkStore 又有 128KB
+     * 落盘上限 —— 超了要么广播静默丢失、要么落盘被拒，App 列表永远不更新。
+     * 会话数百个时必须截断：优先保留待续（state 2/3）和有火花的会话，
+     * 无火花的普通会话先丢。截断总比整包丢失强。
+     */
+    private static final int MAX_SNAPSHOT_BYTES = 100 * 1024;
+
     private SparkImBridge() {
     }
 
@@ -236,7 +246,7 @@ public final class SparkImBridge {
      * @return JSON 数组字符串；读不到会话时返回空数组的字符串
      */
     public static String buildSnapshot(ClassLoader loader) {
-        JSONArray array = new JSONArray();
+        List<JSONObject> items = new ArrayList<>();
         List<Object> conversations = allConversations(loader);
         long nowSec = System.currentTimeMillis() / 1000L;
         // 自己的 uid：用来从 memberIds 里排除自己，找到「对方」是谁
@@ -246,7 +256,7 @@ public final class SparkImBridge {
             try {
                 JSONObject item = snapshotOf(conv, nowSec, loader, ownerUid);
                 if (item != null) {
-                    array.put(item);
+                    items.add(item);
                 } else {
                     failed++;
                 }
@@ -256,9 +266,45 @@ public final class SparkImBridge {
                 HookLog.w(TAG, "单个会话解析失败: " + t);
             }
         }
+        JSONArray array = fitSnapshot(items);
         HookLog.i(TAG, "快照构建完成：会话 " + conversations.size() + " 个，成功 "
-                + array.length() + " 个，丢弃 " + failed + " 个");
+                + array.length() + " 个，丢弃 " + failed + " 个"
+                + (array.length() < items.size()
+                ? "，超限截断 " + (items.size() - array.length()) + " 个" : ""));
         return array.toString();
+    }
+
+    /**
+     * 把快照压进 {@link #MAX_SNAPSHOT_BYTES}。
+     *
+     * 按重要性排序后逐个装入：待续（state 2/3）最先，有火花的其次，
+     * 其余最后；同级保持原顺序（稳定排序）。装不下的直接丢弃并计数 ——
+     * 整包超限被广播/落盘拒掉时，用户看到的是永远不更新的旧列表，
+     * 那比少几个无火花会话糟得多。
+     */
+    private static JSONArray fitSnapshot(List<JSONObject> items) {
+        List<JSONObject> sorted = new ArrayList<>(items);
+        sorted.sort((a, b) -> Integer.compare(snapshotPriority(a), snapshotPriority(b)));
+        JSONArray array = new JSONArray();
+        int bytes = 2; // "[]"
+        for (JSONObject item : sorted) {
+            int itemBytes = item.toString()
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
+            if (bytes + itemBytes > MAX_SNAPSHOT_BYTES) {
+                continue;
+            }
+            bytes += itemBytes;
+            array.put(item);
+        }
+        return array;
+    }
+
+    private static int snapshotPriority(JSONObject item) {
+        int state = item.optInt("s", -1);
+        if (state == 2 || state == 3) {
+            return 0;
+        }
+        return item.optInt("has", 0) == 1 ? 1 : 2;
     }
 
     /**

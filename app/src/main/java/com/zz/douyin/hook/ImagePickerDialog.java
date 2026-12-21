@@ -89,7 +89,10 @@ final class ImagePickerDialog {
             List<FeedContentTracker.ImageUrl> images,
             Callback callback
     ) {
-        if (activity == null || activity.isFinishing() || images == null || images.isEmpty()) {
+        // isDestroyed 必须一起查：只查 isFinishing 时，已销毁 Activity
+        // 上 dialog.show() 抛 BadTokenException，直接崩宿主。
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()
+                || images == null || images.isEmpty()) {
             return;
         }
 
@@ -195,6 +198,9 @@ final class ImagePickerDialog {
 
         root.addView(actions);
 
+        // 上一个选图 Dialog 还开着就先收掉：直接覆盖 activeDialog 会让
+        // 旧窗口没人持有、没人 dismiss，leaked window + 吊住旧 Activity。
+        dismissActive();
         Dialog dialog = new Dialog(activity);
         activeDialog = dialog;
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -236,7 +242,7 @@ final class ImagePickerDialog {
             refreshRef[0].run();
         });
 
-        cancel.setOnClickListener(v -> dialog.dismiss());
+        cancel.setOnClickListener(v -> dismissQuietly(dialog));
 
         confirm.setOnClickListener(v -> {
             if (selected.isEmpty()) {
@@ -244,8 +250,13 @@ final class ImagePickerDialog {
             }
             List<Integer> picked = new ArrayList<>(selected);
             Collections.sort(picked);
-            dialog.dismiss();
-            callback.onConfirm(picked);
+            dismissQuietly(dialog);
+            // 回调跑在宿主点击分发里，抛异常就是崩宿主，必须隔离。
+            try {
+                callback.onConfirm(picked);
+            } catch (Throwable error) {
+                Log.w(TAG, "image picker confirm callback failed", error);
+            }
         });
 
         dialog.setOnDismissListener(d -> {
@@ -256,7 +267,32 @@ final class ImagePickerDialog {
                 activeDialog = null;
             }
         });
-        dialog.show();
+        // 构建期间 Activity 可能已经销毁，show 前再查一次；
+        // 查完瞬间又销毁时 BadToken 也在这里兜住，绝不抛给宿主。
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            if (activeDialog == dialog) {
+                activeDialog = null;
+            }
+            return;
+        }
+        try {
+            dialog.show();
+        } catch (Throwable error) {
+            Log.w(TAG, "image picker show failed", error);
+            if (activeDialog == dialog) {
+                activeDialog = null;
+            }
+        }
+    }
+
+    private static void dismissQuietly(Dialog dialog) {
+        try {
+            if (dialog != null && dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        } catch (Throwable ignored) {
+            // window 可能随 Activity 一起没了
+        }
     }
 
     /** 收掉当前选图 Dialog（Activity 暂停/模块关闭时调用）。 */

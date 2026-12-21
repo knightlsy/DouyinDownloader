@@ -99,6 +99,15 @@ final class ImmersiveUi {
 
     private static WeakReference<Activity> active = new WeakReference<>(null);
     private static WeakReference<View> activeRoot = new WeakReference<>(null);
+    /**
+     * 当前 Activity 是否处于 resumed。扫描链只在 resumed 期间自续：
+     * pause / 模块关闭后停链，resume 时重启。原来 scan() 的 finally 无条件
+     * 重排，退到后台、横屏页、decor 为 null 时扫描链以 250~500ms 永久空转，
+     * 还带着全树遍历和反射，白吃 perf 提交省下的电。
+     */
+    private static volatile boolean activityResumed;
+    /** decor 连续拿不到的扫描次数；封顶后退到看门狗间隔，不再 250ms 空转。 */
+    private static int decorMissingScans;
     private static boolean scanScheduled;
     /** 已排扫描的到期时刻（uptimeMillis）；配合 scanScheduled 支持「事件提前抢占」。 */
     private static long scanDueAt;
@@ -360,6 +369,8 @@ final class ImmersiveUi {
         }
         MAIN.post(() -> {
             active = new WeakReference<>(activity);
+            activityResumed = true;
+            decorMissingScans = 0;
             View decor = activity.getWindow().getDecorView();
             activeRoot = new WeakReference<>(decor);
             attachHiddenViewGuard(decor);
@@ -373,6 +384,13 @@ final class ImmersiveUi {
         MAIN.post(() -> {
             Activity current = active.get();
             if (current == activity) {
+                // 停扫描链：后台/被遮挡时没有任何 UI 需要沉浸处理，
+                // resume 时 onActivityResumed 会重新排。已排的那一拍直接撤掉，
+                // 免得它在 pause 后又把链续上。
+                activityResumed = false;
+                MAIN.removeCallbacks(SCAN_TASK);
+                scanScheduled = false;
+                scanDueAt = 0L;
                 VideoDownloader.dismissChooser();
                 restoreAll(current);
                 active.clear();
@@ -529,7 +547,10 @@ final class ImmersiveUi {
                     || !PlaybackState.isUserPaused()) {
                 return;
             }
-            if (PlaybackState.confirmUserPlaying(resumeIntentEngine)) {
+            if (PlaybackState.confirmUserPlaying(
+                    resumeIntentEngine != null
+                            ? resumeIntentEngine
+                            : PlaybackState.engine())) {
                 scheduleScan(0L);
                 return;
             }
@@ -567,9 +588,19 @@ final class ImmersiveUi {
             String confirmedPauseAid = currentModel == null
                     ? pauseIntentAid
                     : currentModel.aid;
+            /*
+             * 按下瞬间 engine() 可能为 null（引擎还没被任何回调登记），
+             * 原来把这个 null 一路传到 confirmUserPaused，它直接 return
+             * false，重试几次都一样 —— 用户明明暂停了，界面却永久隐藏、
+             * 控件点不到。确认时重新解析当前引擎：pause 回调大概率已经
+             * 把引擎登记上了，matchingCallback 路径能对上。
+             */
+            Object confirmEngine = pauseIntentEngine != null
+                    ? pauseIntentEngine
+                    : PlaybackState.engine();
             boolean confirmedPause =
                     PlaybackState.confirmUserPaused(
-                            pauseIntentEngine,
+                            confirmEngine,
                             pauseIntentAt,
                             pauseIntentInitialState,
                             confirmedPauseAid
@@ -595,6 +626,14 @@ final class ImmersiveUi {
             } else {
                 Log.d(DouyinModule.TAG,
                         "ignored center tap because playback stayed active");
+                /*
+                 * 兜底：确认链全失败但播放确实停了（引擎始终解析不到等），
+                 * 把界面恢复出来。宁可沉浸失效一次，也不能让控件永久
+                 * 藏着点不到；下一次播放事件会重新进入沉浸。
+                 */
+                if (!PlaybackState.isPlaying()) {
+                    restoreAll(activity, decor);
+                }
                 scheduleScan(0L);
             }
         }, 180L);
@@ -662,16 +701,44 @@ final class ImmersiveUi {
     }
 
     static void onPlaybackCompleted(String reason) {
-        MAIN.post(() -> {
-            if (!moduleEnabled) return;
-            Activity activity = activeActivity();
-            if (isLandscapeFeed(activity)) return;
-            View decor = activeDecor(activity);
-            if (decor == null) {
+        MAIN.post(() -> advanceToNext(reason, 0, lastAcceptedAid));
+    }
+
+    /**
+     * 播完/出错后自动翻页，失败有限次重试。
+     *
+     * 原来 swipeToNext 返回 false（翻页冷却、swipeRunning、decor 未 attach）
+     * 就没人再管：错误/片尾状态在 consume 时已经清掉，界面卡在结束帧/
+     * 黑屏沉浸态。重试间隔递增（600ms、1200ms，跨过 1.5s 翻页冷却），
+     * 仍失败就恢复界面可见，至少让用户能自己滑。
+     * 重试前若内容 aid 已经变了（用户自己滑走了），放弃重试，避免多翻一页。
+     * 不能用 isPlaying 判断：片尾绕回时同一视频还在播，那正是要重试的场景。
+     */
+    private static void advanceToNext(String reason, int attempt, String originAid) {
+        if (!moduleEnabled) return;
+        Activity activity = activeActivity();
+        if (isLandscapeFeed(activity)) return;
+        View decor = activeDecor(activity);
+        if (decor != null && swipeToNext(decor, reason)) {
+            return;
+        }
+        if (attempt >= 2) {
+            Log.w(DouyinModule.TAG,
+                    "auto advance gave up after retries: " + reason);
+            restoreAll(activity, decor);
+            scheduleScan(0L);
+            return;
+        }
+        MAIN.postDelayed(() -> {
+            if (!moduleEnabled || PlaybackState.isUserPaused()) {
                 return;
             }
-            swipeToNext(decor, reason);
-        });
+            if (originAid != null && !originAid.equals(lastAcceptedAid)) {
+                // 内容已经换了：用户或宿主已经翻过去了，不再补翻。
+                return;
+            }
+            advanceToNext(reason, attempt + 1, originAid);
+        }, 600L * (attempt + 1));
     }
 
     private static void scheduleScan(long delayMs) {
@@ -700,7 +767,11 @@ final class ImmersiveUi {
                         "immersive UI scan failed; watchdog will retry", error);
             }
         } finally {
-            if (!scanScheduled) {
+            // 扫描链只在 Activity resumed 且模块开启时自续；pause / 关闭后
+            // 停链，靠 onActivityResumed / 偏好变化事件重新叫醒。
+            // scanOnce 内部显式 scheduleScan 的（如关闭时 restore 后那一拍）
+            // 不受影响，只是不再无限续下去。
+            if (!scanScheduled && activityResumed && moduleEnabled) {
                 scheduleScan(nextScanDelay());
             }
         }
@@ -710,21 +781,28 @@ final class ImmersiveUi {
         Activity activity = activeActivity();
         View decor = activeDecor(activity);
         if (!moduleEnabled) {
+            // 关闭时恢复一次就停链（finally 不再续排）；重新开启由偏好
+            // 变化事件 scheduleScan 叫醒。原来这里 500ms 永久自续。
             restoreAll(activity, decor);
-            scheduleScan(500L);
             return;
         }
         if (decor == null) {
-            scheduleScan(250L);
+            // 转场瞬间 decor 可能短暂拿不到，先短间隔重试；连续多次仍没有
+            // 说明页面已经不在了，退到看门狗间隔，不再 250ms 空转。
+            decorMissingScans++;
+            scheduleScan(decorMissingScans <= 8 ? 250L : IDLE_SCAN_INTERVAL_MS);
             return;
         }
+        decorMissingScans = 0;
         if (activity != null && (activity.isFinishing() || activity.isDestroyed())) {
             return;
         }
         if (isLandscapeFeed(activity)) {
             // Leave the landscape long-video page completely native.
+            // 离开横屏页走 Activity resume 事件，这里只需看门狗兜底，
+            // 不必 300ms 轮询。
             restoreAll(activity, decor);
-            scheduleScan(300L);
+            scheduleScan(IDLE_SCAN_INTERVAL_MS);
             return;
         }
 
@@ -757,18 +835,32 @@ final class ImmersiveUi {
             return;
         }
 
-        if (commentsOpenedAt > 0L) {
-            long openedFor = SystemClock.uptimeMillis() - commentsOpenedAt;
-            boolean opening = openedFor < 1_200L;
-            // Never trust the player-size heuristic here: 图文 keeps a tiny audio surface,
-            // which made the hold permanent and killed immersive playback after closing.
-            if (opening || (openedFor < 30_000L && isCommentPanelVisible(decor))) {
-                // The sheet is host UI: hiding it left a black half screen, so keep the real
-                // UI until it is closed.
-                restoreAll(activity, decor);
-                scheduleNextScan();
-                return;
+        /*
+         * 评论区打开期间永不隐藏。
+         *
+         * 原来 commentsOpenedAt 超过 30s 就清零并继续走隐藏：读评论超过
+         * 30 秒，面板被 alpha=0 且触摸被挡，凭空消失，看门狗也不恢复
+         * （commentsOpenedAt 已清零，后续扫描不再进这个分支）。
+         * 现在以「面板实际可见」为准，不设时长上限；commentsOpenedAt
+         * 只保留两个用途：双击打开的 1.2s 动画宽限（面板还没长到判定
+         * 高度时先别隐藏），以及 nextScanDelay 的 500ms 关闭复查排期。
+         * 用户暂停时用原生按钮打开的评论区（commentsOpenedAt 为 0）
+         * 同样认领，避免恢复播放后把面板藏掉。
+         */
+        boolean commentPanelVisible = isCommentPanelVisible(decor);
+        boolean commentOpening = commentsOpenedAt > 0L
+                && SystemClock.uptimeMillis() - commentsOpenedAt < 1_200L;
+        if (commentPanelVisible || commentOpening) {
+            if (commentsOpenedAt == 0L) {
+                commentsOpenedAt = SystemClock.uptimeMillis();
             }
+            // The sheet is host UI: hiding it left a black half screen, so keep the real
+            // UI until it is closed.
+            restoreAll(activity, decor);
+            scheduleNextScan();
+            return;
+        }
+        if (commentsOpenedAt > 0L) {
             commentsOpenedAt = 0L;
             Log.i(DouyinModule.TAG, "comment panel closed, immersive resumes");
         }
@@ -845,7 +937,14 @@ final class ImmersiveUi {
         long delay = IDLE_SCAN_INTERVAL_MS;
 
         if (now < transitionBoostUntil) {
-            delay = Math.min(delay, 16L);
+            /*
+             * 过渡窗口原来 16ms 一扫（62Hz），每扫都是多趟全树遍历，
+             * 翻页/起播后 3 秒主线程被扫描占满，反而拖慢宿主动画。
+             * 已隐藏视图的 alpha 由 OnPreDraw guard 每帧兜底重申，
+             * 扫描频率只影响「新出现的宿主控件多久被隐藏」——100ms
+             * 的延迟肉眼无感，扫描量降到原来的 1/6。
+             */
+            delay = Math.min(delay, 100L);
         }
         if (commentsOpenedAt > 0L) {
             // 评论区面板是宿主 UI，关闭没有回调可挂，打开期间只能低频复查。
@@ -1391,24 +1490,22 @@ final class ImmersiveUi {
         }
     }
 
+    /**
+     * node 是否是任一 target 本身或其祖先。
+     *
+     * 原来对每个 target 做一次全子树递归查找，hideOutsidePreservedPaths
+     * 逐层调用后整体近 O(n²)。反过来沿 target 的父链向上走：
+     * 深度有限（几十层），复杂度 O(targets × depth)。
+     */
     private static boolean containsAny(View node, List<View> targets) {
         for (View target : targets) {
-            if (contains(node, target)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean contains(View node, View target) {
-        if (node == target) {
-            return true;
-        }
-        if (node instanceof ViewGroup group) {
-            for (int i = 0; i < group.getChildCount(); i++) {
-                if (contains(group.getChildAt(i), target)) {
+            View current = target;
+            while (current != null) {
+                if (current == node) {
                     return true;
                 }
+                current = current.getParent() instanceof View parent
+                        ? parent : null;
             }
         }
         return false;

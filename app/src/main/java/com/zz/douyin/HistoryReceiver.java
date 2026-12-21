@@ -6,8 +6,12 @@ import android.content.Intent;
 import android.os.Build;
 import android.util.Log;
 
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 抖音进程 → 本应用进程的历史投递通道。
@@ -36,7 +40,13 @@ public final class HistoryReceiver extends BroadcastReceiver {
      * 系统就认为接收完成，进程随时可能被回收，work 还没落盘就丢了（静默丢数据，
      * 连日志都没有）。单线程池顺带保证写入顺序。
      */
-    private static final ExecutorService WRITER = Executors.newSingleThreadExecutor();
+    /** 有界队列：广播可被伪造，洪泛时丢弃并计数，不许把内存打爆。 */
+    private static final ExecutorService WRITER = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(256));
+    private static final AtomicLong DROPPED = new AtomicLong();
+
+    /** 单条历史记录上限，正常一条只有几百字节。 */
+    private static final int MAX_JSON_CHARS = 64 * 1024;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -48,7 +58,7 @@ public final class HistoryReceiver extends BroadcastReceiver {
             return;
         }
         String json = intent.getStringExtra(EXTRA_JSON);
-        if (json == null || json.trim().isEmpty()) {
+        if (json == null || json.trim().isEmpty() || json.length() > MAX_JSON_CHARS) {
             return;
         }
         // goAsync 把进程的存活窗口延长到 finish() 为止，写盘期间不会被系统回收；
@@ -70,8 +80,14 @@ public final class HistoryReceiver extends BroadcastReceiver {
                     pending.finish();
                 }
             });
+        } catch (RejectedExecutionException full) {
+            // 队列满：必须 finish，否则系统一直认为这个广播没处理完
+            pending.finish();
+            long dropped = DROPPED.incrementAndGet();
+            if (dropped % 100 == 1) {
+                Log.w("DouyinShared", "历史写入队列已满，累计丢弃 " + dropped + " 条");
+            }
         } catch (Throwable error) {
-            // 队列满/已关闭：必须 finish，否则系统一直认为这个广播没处理完
             pending.finish();
             Log.w("DouyinShared", "无法排入写入队列", error);
         }

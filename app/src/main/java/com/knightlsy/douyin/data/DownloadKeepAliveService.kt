@@ -83,11 +83,22 @@ class DownloadKeepAliveService : Service() {
     }
 
     /**
-     * START_STICKY：被系统因为内存压力杀掉后，条件允许时重新拉起。
-     * 下载本身没法在服务里续传（它跑在 ViewModel 的协程里），
-     * 但至少能让用户下次打开 App 时进程还在、状态还在。
+     * START_NOT_STICKY：进程被杀后不要被系统重新拉起。
+     *
+     * 原来是 START_STICKY 且 onStartCommand 不校验活跃任务：下载中进程被杀
+     * → 服务被重新拉起 → 通知栏永久挂着「正在下载」，而 stop 只在 job 完成
+     * 回调里调，进程已死回调不存在，没有任何代码会停它（诈尸常驻）。
+     * 下载跑在 ViewModel 协程里，服务重启也续不了传，保活的意义只在
+     * 「下载进行中别被回收」，任务没了服务就该消失。
+     * intent==null 是系统重启服务的标志（旧版本残留），同样直接自停撤通知。
      */
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
