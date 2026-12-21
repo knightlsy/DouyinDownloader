@@ -92,28 +92,57 @@ private fun formatPackagedAt(iso: String): String = try {
  * 列表接口失败（国内匿名 API 常被限流 403、或直接不可达）时退回自有服务器那条路：
  * 它只给最新一版的 release_notes，显示单版本内容，但不整块失败。
  */
-private suspend fun checkUpdate(context: Context): UpdateInfo = withContext(Dispatchers.IO) {
-    val current = BuildConfig.VERSION_NAME
+/**
+ * 手动检查更新的线路。
+ *
+ * 自动 = GitHub 列表优先、失败退自有服务器（原行为）。
+ * 线路一/二/三 = 只走这一条，失败就如实报失败，用户换一条再试。
+ * 为什么要能手选：默认线路连不上时原来直接弹「检查失败」，用户没有
+ * 任何自救手段，只能等。给三条独立线路，哪条通走哪条。
+ */
+private enum class CheckLine(val label: String, val desc: String) {
+    AUTO("自动", "优先 GitHub，失败自动换自有服务器"),
+    LINE1("线路一", "自有服务器"),
+    LINE2("线路二", "GitHub 直连"),
+    LINE3("线路三", "镜像加速"),
+}
 
-    val github = UpdateChecker(context).fetchGithubReleases(current)
-    if (github != null) {
-        return@withContext UpdateInfo(
-            hasUpdate = ReleaseNotes.compareVersions(github.latestVersion, current) > 0,
-            version = github.latestVersion,
-            downloadUrl = github.downloadUrl,
-            releaseNotes = github.notes.text,
-            notesVersionCount = github.notes.versionCount,
-            packagedAt = github.publishedAt.let {
-                if (it.isBlank()) "" else formatPackagedAt(it)
-            }
-        )
+private fun UpdateChecker.GithubReleaseInfo.toUpdateInfo(current: String) = UpdateInfo(
+    hasUpdate = ReleaseNotes.compareVersions(latestVersion, current) > 0,
+    version = latestVersion,
+    downloadUrl = downloadUrl,
+    releaseNotes = notes.text,
+    notesVersionCount = notes.versionCount,
+    packagedAt = publishedAt.let { if (it.isBlank()) "" else formatPackagedAt(it) },
+)
+
+private suspend fun checkUpdate(
+    context: Context,
+    line: CheckLine = CheckLine.AUTO,
+): UpdateInfo = withContext(Dispatchers.IO) {
+    val current = BuildConfig.VERSION_NAME
+    val checker = UpdateChecker(context)
+
+    fun failed() = UpdateInfo(
+        hasUpdate = false,
+        error = "「${line.label}·${line.desc}」连不上。可以换一条线路再试，或稍后重试。",
+    )
+
+    when (line) {
+        CheckLine.LINE1 -> return@withContext checkFromServer() ?: failed()
+        CheckLine.LINE2 -> return@withContext checker.fetchGithubReleases(current)
+            ?.toUpdateInfo(current) ?: failed()
+        CheckLine.LINE3 -> return@withContext checker.fetchGithubReleases(
+            current, UpdateChecker.MIRROR_RELEASES_API
+        )?.toUpdateInfo(current) ?: failed()
+        CheckLine.AUTO -> Unit
     }
 
+    val github = checker.fetchGithubReleases(current)
+    if (github != null) return@withContext github.toUpdateInfo(current)
+
     android.util.Log.w("AboutScreen", "GitHub releases list unavailable, fallback to server")
-    checkFromServer() ?: UpdateInfo(
-        hasUpdate = false,
-        error = "检查失败：网络不可用或更新服务暂时无法访问，请稍后重试",
-    )
+    checkFromServer() ?: failed()
 }
 
 /**
@@ -182,15 +211,18 @@ fun AboutScreen() {
     val githubUrl = "https://github.com/knightlsy/DouyinDownloader"
 
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showLinePicker by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isChecking by remember { mutableStateOf(false) }
+    var lastLine by remember { mutableStateOf(CheckLine.AUTO) }
 
-    // 检查动作抽成一个本地函数：按钮和失败弹窗里的「重试」共用同一条路径，
+    // 检查动作抽成一个本地函数：线路选择和失败弹窗里的「换线路」共用同一条路径，
     // 保证重试走的就是首次检查的逻辑，不会出现两条实现漂移。
-    fun runCheck() {
+    fun runCheck(line: CheckLine) {
+        lastLine = line
         scope.launch {
             isChecking = true
-            val info = checkUpdate(context)
+            val info = checkUpdate(context, line)
             isChecking = false
             updateInfo = info
             showUpdateDialog = true
@@ -253,7 +285,7 @@ fun AboutScreen() {
             BgGhostButton(
                 text = if (isChecking) "正在检查…" else "检查更新",
                 enabled = !isChecking,
-                onClick = { runCheck() },
+                onClick = { showLinePicker = true },
             )
 
             Spacer(Modifier.height(26.dp))
@@ -324,6 +356,53 @@ fun AboutScreen() {
         }
     }
 
+    /* ── 线路选择弹窗 ── */
+    if (showLinePicker) {
+        AlertDialog(
+            onDismissRequest = { showLinePicker = false },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text(
+                    text = "选择检查线路",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = c.ink,
+                )
+            },
+            text = {
+                Column {
+                    CheckLine.values().forEach { line ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showLinePicker = false
+                                    runCheck(line)
+                                }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = line.label,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.ink,
+                                modifier = Modifier.width(64.dp),
+                            )
+                            Text(text = line.desc, fontSize = 12.5.sp, color = c.ink2)
+                        }
+                        if (line != CheckLine.values().last()) BgHair()
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLinePicker = false }) {
+                    Text("取消", color = c.ink3)
+                }
+            },
+        )
+    }
+
     /* ── 更新弹窗 ── */
     if (showUpdateDialog) {
         val info = updateInfo
@@ -356,13 +435,28 @@ fun AboutScreen() {
                     // 直接 info.error 编译器未必认账。
                     val checkError = info?.error
                     if (checkError != null) {
-                        // 错误态：只显示失败原因，不掺版本号/更新内容，
-                        // 「重试」按钮在下方 confirmButton 里。
+                        // 错误态：显示失败原因，并给出换线路入口 ——
+                        // 默认线路连不上时用户能自己换一条，不用干等。
                         Text(
                             text = checkError,
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.ink2,
                         )
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "换一条线路：",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.ink,
+                        )
+                        CheckLine.values().filter { it != lastLine }.forEach { line ->
+                            TextButton(onClick = {
+                                showUpdateDialog = false
+                                runCheck(line)
+                            }) {
+                                Text("${line.label} · ${line.desc}", color = c.accent)
+                            }
+                        }
                     } else {
                         Text(
                             text = "当前版本: v${BuildConfig.VERSION_NAME}",
@@ -425,9 +519,9 @@ fun AboutScreen() {
                     info?.error != null -> {
                         TextButton(onClick = {
                             showUpdateDialog = false
-                            runCheck()
+                            runCheck(lastLine)
                         }) {
-                            Text("重试", color = c.accent)
+                            Text("重试本线路", color = c.accent)
                         }
                     }
                     info?.hasUpdate == true && info.downloadUrl.isNotBlank() -> {
