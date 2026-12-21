@@ -37,6 +37,15 @@ class UpdateChecker(private val context: Context) {
         // 交给 ReleaseNotes 按版本区间筛出「当前之后、最新之前（含）」的全部版本。
         private const val GITHUB_RELEASES_API =
             "https://api.github.com/repos/knightlsy/DouyinDownloader/releases?per_page=30"
+
+        /**
+         * 镜像加速的 Release 列表接口（手动检查更新的「线路三」）。
+         *
+         * GitHub 直连在国内经常被限流或黑洞，自建服务器也有不可达的时候，
+         * 手动检查时给用户一条能自己选的第三条路。gh-proxy 实测可代理
+         * api.github.com（2026-12 验证 200）；ghproxy.net 同路径 403，不用。
+         */
+        const val MIRROR_RELEASES_API = "https://gh-proxy.com/$GITHUB_RELEASES_API"
         /** 整次检查的总超时（毫秒）。超过就当作「没有更新」，不阻塞界面。 */
         private const val CHECK_TIMEOUT_MS = 12_000L
         /**
@@ -227,11 +236,14 @@ class UpdateChecker(private val context: Context) {
      * 公开给 AboutScreen 复用：那边原来自己用正则去抠 /releases/latest 的 body，
      * 现在统一走这里，版本区间规则只有一份。
      */
-    suspend fun fetchGithubReleases(currentVersion: String): GithubReleaseInfo? =
+    suspend fun fetchGithubReleases(
+        currentVersion: String,
+        apiUrl: String = GITHUB_RELEASES_API,
+    ): GithubReleaseInfo? =
         withContext(Dispatchers.IO) {
             try {
                 val request = Request.Builder()
-                    .url(GITHUB_RELEASES_API)
+                    .url(apiUrl)
                     .header("Accept", "application/vnd.github+json")
                     .build()
 
