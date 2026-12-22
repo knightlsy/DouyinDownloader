@@ -89,8 +89,6 @@ final class ImmersiveUi {
     // 只在进程内记一次（不写 SharedPreferences：抖音进程对模块偏好是只读桥接，
     // 写回去会引入跨进程写风险，静态标志已满足「首次提示」语义）。
     private static volatile boolean pauseHintShown;
-    /** 暂停提示开关（content_filter 组的 pause_hint_enabled），默认 true。 */
-    private static volatile boolean pauseHintEnabled = true;
     private static SharedPreferences immersivePreferences;
     private static final SharedPreferences.OnSharedPreferenceChangeListener
             PREFERENCE_LISTENER = (preferences, key) -> {
@@ -334,8 +332,6 @@ final class ImmersiveUi {
         showDanmaku = com.zz.douyin.FilterPreferences.readShowDanmaku(preferences);
         openCommentsOnDoubleTap =
                 com.zz.douyin.FilterPreferences.readDoubleTapComments(preferences);
-        pauseHintEnabled =
-                com.zz.douyin.FilterPreferences.readPauseHintEnabled(preferences);
         MAIN.post(() -> {
             if (changed) {
                 touchGestureToken++;
@@ -1038,12 +1034,10 @@ final class ImmersiveUi {
     /**
      * 首次使用引导：第一次确认用户暂停时，提示下载入口在哪（长按作品，在菜单里点「下载」）。
      *
-     * <p>只弹一次；pause_hint_enabled 关掉时不弹，且**不消耗**这一次机会 ——
-     * 用户之后重新打开开关仍能看得到提示。读不到偏好时按默认（开）处理，
-     * 见 {@link com.zz.douyin.FilterPreferences#readPauseHintEnabled}。
+     * <p>只弹一次（进程内标志 pauseHintShown），没有开关。
      */
     private static void maybeShowPauseHint(Activity activity) {
-        if (!pauseHintEnabled || pauseHintShown || activity == null) {
+        if (pauseHintShown || activity == null) {
             return;
         }
         pauseHintShown = true;

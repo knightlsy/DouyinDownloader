@@ -225,10 +225,6 @@ fun SettingsScreen(
             var commentDownload by remember {
                 mutableStateOf(FilterPreferences.DEFAULT_COMMENT_DOWNLOAD)
             }
-            // 暂停提示：ImmersiveUi 在首次确认用户暂停时弹一次使用提示（默认开）
-            var pauseHintEnabled by remember {
-                mutableStateOf(FilterPreferences.DEFAULT_PAUSE_HINT_ENABLED)
-            }
             var videoQuality by remember { mutableStateOf(FilterPreferences.DEFAULT_VIDEO_QUALITY) }
             var qualityDialogOpen by remember { mutableStateOf(false) }
             // 续火花：独立偏好组（spark），只读它自己的总开关键。
@@ -254,7 +250,6 @@ fun SettingsScreen(
                     val dtc = prefs?.let { FilterPreferences.readDoubleTapComments(it) }
                     val hfc = prefs?.let { FilterPreferences.readHideFluxComponents(it) }
                     val cdl = prefs?.let { FilterPreferences.readCommentDownload(it) }
-                    val ph = prefs?.let { FilterPreferences.readPauseHintEnabled(it) }
                     val vq = prefs?.let { FilterPreferences.readVideoQuality(it) }
                     // 续火花在另一组远程偏好里，和 content_filter 不共用
                     val sparkPrefs = XposedServiceBridge.prefs(SparkPreferences.NAME)
@@ -278,7 +273,6 @@ fun SettingsScreen(
                             dtc?.let { doubleTapComments = it }
                             hfc?.let { hideFluxComponents = it }
                             cdl?.let { commentDownload = it }
-                            ph?.let { pauseHintEnabled = it }
                             vq?.let { videoQuality = it }
                         }
                         // 独立于 moduleEnabled：spark 组读不到只影响它自己那一行
@@ -522,19 +516,44 @@ fun SettingsScreen(
                 )
                 Disclosure(visible = moduleEnabled) {
                     RowDivider()
-                    SettingsSwitchRow(
-                        title = "沉浸式播放",
-                        description = "全屏沉浸、隐藏原生控件",
-                        checked = immersiveEnabled,
+                    /*
+                     * 「播放页精简」三档：关 / 精简组件 / 沉浸式。
+                     * 底层仍是原有两个布尔（immersive_enabled 默认开、
+                     * hide_flux_components 默认关），档位互斥写回：
+                     *   关 → 两者都关；精简组件 → 只开 hide；沉浸式 → 只开 immersive。
+                     * 读现有值推导档位：沉浸式开→沉浸式档（历史双开也按沉浸式显示，
+                     * 下次保存写回互斥值）；否则精简开→精简档；都关→关。
+                     * 精简组件需重启抖音（FluxComponentHook install 时读一次）。
+                     */
+                    SettingsSegmentedRow(
+                        title = "播放页精简",
+                        description = when {
+                            immersiveEnabled -> "沉浸式：全屏沉浸、隐藏原生控件"
+                            hideFluxComponents -> "精简组件：移除点赞、标题、音乐封面 · 需重启抖音"
+                            else -> "关：播放页保持抖音原样"
+                        },
+                        options = listOf("关", "精简组件", "沉浸式"),
+                        selectedIndex = when {
+                            immersiveEnabled -> 2
+                            hideFluxComponents -> 1
+                            else -> 0
+                        },
                         enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            immersiveEnabled = enabled
-                            writeModulePref(FilterPreferences.KEY_IMMERSIVE_ENABLED, enabled)
+                        onSelect = { index ->
+                            immersiveEnabled = index == 2
+                            hideFluxComponents = index == 1
+                            writeModulePref(
+                                FilterPreferences.KEY_IMMERSIVE_ENABLED,
+                                immersiveEnabled,
+                            )
+                            writeModulePref(
+                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS,
+                                hideFluxComponents,
+                            )
                         },
                     )
-                    // 子项。hook 侧 show_danmaku 只在沉浸式真的生效时才被读到：
-                    // ImmersiveUi 里 keepUiHidden = immersiveEnabled && …，不成立就提前 return，
-                    // 根本走不到保留弹幕层那一段 —— 所以它从属于「沉浸式播放」。
+                    // 子项「保留弹幕」只在沉浸式档显示：hook 侧 show_danmaku
+                    // 只在沉浸式真的生效时才被读到。
                     Disclosure(visible = immersiveEnabled) {
                         SettingsSwitchRow(
                             nested = true,
@@ -548,31 +567,6 @@ fun SettingsScreen(
                             },
                         )
                     }
-                    RowDivider()
-                    /*
-                     * 数据源层移除组件，和上面的「沉浸式播放」是两套机制：
-                     *   沉浸式 = 白名单，只留视频层，其余 View 全 alpha=0，
-                     *            还要 OnPreDraw 每帧重新断言防刷新复活；
-                     *   这一项 = 黑名单，只摘点赞/标题/音乐封面，让宿主根本不创建它们，
-                     *            不占布局、不绘制、不需要每帧重断言。
-                     * 所以它能在「不想全屏沉浸、只想去掉几个碍眼的」场景下用。
-                     * 改这个开关要重启抖音（FluxComponentHook 在 install 时读一次就决定装不装）。
-                     * 没有子项：flux_blocked_components 那个键 hook 侧在读，但设置页一直没有入口，
-                     * 不在这里凭空造一个选择器。
-                     */
-                    SettingsSwitchRow(
-                        title = "精简播放页组件",
-                        description = "移除点赞、标题、音乐封面（比隐藏更省电）· 需重启抖音",
-                        checked = hideFluxComponents,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            hideFluxComponents = enabled
-                            writeModulePref(
-                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS,
-                                enabled,
-                            )
-                        },
-                    )
                     RowDivider()
                     // 评论区媒体保存：入口是我们自己的悬浮按钮 + 选择框
                     // （CommentHook），不依赖抖音混淆过的「保存到相册」链路。
@@ -591,19 +585,7 @@ fun SettingsScreen(
                         },
                     )
                     RowDivider()
-                    // 暂停提示：ImmersiveUi 首次确认用户暂停时弹一次 Toast，告诉用户
-                    // 下载入口在长按菜单里。默认开；关掉后暂停不再弹提示。
-                    SettingsSwitchRow(
-                        title = "暂停时显示使用提示",
-                        description = "关闭后暂停视频不再弹提示",
-                        checked = pauseHintEnabled,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            pauseHintEnabled = enabled
-                            writeModulePref(FilterPreferences.KEY_PAUSE_HINT_ENABLED, enabled)
-                        },
-                    )
-                    RowDivider()
+                    SettingsGroupLabel("内容过滤")
                     SettingsSwitchRow(
                         title = "跳过广告",
                         description = "自动划走信息流广告",
@@ -639,85 +621,6 @@ fun SettingsScreen(
                             writeModulePref(FilterPreferences.KEY_SKIP_LIVES, enabled)
                         },
                     )
-                    RowDivider()
-                    // 防误触双击：ImmersiveUi 一直在读这个 key，但设置页从来没给过入口。
-                    // 它不是「沉浸式播放」的子项：hook 侧 shouldBlockDoubleTap() 只看
-                    // moduleEnabled + blockDoubleTap，与 immersiveEnabled 无关，
-                    // 沉浸式关着它照样生效 —— 挂到沉浸式下面会把能用的功能藏起来。
-                    SettingsSwitchRow(
-                        title = "防误触双击",
-                        description = "双击屏幕不再点赞或跳进评论，避免误触",
-                        checked = blockDoubleTap,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            blockDoubleTap = enabled
-                            writeModulePref(FilterPreferences.KEY_BLOCK_DOUBLE_TAP, enabled)
-                        },
-                    )
-                    RowDivider()
-                    // 双击进评论区：ImmersiveUi:292 + DoubleTapGuard。与「防误触双击」互斥 ——
-                    // 一个禁用双击、一个改写双击用途，同开时行为未定义，所以互斥处理。
-                    // 同上：shouldOpenCommentsOnDoubleTap() 也不看 immersiveEnabled。
-                    SettingsSwitchRow(
-                        title = "双击进评论区",
-                        description = "双击屏幕直接打开评论区（替代点赞）。与「防误触双击」互斥",
-                        checked = doubleTapComments,
-                        enabled = bridgeConnected && !blockDoubleTap,
-                        onChange = { enabled ->
-                            doubleTapComments = enabled
-                            writeModulePref(FilterPreferences.KEY_DOUBLE_TAP_COMMENTS, enabled)
-                            if (enabled && blockDoubleTap) {
-                                // 互斥：开了这个就关掉防误触，并明确告知。
-                                // 静默关闭会让用户回头发现开关被关了、以为是 bug
-                                blockDoubleTap = false
-                                writeModulePref(FilterPreferences.KEY_BLOCK_DOUBLE_TAP, false)
-                                Toast.makeText(
-                                    context,
-                                    "已同时关闭「防误触双击」（两者互斥）",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                            }
-                        },
-                    )
-                    RowDivider()
-                    /*
-                     * 下载画质。hook 侧只有 video_quality 一个字符串键，没有独立的「开/关」键：
-                     * QualityHooks.enforcing() = moduleEnabled && !"auto".equals(qualitySetting)，
-                     * 也就是 auto = 不干预。所以开关状态只能从值推导（auto = 关），
-                     * 不新增一个 hook 侧没人读的键。
-                     * 打开时不能替用户挑档位，直接弹选择器；没选就是没开。
-                     */
-                    SettingsSwitchRow(
-                        title = "指定下载画质",
-                        // 只影响抖音内 ↓ 按钮下载（QualityHooks/FeedContentTracker），
-                        // 不影响本应用粘贴链接后的下载 —— 不在入口写明，
-                        // 用户会以为这里管的是 App 内的下载清晰度
-                        description = "仅影响抖音内 ↓ 按钮下载的清晰度；本应用粘贴链接下载不受影响",
-                        checked = videoQuality != FilterPreferences.QUALITY_AUTO,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            if (enabled) {
-                                qualityDialogOpen = true
-                            } else {
-                                videoQuality = FilterPreferences.QUALITY_AUTO
-                                writeModulePrefString(
-                                    FilterPreferences.KEY_VIDEO_QUALITY,
-                                    FilterPreferences.QUALITY_AUTO,
-                                )
-                            }
-                        },
-                    )
-                    Disclosure(visible = videoQuality != FilterPreferences.QUALITY_AUTO) {
-                        SettingsNavRow(
-                            nested = true,
-                            title = "画质档位",
-                            value = when (videoQuality) {
-                                "max" -> "最高可用"
-                                else -> "${videoQuality}P"
-                            },
-                            onClick = { qualityDialogOpen = true },
-                        )
-                    }
                     RowDivider()
                     /*
                      * 视频关键词过滤：替代已移除的「跳过全部视频」。
@@ -762,6 +665,80 @@ fun SettingsScreen(
                                 keywordDraft = videoKeywordText
                                 keywordDialogOpen = true
                             },
+                        )
+                    }
+                    RowDivider()
+                    /*
+                     * 「双击行为」三档：默认 / 防误触 / 进评论区。
+                     * 底层仍是原有两个布尔（block_double_tap、double_tap_comments，
+                     * 默认都关），档位互斥写回。读现有值推导档位：历史双开时
+                     * hook 侧 DoubleTapGuard 先判进评论区，实际行为就是进评论区，
+                     * 所以双开按「进评论区」档显示，下次保存写回互斥值。
+                     */
+                    SettingsSegmentedRow(
+                        title = "双击行为",
+                        description = when {
+                            doubleTapComments -> "进评论区：双击屏幕直接打开评论区（替代点赞）"
+                            blockDoubleTap -> "防误触：双击屏幕不再点赞或跳进评论"
+                            else -> "默认：双击点赞（抖音原行为）"
+                        },
+                        options = listOf("默认", "防误触", "进评论区"),
+                        selectedIndex = when {
+                            doubleTapComments -> 2
+                            blockDoubleTap -> 1
+                            else -> 0
+                        },
+                        enabled = bridgeConnected,
+                        onSelect = { index ->
+                            blockDoubleTap = index == 1
+                            doubleTapComments = index == 2
+                            writeModulePref(
+                                FilterPreferences.KEY_BLOCK_DOUBLE_TAP,
+                                blockDoubleTap,
+                            )
+                            writeModulePref(
+                                FilterPreferences.KEY_DOUBLE_TAP_COMMENTS,
+                                doubleTapComments,
+                            )
+                        },
+                    )
+                    RowDivider()
+                    /*
+                     * 下载画质。hook 侧只有 video_quality 一个字符串键，没有独立的「开/关」键：
+                     * QualityHooks.enforcing() = moduleEnabled && !"auto".equals(qualitySetting)，
+                     * 也就是 auto = 不干预。所以开关状态只能从值推导（auto = 关），
+                     * 不新增一个 hook 侧没人读的键。
+                     * 打开时不能替用户挑档位，直接弹选择器；没选就是没开。
+                     */
+                    SettingsSwitchRow(
+                        title = "指定下载画质",
+                        // 只影响抖音内 ↓ 按钮下载（QualityHooks/FeedContentTracker），
+                        // 不影响本应用粘贴链接后的下载 —— 不在入口写明，
+                        // 用户会以为这里管的是 App 内的下载清晰度
+                        description = "仅影响抖音内 ↓ 按钮下载的清晰度；本应用粘贴链接下载不受影响",
+                        checked = videoQuality != FilterPreferences.QUALITY_AUTO,
+                        enabled = bridgeConnected,
+                        onChange = { enabled ->
+                            if (enabled) {
+                                qualityDialogOpen = true
+                            } else {
+                                videoQuality = FilterPreferences.QUALITY_AUTO
+                                writeModulePrefString(
+                                    FilterPreferences.KEY_VIDEO_QUALITY,
+                                    FilterPreferences.QUALITY_AUTO,
+                                )
+                            }
+                        },
+                    )
+                    Disclosure(visible = videoQuality != FilterPreferences.QUALITY_AUTO) {
+                        SettingsNavRow(
+                            nested = true,
+                            title = "画质档位",
+                            value = when (videoQuality) {
+                                "max" -> "最高可用"
+                                else -> "${videoQuality}P"
+                            },
+                            onClick = { qualityDialogOpen = true },
                         )
                     }
                     RowDivider()
@@ -1088,6 +1065,62 @@ private fun SettingsNavRow(
             fontFamily = FontFamily.Monospace,
             fontSize = 15.sp,
             color = c.ink3,
+        )
+    }
+}
+
+/** 分组小标题（卡片内）。 */
+@Composable
+private fun SettingsGroupLabel(text: String) {
+    val c = LocalBgColors.current
+    Text(
+        text = text,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 10.5.sp,
+        letterSpacing = 0.6.sp,
+        color = c.ink3,
+        modifier = Modifier.padding(top = 14.dp, bottom = 2.dp),
+    )
+}
+
+/** 三档选择行：标题 + 描述 + BgSegmented。未连接时置灰且不可选。 */
+@Composable
+private fun SettingsSegmentedRow(
+    title: String,
+    description: String,
+    options: List<String>,
+    selectedIndex: Int,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    val c = LocalBgColors.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp, bottom = 10.dp)
+            .alpha(if (enabled) 1f else 0.55f),
+    ) {
+        Text(
+            text = title,
+            fontFamily = FontFamily.SansSerif,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.W500,
+            color = c.ink,
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = description,
+            fontFamily = FontFamily.SansSerif,
+            fontSize = 11.5.sp,
+            lineHeight = 17.sp,
+            color = c.ink3,
+        )
+        Spacer(Modifier.height(10.dp))
+        BgSegmented(
+            options = options,
+            selectedIndex = selectedIndex,
+            onSelect = { index -> if (enabled) onSelect(index) },
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }

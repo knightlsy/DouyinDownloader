@@ -161,7 +161,7 @@ fun ForceUpdateFlow(context: Context) {
     /* 启动检查在 MainViewModel 里跑（每次冷启动查一次，解析时不再查），
      * 查完把结果 publish 到 DailyUpdateGate，这边只负责接住并弹窗。
      * AboutScreen 手动检查到新版本点「应用内下载更新」也走同一条 publish，
-     * 复用这里的测速选线 → 下载 → 校验 → 安装链路。
+     * 复用这里的下载选线竞速 → 下载 → 校验 → 安装链路。
      *
      * 查不到、超时、已是最新 —— 那边都不会 publish，所以这里不弹。
      */
@@ -284,7 +284,7 @@ fun ForceUpdateFlow(context: Context) {
                             verifyThenInstall(existing, result.sha256, result.size)
                         }
                     } else {
-                        // ② 没有现成的包 → 测速挑最快线路，交给 DownloadManager
+                        // ② 没有现成的包 → 线路竞速选线，交给 DownloadManager
                         stage = UpdateStage.Probing
                         selectedLine = null
                         downloadId = null
@@ -295,8 +295,9 @@ fun ForceUpdateFlow(context: Context) {
                             )
                             selectedUrl = ep.url
                             selectedLine = if (ep.speedKbps >= 0) {
-                                // 显示实测速度而不是毫秒：用户能自己判断 10MB 大概要多久
-                                "${ep.name} · %.2f MB/s".format(ep.speedKbps / 1024.0)
+                                // 竞速采纳的线路 + 选线耗时 + 实测速度
+                                "${ep.name} · ${ep.elapsedMs}ms · %.2f MB/s"
+                                    .format(ep.speedKbps / 1024.0)
                             } else {
                                 "全部线路不可达，已用原始地址"
                             }
@@ -328,6 +329,13 @@ fun ForceUpdateFlow(context: Context) {
                 isRechecking = true
                 scope.launch {
                     val again = updateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
+                    if (again.checkFailed) {
+                        Toast.makeText(
+                            context,
+                            "三条线路都试过，检查失败，请检查网络后重试",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                     if (again.hasUpdate) {
                         updateResult = again
                         stage = UpdateStage.Idle

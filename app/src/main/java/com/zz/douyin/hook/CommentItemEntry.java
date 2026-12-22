@@ -29,7 +29,7 @@ import java.util.WeakHashMap;
  * 面板项列表的构建点：
  *   X.1SVa.LIZ(X.0gAF actionParams, X.0g9Z listenerProvider) : List
  *     → 返回 List&lt;List&lt;CommentLongPressItemModel&gt;&gt;（每行一个 List）
- *     → 逐个 model.LJJII() 决定是否入列
+ *     → 逐个 model.LJJI() 决定是否入列（41.6.0 实测；旧注释误记为 LJJII）
  *     → 最后 VerListRectModel.LIZ(2131415100, model) 逐个注册进 PanelModel
  *
  * 注册入口（我们 hook 的就是它）：
@@ -54,17 +54,19 @@ import java.util.WeakHashMap;
  *          l = X.0g9Z（listenerProvider）
  *     构造器 &lt;init&gt;(X.0gAF, X.0g9Z)
  *     LJIIL()      → CommentLongPressItem.class
- *     LJJII()Z     → 这一项是否显示（1SVa 用它过滤）
- *     LJIJJ()Z     → true 会把整项 alpha 设成 0.6（置灰）
+ *     LJJI()Z      → 这一项是否显示（41.6.0 实测：Report 在自己评论时返回 false）
+ *     LJJII(FrameLayout)Z → 自定义视图开关，true 会隐藏图标和文字
+ *     LJIJJ()Z     → 布局样式选择（41.6.0 实测，不是置灰）
  *
  * 具体子类（都是 CommentLongPressItemModel 的子类，构造器都是 (0gAF, 0g9Z)）：
  *   CopyActionItem / FavoriteActionItem / ReportActionItem / DeleteActionItem
  *   SaveImageActionItem / AudioAsrActionItem / CommonActionItem
  *   ForwardAsStoryActionItem / SearchActionItem / VisualSearchActionItem
  *
- * 点击链路（实读 X.ACListenerS115S0300000_48 / X.ACListenerS277S0200000_48）：
- *   view.getModel().LJJI(model.h)      // h 是 ChannelModel 的位置字段
- *   基类 CommentLongPressItemModel.LJJI(int) 会 dismiss 面板 + 打埋点
+ * 点击链路（41.6.0 实读点击监听）：
+ *   view.getModel().LJJ(model.h)       // h 是 ChannelModel 的位置字段
+ *   基类 CommentLongPressItemModel.LJJ(int) 会 dismiss 面板 + 打埋点
+ *   （旧版点击名为 LJJI(int)，保留名字+签名双认兼容）
  * </pre>
  *
  * <h3>为什么 hook PanelModel.LIZIZ（旧版 LIZ）而不是 X.1SVa.LIZ</h3>
@@ -105,9 +107,16 @@ final class CommentItemEntry {
     private static final String DIALOG_FRAGMENT_NAME =
             "androidx.fragment.app.DialogFragment";
 
-    /** 图标下面那行字（4 字，和同排的「收藏」「举报」更协调）。 */
+    /** 图标下面那行字。图片带张数（「下载图片（3 张）」），语音只有一条不带数。 */
     private static final String TITLE_IMAGES = "下载图片";
     private static final String TITLE_AUDIO = "下载语音";
+
+    private static String titleFor(boolean images, int count) {
+        if (!images) {
+            return TITLE_AUDIO;
+        }
+        return count > 0 ? TITLE_IMAGES + "（" + count + " 张）" : TITLE_IMAGES;
+    }
     /** 宿主用来区分项的 tag，用自己的保证不和宿主任何一项撞上。 */
     private static final String TAG_IMAGES = "zz_douyin_comment_images";
     private static final String TAG_AUDIO = "zz_douyin_comment_audio";
@@ -130,6 +139,8 @@ final class CommentItemEntry {
 
     /** 拦截器里「这个方法我们不管，转发给模板」的哨兵。 */
     private static final Object NOT_HANDLED = new Object();
+    /** 拦截器里「放行宿主原实现、在我们自己的实例上执行」的哨兵（setter/曝光回调）。 */
+    private static final Object PROCEED = new Object();
 
     /** 最多记多少个我们自己的实例（面板是低频事件，够用；防止无限增长）。 */
     private static final int MAX_TRACKED = 24;
@@ -166,11 +177,14 @@ final class CommentItemEntry {
         final WeakReference<Object> ref;
         final WeakReference<Object> template;
         final boolean images;
+        /** 图片张数（标题显示用）；语音为 0。 */
+        final int count;
 
-        Entry(Object instance, Object template, boolean images) {
+        Entry(Object instance, Object template, boolean images, int count) {
             this.ref = new WeakReference<>(instance);
             this.template = new WeakReference<>(template);
             this.images = images;
+            this.count = count;
         }
     }
 
@@ -423,10 +437,11 @@ final class CommentItemEntry {
         PROCESSED.put(panel, Boolean.TRUE);
 
         int added = 0;
-        if (media.hasImages() && injectWithFallback(panel, chosen, fallback, true)) {
+        if (media.hasImages() && injectWithFallback(
+                panel, chosen, fallback, true, media.imageCandidates.size())) {
             added++;
         }
-        if (media.hasAudio() && injectWithFallback(panel, chosen, fallback, false)) {
+        if (media.hasAudio() && injectWithFallback(panel, chosen, fallback, false, 0)) {
             added++;
         }
         HostMenuInjector.log("评论面板注入" + (added > 0 ? "成功" : "失败")
@@ -440,10 +455,10 @@ final class CommentItemEntry {
 
     /** 先用挑中的模板；克隆/注册失败就退回第一项（保底，行为不比原来差）。 */
     private static boolean injectWithFallback(
-            Object panel, Candidate chosen, Candidate fallback, boolean images
+            Object panel, Candidate chosen, Candidate fallback, boolean images, int count
     ) {
         try {
-            if (injectOne(panel, chosen.key, chosen.item, images)) {
+            if (injectOne(panel, chosen.key, chosen.item, images, count)) {
                 return true;
             }
         } catch (Throwable error) {
@@ -455,7 +470,7 @@ final class CommentItemEntry {
         HostMenuInjector.log("评论面板注入：首选模板不可用，退回第一项「"
                 + titleOrUnknown(fallback) + "」");
         try {
-            return injectOne(panel, fallback.key, fallback.item, images);
+            return injectOne(panel, fallback.key, fallback.item, images, count);
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板注入异常（退回第一项）← " + error);
             return false;
@@ -492,11 +507,17 @@ final class CommentItemEntry {
                 continue;
             }
             int score = scoreOf(title);
+            // 类名是明文的保存/下载类模板图标语义最对，给最高分；
+            // 标题读不到时类名也能救（title 为空上面已 continue，这里只加分）。
+            String className = candidate.item.getClass().getSimpleName();
+            if (className.contains("SaveImage") || className.contains("Download")) {
+                score = Math.max(score, 3);
+            }
             if (score > bestScore) {
                 bestScore = score;
                 best = candidate;
-                bestWord = matchedWord(title, score);
-                if (score >= 2) {
+                bestWord = score >= 3 ? className : matchedWord(title, score);
+                if (score >= 3) {
                     break;
                 }
             }
@@ -595,14 +616,14 @@ final class CommentItemEntry {
 
 
     private static boolean injectOne(
-            Object panel, Object key, Object template, boolean images
+            Object panel, Object key, Object template, boolean images, int count
     ) {
         Object ours = cloneItem(template);
         if (ours == null) {
             return false;
         }
-        rewriteTitleFields(ours, images);
-        remember(ours, template, images);
+        rewriteTitleFields(ours, titleFor(images, count));
+        remember(ours, template, images, count);
         installHooks(template);
         try {
             addMethod.setAccessible(true);
@@ -613,7 +634,7 @@ final class CommentItemEntry {
             HostMenuInjector.log("评论面板注入失败：往宿主槽位里 add 失败 ← " + error);
             return false;
         }
-        HostMenuInjector.log("评论面板注入一项：" + (images ? TITLE_IMAGES : TITLE_AUDIO)
+        HostMenuInjector.log("评论面板注入一项：" + titleFor(images, count)
                 + "（克隆自 " + template.getClass().getName() + "）");
         return true;
     }
@@ -693,8 +714,7 @@ final class CommentItemEntry {
      * 宿主新版 bind 时可能直接读字段（或标题方法改了名），
      * getTitle 拦截没生效。字段层面先改掉，方法层面再兜底。
      */
-    private static void rewriteTitleFields(Object ours, boolean images) {
-        String oursTitle = images ? TITLE_IMAGES : TITLE_AUDIO;
+    private static void rewriteTitleFields(Object ours, String oursTitle) {
         for (Class<?> type = ours.getClass(); type != null && type != Object.class;
                 type = type.getSuperclass()) {
             for (Field field : type.getDeclaredFields()) {
@@ -807,6 +827,9 @@ final class CommentItemEntry {
                             logMethodOnce(method);
                             Object value = ourValue(method, self,
                                     templateOf(self, template), chain.getArgs());
+                            if (value == PROCEED) {
+                                return chain.proceed();
+                            }
                             if (value != NOT_HANDLED) {
                                 return value;
                             }
@@ -832,53 +855,57 @@ final class CommentItemEntry {
     private static Object ourValue(
             Method method, Object self, Object template, List<Object> args) {
         Class<?> returnType = method.getReturnType();
-        // 点击动作按签名认，不只认名字：2026-12-22 真机日志显示宿主调的是
-        // ReportActionItem#LJJ(int)，旧名 LJJI 已被混淆改名，名字拦截失效，
-        // 点击就落回模板的举报逻辑。void + 单 int 参数就是点击。
-        if (returnType == void.class && method.getParameterCount() == 1
-                && method.getParameterTypes()[0] == int.class) {
+        String name = method.getName();
+        boolean voidInt = returnType == void.class && method.getParameterCount() == 1
+                && method.getParameterTypes()[0] == int.class;
+        // 点击名字+签名双认（41.6.0 静态核对）：真点击只有 LJJ(I)V，
+        // 旧版名为 LJJI(I)V。绝不能再按「任意 void(int)」认——同层级还有
+        // 曝光回调 LIZIZ(I)（presenter 显示面板时就调）和 setPos/LIZLLL
+        // 两个 setter，一刀切会让面板一打开就自动触发下载。
+        if (voidInt && ("LJJ".equals(name) || "LJJI".equals(name))) {
             onClick(self);
             return null;
         }
-        // 标题按返回值认：无参返回 String/CharSequence 且值等于宿主标题，
-        // 说明宿主在读模板标题（方法可能已改名），换成我们的。
-        if (method.getParameterCount() == 0
-                && CharSequence.class.isAssignableFrom(returnType)
-                && !"getTag".equals(method.getName())) {
-            Object delegated = delegate(method, template, args);
-            if (delegated instanceof CharSequence
-                    && isHostTitle(delegated.toString())
-                    && !titleOf(self).equals(delegated.toString())) {
-                HostMenuInjector.log("评论面板标题方法已接管：" + method.getName()
-                        + "「" + delegated + "」→「" + titleOf(self) + "」");
-                return titleOf(self);
-            }
-            if (delegated != null) {
-                return delegated;
-            }
+        // 非点击的 void(int)：明确放行宿主原实现、在我们自己的实例上执行。
+        // 转发给模板会把位置/样式字段设到模板身上，我们这一项永远设不上。
+        if (voidInt && ("LIZIZ".equals(name) || "setPos".equals(name)
+                || "LIZLLL".equals(name) || "LJJIII".equals(name))) {
+            return PROCEED;
         }
-        switch (method.getName()) {
+        switch (name) {
             case "getTitle":
-                // 标题：presenter.onBind 里 textView.setText(model.getTitle())
-                return CharSequence.class.isAssignableFrom(returnType)
+                // 标题只认 getTitle()CharSequence（41.6.0 实测名字未变）。
+                // 不再按「无参返回文字且值等于宿主标题」放宽认：同层级还有
+                // 副标题/评论原文等文字方法，值撞上宿主标题就会被误换。
+                return method.getParameterCount() == 0
+                        && CharSequence.class.isAssignableFrom(returnType)
                         ? titleOf(self) : NOT_HANDLED;
             case "getTag":
                 // 宿主用来区分项的 tag，用自己的保证不撞
-                return returnType == String.class ? tagOf(self) : NOT_HANDLED;
+                return method.getParameterCount() == 0 && returnType == String.class
+                        ? tagOf(self) : NOT_HANDLED;
             case "LJJI":
-                // 点击动作：ACListenerS115S0300000_48.onClick 里 model.LJJI(model.h)
-                // 返回类型是 void 时返回 null（拦截器原样交回宿主）。
-                if (returnType == void.class) {
-                    onClick(self);
-                    return null;
-                }
-                return NOT_HANDLED;
+                // 可见性 LJJI()Z（41.6.0 实测）：我们的入口只要有媒体就一定要显示。
+                // void(int) 的旧版点击已在上面处理，这里只剩 boolean 无参。
+                return method.getParameterCount() == 0 && returnType == boolean.class
+                        ? Boolean.TRUE : NOT_HANDLED;
             case "LJJII":
-                // 这一项是否显示：我们的入口只要有媒体就一定要显示
-                return returnType == boolean.class ? Boolean.TRUE : NOT_HANDLED;
+                // LJJII(FrameLayout)Z 是自定义视图开关：true 会隐藏图标和文字、
+                // 显示空的 FrameLayout。必须返回 false 走正常图标+文字渲染。
+                // 旧版若是无参 ()Z 可见性，则返回 true 兼容。
+                if (returnType != boolean.class) {
+                    return NOT_HANDLED;
+                }
+                return method.getParameterCount() == 0 ? Boolean.TRUE : Boolean.FALSE;
+            case "LJIILLIIL":
+                // 不是副标题：41.6.0 presenter 实读，它是图标 URL
+                // （Lighten.load(url).into(imageView)）。接管成文字会把图标弄坏，
+                // 必须转发模板拿真实图标地址。
+                return NOT_HANDLED;
             case "LJIJJ":
-                // true 会把整项 alpha 设成 0.6（置灰）：我们的入口永远可用
-                return returnType == boolean.class ? Boolean.FALSE : NOT_HANDLED;
+                // 布局样式选择：false = 默认布局，和同排其它项一致
+                return method.getParameterCount() == 0 && returnType == boolean.class
+                        ? Boolean.FALSE : NOT_HANDLED;
             default:
                 return NOT_HANDLED;
         }
@@ -1090,13 +1117,13 @@ final class CommentItemEntry {
 
     // ---------------------------------------------------------------- 身份登记
 
-    private static void remember(Object ours, Object template, boolean images) {
+    private static void remember(Object ours, Object template, boolean images, int count) {
         synchronized (OURS) {
             pruneTracked();
             if (OURS.size() >= MAX_TRACKED) {
                 OURS.remove(0);
             }
-            OURS.add(new Entry(ours, template, images));
+            OURS.add(new Entry(ours, template, images, count));
         }
     }
 
@@ -1146,7 +1173,7 @@ final class CommentItemEntry {
 
     private static String titleOf(Object self) {
         Entry entry = entryOf(self);
-        return entry != null && !entry.images ? TITLE_AUDIO : TITLE_IMAGES;
+        return entry == null ? TITLE_IMAGES : titleFor(entry.images, entry.count);
     }
 
     private static String tagOf(Object self) {

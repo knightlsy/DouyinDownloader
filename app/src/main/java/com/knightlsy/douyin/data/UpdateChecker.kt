@@ -8,6 +8,7 @@ import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
@@ -23,12 +24,7 @@ class UpdateChecker(private val context: Context) {
         // 公开给 AboutScreen 复用 —— 那边原来直接问 GitHub 匿名 API，
         // 国内被限流（403）时更新日志整块变空，改为先问这里。
         const val API_URL = "https://douyinapi.knightlsy.cn"
-        /**
-         * 自建代理在线路列表里的名字。
-         *
-         * 这个名字同时是「优先使用」的判据（见 resolveFastest）：自建 Worker 只要能用就直接用，
-         * 不参与和公共镜像的速度竞争。改名要两处一起改。
-         */
+        /** 自建代理在线路列表里的名字（界面显示用；竞速时和其它线路平等竞争）。 */
         private const val SELF_HOSTED_NAME = "自建代理"
         // 备选：GitHub Release 列表
         //
@@ -42,25 +38,17 @@ class UpdateChecker(private val context: Context) {
          * 镜像加速的 Release 列表接口（手动检查更新的「线路三」）。
          *
          * GitHub 直连在国内经常被限流或黑洞，自建服务器也有不可达的时候，
-         * 手动检查时给用户一条能自己选的第三条路。gh-proxy 实测可代理
+         * 竞速的第三条线路。gh-proxy 实测可代理
          * api.github.com（2026-12 验证 200）；ghproxy.net 同路径 403，不用。
          */
         const val MIRROR_RELEASES_API = "https://gh-proxy.com/$GITHUB_RELEASES_API"
 
-        /** 手动检查三条线路的探测地址（测速按钮用，和实际检查走同一地址）。 */
+        /** 检查竞速三条线路的地址。 */
         const val SERVER_CHECK_URL = "$API_URL/api/check-update"
         const val GITHUB_CHECK_URL = GITHUB_RELEASES_API
-        /** 整次检查的总超时（毫秒）。超过就当作「没有更新」，不阻塞界面。 */
+        /** 检查竞速总超时（毫秒）。超时按检查失败报，不阻塞界面。 */
         private const val CHECK_TIMEOUT_MS = 12_000L
-        /**
-         * 补更新日志的独立预算（毫秒）。
-         *
-         * 故意放在 CHECK_TIMEOUT_MS 之外：GitHub 列表接口在国内经常被限流或直接黑洞，
-         * 如果和「有没有更新」共用一个超时，日志拉不到会把「确实有新版本」这个结论
-         * 一起吞掉 —— 强制更新弹窗就不弹了。日志只是锦上添花，拿不到就退回服务器那一版。
-         */
-        private const val NOTES_TIMEOUT_MS = 6_000L
-        /** 测速总预算（毫秒）。全部线路都没应答时，到点回退原始地址。 */
+        /** 下载选线竞速总预算（毫秒）。全部线路都没应答时，到点回退原始地址。 */
         private const val PROBE_BUDGET_MS = 5_000L
         /**
          * GitHub 下载加速镜像，按实测速度排序。
@@ -80,22 +68,6 @@ class UpdateChecker(private val context: Context) {
             "https://ghproxy.net/",
         )
 
-        /**
-         * 镜像优先阈值：镜像速度只要达到最快直连的这个百分比，就选镜像。
-         *
-         * 为什么不是"无条件优先镜像"：实测里镜像和直连互有胜负，无条件优先可能挑到慢的。
-         * 为什么不是"只选最快的"：国内移动网络下直连 GitHub 容易中途断流，
-         * 同一测速窗口内快一点不代表下载 10MB 的全程都稳。留 20% 余量做这个权衡。
-         */
-        private const val MIRROR_PREFER_RATIO = 80L
-
-        /**
-         * 拿到第一条测速结果后再多等这么久，收集其余线路。
-         *
-         * 只靠"先到先得"会选中响应最快的线路 —— 但响应快不等于下载快。
-         * 用户要下的是 10MB，值得多等这一小会儿拿真实速度做对比。
-         */
-        private const val PROBE_SECOND_WAVE_MS = 1_200L
     }
 
     private val client = OkHttpClient.Builder()
@@ -115,6 +87,30 @@ class UpdateChecker(private val context: Context) {
         .build()
 
     private val gson = Gson()
+
+    /**
+     * 竞速中在途 OkHttp Call 的登记表。
+     *
+     * 协程取消打不断阻塞的 execute()，输掉的线路必须靠 call.cancel() 真正断开，
+     * 否则它们会一直占着连接跑到超时，竞速就只剩表面。赢家产生后统一 cancelAll：
+     * 赢家自己的 Call 此时已读完关闭，cancel 它没有副作用。
+     */
+    private class CallRegistry {
+        private val calls = mutableListOf<Call>()
+        fun add(call: Call) {
+            synchronized(calls) { calls.add(call) }
+        }
+        fun cancelAll() {
+            val snapshot = synchronized(calls) { calls.toList() }
+            snapshot.forEach { runCatching { it.cancel() } }
+        }
+    }
+
+    private fun newCall(
+        httpClient: OkHttpClient,
+        request: Request,
+        registry: CallRegistry?,
+    ): Call = httpClient.newCall(request).also { registry?.add(it) }
 
     private data class GithubRelease(
         @SerializedName("tag_name") val tagName: String = "",
@@ -154,21 +150,17 @@ class UpdateChecker(private val context: Context) {
         @SerializedName("download_url") val downloadUrl: String = "",
         @SerializedName("release_notes") val releaseNotes: String = "",
         val sha256: String = "",
-        val size: Long = 0L
+        val size: Long = 0L,
+        @SerializedName("published_at") val publishedAt: String = ""
     )
 
     /**
-     * 一次检查的三种结果。
-     *
-     * 必须区分「确认没有新版本」和「服务器不可达」：
-     *   旧实现两者都返回 null，于是「服务器说没更新」时还会回退去问 GitHub。
-     *   国内环境问 GitHub 基本必然超时，等于每次冷启动都白挂一个几十秒的请求。
+     * 服务器检查结果：[Valid] 是能成功解析的响应（有无新版都算有效，
+     * 竞速时先到先采纳）；[Unreachable] 是连不上/错误/不可解析，不算赢，
+     * 要等其余线路。
      */
     private sealed class CheckOutcome {
-        data class Found(val result: UpdateResult) : CheckOutcome()
-        /** 服务器明确答复：没有新版本。这是权威答案，不再回退 GitHub。 */
-        object Nothing : CheckOutcome()
-        /** 服务器不可达 / 返回错误，可以回退 GitHub。 */
+        data class Valid(val result: UpdateResult) : CheckOutcome()
         object Unreachable : CheckOutcome()
     }
 
@@ -189,60 +181,76 @@ class UpdateChecker(private val context: Context) {
     )
 
     /**
-     * 检查更新：自有服务器优先，不可达时才回退 GitHub。
+     * 检查更新：三条线路并发竞速，最先返回有效结果的采纳，其余立即取消。
      *
-     * 「有没有新版本 / 从哪下」始终以服务器为准；「更新内容」优先用 GitHub 列表接口
-     * 合并出的跨版本日志，拿不到就退回服务器给的最新一版内容 —— 日志拉不到
-     * 绝不能影响「确实有新版本」这个结论。
+     * 线路一自有服务器、线路二 GitHub 直连、线路三镜像加速同时发起；
+     * 某条先返回错误/不可解析不算赢，继续等其余线路；三条全失败或
+     * 总超时才报检查失败（[UpdateResult.checkFailed]）。有效结果指能成功
+     * 解析出更新信息——「已是最新」同样是有效结果，先到先采纳。
+     * 冷启动自动检查走同一套逻辑，行为不变：没新版不打扰。
      */
-    suspend fun checkForUpdate(currentVersion: String): UpdateResult = withContext(Dispatchers.IO) {
-        // 总超时兜底：服务器段 10+15 秒，GitHub 段再来 10+15 秒，最坏 50 秒。
-        // 强制更新弹窗里点「重新检查」时，用户看到的就是按钮文字卡住不动。
-        var fromGithub = false
-        val outcome = withTimeoutOrNull(CHECK_TIMEOUT_MS) {
-            when (val server = checkServer(currentVersion)) {
-                is CheckOutcome.Found -> {
-                    Log.d(TAG, "Update source: server")
-                    server.result
+    suspend fun checkForUpdate(currentVersion: String): UpdateResult = coroutineScope {
+        val startedAt = System.nanoTime()
+        val registry = CallRegistry()
+        val channel = Channel<UpdateResult?>(Channel.UNLIMITED)
+        val lines: List<Pair<String, suspend () -> UpdateResult?>> = listOf(
+            "线路一·自有服务器" to {
+                when (val outcome = checkServer(currentVersion, registry)) {
+                    is CheckOutcome.Valid -> outcome.result
+                    CheckOutcome.Unreachable -> null
                 }
-                // 服务器说没更新 = 权威答案，直接结束，不再问 GitHub。
-                CheckOutcome.Nothing -> {
-                    Log.d(TAG, "Server says up to date")
+            },
+            "线路二·GitHub 直连" to {
+                fetchGithubReleases(currentVersion, GITHUB_RELEASES_API, registry)
+                    ?.let { githubResult(it, currentVersion) }
+            },
+            "线路三·镜像加速" to {
+                fetchGithubReleases(currentVersion, MIRROR_RELEASES_API, registry)
+                    ?.let { githubResult(it, currentVersion) }
+            },
+        )
+        val jobs = lines.map { (name, block) ->
+            launch(Dispatchers.IO) {
+                val result = try {
+                    block()?.copy(sourceLine = name)
+                } catch (e: Exception) {
+                    Log.w(TAG, "check line $name failed: ${e.message?.take(60)}")
                     null
                 }
-                CheckOutcome.Unreachable -> {
-                    Log.d(TAG, "Server unreachable, fallback to GitHub")
-                    // 这条路的日志已经是列表接口合并出来的，下面不用再补一次
-                    fromGithub = true
-                    checkGithub(currentVersion)?.also { Log.d(TAG, "Update source: github") }
-                }
+                channel.trySend(result)
             }
         }
-        val base = outcome ?: UpdateResult(hasUpdate = false)
-        if (!base.hasUpdate || fromGithub) return@withContext base
-
-        // 服务器已经确认有新版本了，这里只是把「只有最新一版」的日志换成跨版本的。
-        // 独立超时：GitHub 在国内被限流时不能把整次检查拖死。
-        val gh = withTimeoutOrNull(NOTES_TIMEOUT_MS) { fetchGithubReleases(currentVersion) }
-        if (gh == null || gh.notes.text.isBlank()) {
-            Log.d(TAG, "Cross-version notes unavailable, keep single-version notes")
-            return@withContext base
+        var winner: UpdateResult? = null
+        try {
+            withTimeoutOrNull(CHECK_TIMEOUT_MS) {
+                var failures = 0
+                while (winner == null && failures < lines.size) {
+                    val result = channel.receive()
+                    if (result != null) winner = result else failures++
+                }
+            }
+        } finally {
+            // 赢家已产生 / 全失败 / 超时 / 调用方取消：输掉的请求真取消，
+            // 不让它们在后台跑到超时。coroutineScope 会等子任务收尾，
+            // call.cancel() 让阻塞的 execute() 立刻抛错退出。
+            jobs.forEach { it.cancel() }
+            registry.cancelAll()
         }
-        base.copy(
-            releaseNotes = gh.notes.text,
-            notesVersionCount = gh.notes.versionCount,
-        )
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+        winner?.copy(checkElapsedMs = elapsedMs)
+            ?.also { Log.d(TAG, "Update check adopted: ${it.sourceLine} ${elapsedMs}ms") }
+            ?: UpdateResult(hasUpdate = false, checkFailed = true, checkElapsedMs = elapsedMs)
     }
 
     /**
      * 拉 GitHub Release 列表并合并出跨版本更新日志。失败（限流 / 断网 / 解析不了）返回 null。
      *
-     * 公开给 AboutScreen 复用：那边原来自己用正则去抠 /releases/latest 的 body，
-     * 现在统一走这里，版本区间规则只有一份。
+     * 版本区间规则只有一份（ReleaseNotes），三条竞速线路共用。
      */
-    suspend fun fetchGithubReleases(
+    private suspend fun fetchGithubReleases(
         currentVersion: String,
         apiUrl: String = GITHUB_RELEASES_API,
+        registry: CallRegistry? = null,
     ): GithubReleaseInfo? =
         withContext(Dispatchers.IO) {
             try {
@@ -251,7 +259,7 @@ class UpdateChecker(private val context: Context) {
                     .header("Accept", "application/vnd.github+json")
                     .build()
 
-                client.newCall(request).execute().use { response ->
+                newCall(client, request, registry).execute().use { response ->
                     if (!response.isSuccessful) {
                         Log.w(TAG, "GitHub releases API failed: ${response.code}")
                         return@withContext null
@@ -288,23 +296,30 @@ class UpdateChecker(private val context: Context) {
             }
         }
 
-    /** 服务器检查。返回三态，见 CheckOutcome。 */
-    private suspend fun checkServer(currentVersion: String): CheckOutcome = withContext(Dispatchers.IO) {
+    /** 服务器检查。能解析出版本信息才算有效结果，见 CheckOutcome。 */
+    private suspend fun checkServer(
+        currentVersion: String,
+        registry: CallRegistry? = null,
+    ): CheckOutcome = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder()
                 .url("$API_URL/api/check-update")
                 .get()
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            newCall(client, request, registry).execute().use { response ->
                 if (!response.isSuccessful) {
                     Log.w(TAG, "Server check failed: ${response.code}")
                     return@withContext CheckOutcome.Unreachable
                 }
 
-                val json = response.body?.string() ?: return@withContext CheckOutcome.Unreachable
+                val json = response.body?.string()
+                    ?: return@withContext CheckOutcome.Unreachable
                 val apiResponse = gson.fromJson(json, ServerApiResponse::class.java)
                     ?: return@withContext CheckOutcome.Unreachable
+                if (apiResponse.version.isBlank()) {
+                    return@withContext CheckOutcome.Unreachable
+                }
 
                 // 数值比较，不用 !=：
                 // 服务器若因缓存/回滚返回了更旧的版本号，!="" 会把它当成
@@ -312,19 +327,18 @@ class UpdateChecker(private val context: Context) {
                 val hasNewer = apiResponse.hasUpdate &&
                     compareVersions(apiResponse.version, currentVersion) > 0
 
-                if (!hasNewer) return@withContext CheckOutcome.Nothing
-
-                CheckOutcome.Found(
+                CheckOutcome.Valid(
                     UpdateResult(
-                        hasUpdate = true,
+                        hasUpdate = hasNewer,
                         version = apiResponse.version,
-                        // 不在检查阶段探测线路：留给点击「立即更新」时并发测速
+                        // 不在检查阶段探测下载线路：点「立即更新」时再竞速选线
                         downloadUrl = apiResponse.downloadUrl,
                         // 这条路只有最新一版的内容，过一遍 markdown 清理，
                         // 和 GitHub 那条路显示出来的格式保持同一套
                         releaseNotes = ReleaseNotes.toPlainText(apiResponse.releaseNotes),
                         sha256 = apiResponse.sha256,
-                        size = apiResponse.size
+                        size = apiResponse.size,
+                        packagedAt = apiResponse.publishedAt.take(10),
                     )
                 )
             }
@@ -334,37 +348,22 @@ class UpdateChecker(private val context: Context) {
         }
     }
 
-    /**
-     * GitHub 备选检查：返回 null 表示不可用或无更新。
-     *
-     * 走列表接口（[fetchGithubReleases]），日志已经是跨版本合并好的；
-     * 列表接口失败时这里返回 null，整条链路退回「没有更新」，不会把「拉不到日志」
-     * 误报成「有更新」。
-     */
-    private suspend fun checkGithub(currentVersion: String): UpdateResult? =
-        withContext(Dispatchers.IO) {
-            val info = fetchGithubReleases(currentVersion) ?: return@withContext null
-            // 过滤 pre-release 已在 ReleaseNotes.isUsable 里做完，这里只比版本号
-            if (info.downloadUrl.isBlank() ||
-                ReleaseNotes.compareVersions(info.latestVersion, currentVersion) <= 0
-            ) {
-                return@withContext null
-            }
-
-            Log.d(TAG, "Update v${info.latestVersion}, download via: ${info.downloadUrl}")
-            UpdateResult(
-                hasUpdate = true,
-                version = info.latestVersion,
-                downloadUrl = info.downloadUrl,
-                // 原来这里塞的是 htmlUrl（一串网址），界面上「更新内容」
-                // 显示出来就是一条链接。改用 Release 正文，现在是跨版本合并后的。
-                releaseNotes = info.notes.text,
-                notesVersionCount = info.notes.versionCount,
-                // GitHub asset 的 digest 形如 "sha256:abc..."，前缀已在解析时去掉
-                sha256 = info.sha256,
-                size = info.size
-            )
-        }
+    /** GitHub 列表结果转 UpdateResult。已是最新也返回有效结果（竞速先到先采纳）。 */
+    private fun githubResult(info: GithubReleaseInfo, currentVersion: String): UpdateResult {
+        val hasNewer = info.downloadUrl.isNotBlank() &&
+            ReleaseNotes.compareVersions(info.latestVersion, currentVersion) > 0
+        return UpdateResult(
+            hasUpdate = hasNewer,
+            version = info.latestVersion,
+            downloadUrl = info.downloadUrl,
+            releaseNotes = info.notes.text,
+            notesVersionCount = info.notes.versionCount,
+            // GitHub asset 的 digest 形如 "sha256:abc..."，前缀已在解析时去掉
+            sha256 = info.sha256,
+            size = info.size,
+            packagedAt = info.publishedAt.take(10),
+        )
+    }
 
     /**
      * 下载端点：名字 + 地址 + 实测速度。给界面显示"从哪条线路下"用。
@@ -374,147 +373,80 @@ class UpdateChecker(private val context: Context) {
         val url: String,
         /** 实测下载速度（KB/s）。-1 表示没测出任何线路，退回了原始地址。 */
         val speedKbps: Long,
-        /** 自建代理和公共镜像算镜像；GitHub 直连不算。用于"速度接近时镜像优先"。 */
+        /** 自建代理和公共镜像算镜像；GitHub 直连不算。仅作线路属性记录。 */
         val isMirror: Boolean,
+        /** 选线竞速耗时（毫秒），界面显示用。 */
+        val elapsedMs: Long = 0L,
     )
 
     /** 候选线路。 */
     private data class Candidate(val name: String, val url: String, val isMirror: Boolean)
 
     /**
-     * 并发测速，挑最快的可用地址。
+     * 下载选线竞速：候选线路并发探测，最先返回有效响应的采纳，其余立即取消，
+     * 然后只用采纳的那条单线下载（不在这里下完整 APK）。
      *
-     * 为什么不再用「串行探测第一个可用的」：
-     *   旧实现是 for 循环逐个 HEAD，第一个返回 2xx/3xx 的就直接用。
-     *   问题有两个 ——
-     *     1. 第一个「可用」不等于「最快」，公共镜像经常是能连但只有几十 KB/s
-     *     2. 串行探测在全部镜像都不通时，要等 N × 超时，用户盯着转圈
-     *   现在改成并发 Range 探测，全部同时发，谁先回来用谁。
-     *
-     * 为什么用 `Range: bytes=0-0` 而不是 HEAD：
-     *   自建 Worker 现在两种都支持，但公共镜像（ghproxy 系列）很多不支持 HEAD，
-     *   或者 HEAD 返回 200 但实际下载被拦。Range 只拉 1 字节，代价可忽略，
-     *   而且能同时验证「能连上」和「能取到数据」两件事。
-     *
-     * 全部失败时回退到原始地址 —— 不阻断用户，让浏览器自己去报错。
+     * 探测用 Range 拉一小段样本（见 probeSpeed）：先把样本拉完的线路就是
+     * 「响应有效且传输最快」的那条，采纳它不再等其余线路翻盘，也不再给
+     * 自建代理优先权——所有候选平等竞速。某条先失败不算赢，继续等其余；
+     * 全部失败/超时才回退原始地址，不阻断用户。
      */
     suspend fun resolveFastest(
         downloadUrl: String,
         exclude: Set<String> = emptySet(),
     ): DownloadEndpoint = coroutineScope {
+        val startedAt = System.nanoTime()
         val ghUrl = extractGithubUrl(downloadUrl)
         val all = buildCandidates(ghUrl, downloadUrl)
 
-        // 排除本次会话里已经失败过的线路。
-        //
-        // 不加这个的话会死循环：某个镜像持续返回篡改包 → 校验失败 → 重试
-        // → 它测速依然最快 → 又选中它 → 再失败。用户会看到「校验失败，
-        // 请重试」重试无数次都装不上。
+        // 排除本次会话里已经失败过的线路，避免校验失败后又竞速选回同一条坏线死循环。
         val candidates = all.filterNot { it.url in exclude }
-
-        Log.d(TAG, "Probing ${candidates.size}/${all.size} endpoints (excluded ${exclude.size})")
+        Log.d(TAG, "Racing ${candidates.size}/${all.size} endpoints (excluded ${exclude.size})")
 
         if (candidates.isEmpty()) {
             Log.w(TAG, "All endpoints excluded, falling back to original URL")
             return@coroutineScope DownloadEndpoint("原始地址", downloadUrl, -1L, false)
         }
-
         if (candidates.size == 1) {
             val one = candidates.first()
-            return@coroutineScope DownloadEndpoint(
-                one.name, one.url, probeSpeed(one.url) ?: -1L, one.isMirror
-            )
+            val kbps = withContext(Dispatchers.IO) { probeSpeed(one.url) }
+            return@coroutineScope DownloadEndpoint(one.name, one.url, kbps ?: -1L, one.isMirror)
         }
 
-        /* 自建代理优先。
-         *
-         * 域名和 Worker 都是我们自己维护的：内容可控（不会被投毒）、国内线路稳、
-         * 也不依赖公共镜像的存活。它只要能用就直接用，不参与「谁更快」的竞争 ——
-         * 公共镜像速度波动大，为了几十 KB/s 的账面优势去赌一条随时会死的线路不值得。
-         *
-         * 只有自建代理不通（Worker 挂了 / 域名异常）时，才走下面的并发测速兜底。
-         */
-        val selfHosted = candidates.firstOrNull { it.name == SELF_HOSTED_NAME }
-        if (selfHosted != null) {
-            // probeSpeed 是阻塞的 OkHttp 调用，必须离开调用方线程 ——
-            // resolveFastest 常在强制更新弹窗里被主线程协程调用，阻塞会直接卡界面。
-            val kbps = withContext(Dispatchers.IO) { probeSpeed(selfHosted.url) }
-            if (kbps != null) {
-                Log.d(TAG, "Chosen: 自建代理 ${kbps}KB/s（优先，不参与测速竞争）")
-                return@coroutineScope DownloadEndpoint(
-                    selfHosted.name, selfHosted.url, kbps, true
-                )
-            }
-            Log.w(TAG, "自建代理不可用，回退并发测速")
-        }
-
-        // 并发测真实速度（不再是首字节延迟）。
-        val channel = Channel<DownloadEndpoint>(Channel.UNLIMITED)
+        val registry = CallRegistry()
+        val channel = Channel<DownloadEndpoint?>(Channel.UNLIMITED)
         val jobs = candidates.map { cand ->
             launch(Dispatchers.IO) {
-                probeSpeed(cand.url)?.let { kbps ->
-                    channel.send(DownloadEndpoint(cand.name, cand.url, kbps, cand.isMirror))
+                val endpoint = try {
+                    probeSpeed(cand.url, registry)?.let { kbps ->
+                        DownloadEndpoint(cand.name, cand.url, kbps, cand.isMirror)
+                    }
+                } catch (e: Exception) {
+                    null
                 }
+                channel.trySend(endpoint)
             }
         }
-
-        val results = mutableListOf<DownloadEndpoint>()
-        val first = withTimeoutOrNull(PROBE_BUDGET_MS) { channel.receive() }
-        if (first != null) {
-            results.add(first)
-            // 再给其余线路一个翻盘窗口：响应最快的未必下载最快
-            withTimeoutOrNull(PROBE_SECOND_WAVE_MS) {
-                while (results.size < candidates.size) {
-                    results.add(channel.receive())
-                }
-            }
-        }
-        jobs.forEach { it.cancel() }
-        channel.close()
-
-        if (results.isEmpty()) {
-            Log.w(TAG, "No endpoint answered within ${PROBE_BUDGET_MS}ms, using original URL")
-            return@coroutineScope DownloadEndpoint("原始地址", downloadUrl, -1L, false)
-        }
-
-        // 选路：镜像优先，但只在速度不吃亏的前提下。
-        val bestMirror = results.filter { it.isMirror }.maxByOrNull { it.speedKbps }
-        val bestDirect = results.filterNot { it.isMirror }.maxByOrNull { it.speedKbps }
-        val chosen = when {
-            bestMirror == null -> bestDirect ?: results.maxByOrNull { it.speedKbps }!!
-            bestDirect == null -> bestMirror
-            // 镜像只要达到最快直连的 MIRROR_PREFER_RATIO% 就用镜像
-            bestMirror.speedKbps * 100L >= bestDirect.speedKbps * MIRROR_PREFER_RATIO -> bestMirror
-            else -> bestDirect
-        }
-        Log.d(
-            TAG,
-            "Chosen: ${chosen.name} ${chosen.speedKbps}KB/s " +
-                "(mirror=${bestMirror?.speedKbps ?: -1}, direct=${bestDirect?.speedKbps ?: -1}, " +
-                "tested=${results.size})"
-        )
-        chosen
-    }
-
-    /**
-     * 测一条检查线路的延迟（毫秒）：发请求到收到响应头为止。
-     * 失败 / 超时返回 null。给手动检查的测速按钮用，
-     * 让用户选线路前先看到哪条通、哪条快。
-     */
-    suspend fun probeLatencyMs(url: String): Long? = withContext(Dispatchers.IO) {
+        var winner: DownloadEndpoint? = null
         try {
-            val req = Request.Builder().url(url)
-                .header("Accept", "application/vnd.github+json")
-                .build()
-            val t0 = System.nanoTime()
-            probeClient.newCall(req).execute().use { resp ->
-                val ms = (System.nanoTime() - t0) / 1_000_000
-                if (resp.isSuccessful) ms else null
+            withTimeoutOrNull(PROBE_BUDGET_MS) {
+                var failures = 0
+                while (winner == null && failures < candidates.size) {
+                    val endpoint = channel.receive()
+                    if (endpoint != null) winner = endpoint else failures++
+                }
             }
-        } catch (e: Exception) {
-            Log.d(TAG, "latency probe fail: ${e.message?.take(40)} | ${url.take(60)}")
-            null
+        } finally {
+            jobs.forEach { it.cancel() }
+            registry.cancelAll()
         }
+
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+        winner?.copy(elapsedMs = elapsedMs)
+            ?.also { Log.d(TAG, "Download line adopted: ${it.name} ${it.speedKbps}KB/s ${elapsedMs}ms") }
+            ?: DownloadEndpoint("原始地址", downloadUrl, -1L, false).also {
+                Log.w(TAG, "No endpoint answered within ${PROBE_BUDGET_MS}ms, using original URL")
+            }
     }
 
     /** 从代理地址里还原出 GitHub 直链；不是代理地址就原样返回。 */
@@ -558,14 +490,14 @@ class UpdateChecker(private val context: Context) {
      *
      * 拉 128KB 做样本：够区分快慢，单条线路只多花约 0.1MB 流量。
      */
-    private fun probeSpeed(url: String): Long? {
+    private fun probeSpeed(url: String, registry: CallRegistry? = null): Long? {
         return try {
             val req = Request.Builder()
                 .url(url)
                 .header("Range", "bytes=0-131071")
                 .build()
             val t0 = System.nanoTime()
-            probeClient.newCall(req).execute().use { resp ->
+            newCall(probeClient, req, registry).execute().use { resp ->
                 if (resp.code != 206 && resp.code !in 200..299 && resp.code !in 300..399) {
                     Log.d(TAG, "probe fail ${resp.code}: ${url.take(60)}")
                     return null
@@ -622,5 +554,13 @@ data class UpdateResult(
     /** APK 的 SHA256（十六进制，小写，无前缀）。为空表示服务端没提供，此时不校验。 */
     val sha256: String = "",
     /** APK 字节数，仅用于进度显示的初值。 */
-    val size: Long = 0L
+    val size: Long = 0L,
+    /** 竞速采纳的线路名（如「线路一·自有服务器」），界面显示用。 */
+    val sourceLine: String = "",
+    /** 最新版发布时间（yyyy-MM-dd），取不到为空。 */
+    val packagedAt: String = "",
+    /** 三条线路全失败/超时。区别于「已是最新」，界面不能把失败显示成最新。 */
+    val checkFailed: Boolean = false,
+    /** 竞速总耗时（毫秒），界面显示采纳线路时带上。 */
+    val checkElapsedMs: Long = 0L
 )

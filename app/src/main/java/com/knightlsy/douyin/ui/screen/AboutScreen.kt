@@ -48,16 +48,11 @@ import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.data.DailyUpdateGate
-import com.knightlsy.douyin.data.ReleaseNotes
 import com.knightlsy.douyin.data.UpdateChecker
 import com.knightlsy.douyin.data.UpdateResult
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URL
 
 
 private data class UpdateInfo(
@@ -80,14 +75,10 @@ private data class UpdateInfo(
     /** 应用内下载校验用；为空表示该线路没提供，此时降级不校验。 */
     val sha256: String = "",
     val size: Long = 0L,
+    /** 三条线路竞速采纳的是哪条，界面显示用。 */
+    val sourceLine: String = "",
+    val checkElapsedMs: Long = 0L,
 )
-
-/** 把 GitHub 的 ISO 时间（2026-10-11T12:34:56Z）转成 2026-10-11 */
-private fun formatPackagedAt(iso: String): String = try {
-    java.time.OffsetDateTime.parse(iso).toLocalDate().toString()
-} catch (_: Exception) {
-    iso.take(10)
-}
 
 /**
  * 检查更新并取更新内容。
@@ -101,107 +92,32 @@ private fun formatPackagedAt(iso: String): String = try {
  * 它只给最新一版的 release_notes，显示单版本内容，但不整块失败。
  */
 /**
- * 手动检查更新的线路。
+ * 手动检查更新：三条线路并发竞速，最先返回有效结果的采纳。
  *
- * 自动 = GitHub 列表优先、失败退自有服务器（原行为）。
- * 线路一/二/三 = 只走这一条，失败就如实报失败，用户换一条再试。
- * 为什么要能手选：默认线路连不上时原来直接弹「检查失败」，用户没有
- * 任何自救手段，只能等。给三条独立线路，哪条通走哪条。
+ * 不再让用户先选线路、也不再单独测速——竞速本身就是测速，
+ * 结果里带采纳的线路名显示给用户。三条全失败才报检查失败。
  */
-private enum class CheckLine(val label: String, val desc: String, val probeUrl: String?) {
-    AUTO("自动", "优先 GitHub，失败自动换自有服务器", null),
-    LINE1("线路一", "自有服务器", UpdateChecker.SERVER_CHECK_URL),
-    LINE2("线路二", "GitHub 直连", UpdateChecker.GITHUB_CHECK_URL),
-    LINE3("线路三", "镜像加速", UpdateChecker.MIRROR_RELEASES_API),
-}
-
-private fun UpdateChecker.GithubReleaseInfo.toUpdateInfo(current: String) = UpdateInfo(
-    hasUpdate = ReleaseNotes.compareVersions(latestVersion, current) > 0,
-    version = latestVersion,
-    downloadUrl = downloadUrl,
-    releaseNotes = notes.text,
-    notesVersionCount = notes.versionCount,
-    packagedAt = publishedAt.let { if (it.isBlank()) "" else formatPackagedAt(it) },
-    sha256 = sha256,
-    size = size,
-)
-
-private suspend fun checkUpdate(
-    context: Context,
-    line: CheckLine = CheckLine.AUTO,
-): UpdateInfo = withContext(Dispatchers.IO) {
-    val current = BuildConfig.VERSION_NAME
-    val checker = UpdateChecker(context)
-
-    fun failed() = UpdateInfo(
-        hasUpdate = false,
-        error = "「${line.label}·${line.desc}」连不上。可以换一条线路再试，或稍后重试。",
-    )
-
-    when (line) {
-        CheckLine.LINE1 -> return@withContext checkFromServer() ?: failed()
-        CheckLine.LINE2 -> return@withContext checker.fetchGithubReleases(current)
-            ?.toUpdateInfo(current) ?: failed()
-        CheckLine.LINE3 -> return@withContext checker.fetchGithubReleases(
-            current, UpdateChecker.MIRROR_RELEASES_API
-        )?.toUpdateInfo(current) ?: failed()
-        CheckLine.AUTO -> Unit
-    }
-
-    val github = checker.fetchGithubReleases(current)
-    if (github != null) return@withContext github.toUpdateInfo(current)
-
-    android.util.Log.w("AboutScreen", "GitHub releases list unavailable, fallback to server")
-    checkFromServer() ?: failed()
-}
-
-/**
- * 自有服务器的 /api/check-update。
- *
- * 返回体形如：
- * {"has_update":true,"version":"1.14.23","download_url":"...","sha256":"...",
- *  "size":11648283,"release_notes":"更新内容：...","published_at":"2026-11-29T13:54:15Z"}
- *
- * 用 org.json 解析而不是正则：body 里有大量换行和中文标点，
- * 正则处理转义容易漏（GitHub 那份就是这么丢的）。
- */
-private fun checkFromServer(): UpdateInfo? = try {
-    val url = URL("${UpdateChecker.API_URL}/api/check-update")
-    val conn = url.openConnection() as java.net.HttpURLConnection
-    conn.connectTimeout = 8_000
-    conn.readTimeout = 8_000
-    conn.setRequestProperty("User-Agent", "DouyinDownloader-Android")
-    val json = try {
-        conn.inputStream.use { it.bufferedReader().readText() }
-    } finally {
-        conn.disconnect()
-    }
-
-    val obj = org.json.JSONObject(json)
-    val version = obj.optString("version")
-    if (version.isBlank()) {
-        null
-    } else {
-        UpdateInfo(
-            // 服务器说 has_update 也未必真的更新（缓存/回滚可能返回旧版号），
-            // 再比一次版本号，避免把「装回旧版」当成更新推给用户。
-            hasUpdate = obj.optBoolean("has_update") &&
-                ReleaseNotes.compareVersions(version, BuildConfig.VERSION_NAME) > 0,
-            version = version,
-            downloadUrl = obj.optString("download_url"),
-            // 这条路只有最新一版的内容。仍然过一遍 markdown 清理，
-            // 保证和 GitHub 那条路显示出来的格式是同一套。
-            releaseNotes = ReleaseNotes.toPlainText(obj.optString("release_notes")),
-            sha256 = obj.optString("sha256"),
-            size = obj.optLong("size"),
-            packagedAt = obj.optString("published_at").let {
-                if (it.isBlank()) "" else formatPackagedAt(it)
-            }
+private suspend fun checkUpdate(context: Context): UpdateInfo {
+    val result = UpdateChecker(context).checkForUpdate(BuildConfig.VERSION_NAME)
+    if (result.checkFailed) {
+        return UpdateInfo(
+            hasUpdate = false,
+            error = "三条线路（自有服务器 / GitHub 直连 / 镜像加速）都没返回有效结果，" +
+                "请检查网络后重试。",
         )
     }
-} catch (e: Exception) {
-    android.util.Log.w("AboutScreen", "server check failed: ${e.message?.take(60)}")
-    null
+    return UpdateInfo(
+        hasUpdate = result.hasUpdate,
+        version = result.version,
+        downloadUrl = result.downloadUrl,
+        releaseNotes = result.releaseNotes,
+        notesVersionCount = result.notesVersionCount,
+        packagedAt = result.packagedAt,
+        sha256 = result.sha256,
+        size = result.size,
+        sourceLine = result.sourceLine,
+        checkElapsedMs = result.checkElapsedMs,
+    )
 }
 
 /**
@@ -223,34 +139,14 @@ fun AboutScreen() {
     val githubUrl = "https://github.com/knightlsy/DouyinDownloader"
 
     var showUpdateDialog by remember { mutableStateOf(false) }
-    var showLinePicker by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isChecking by remember { mutableStateOf(false) }
-    var lastLine by remember { mutableStateOf(CheckLine.AUTO) }
-    // 线路延迟：null=没测过，-1=不通，>=0 为毫秒
-    var latencies by remember { mutableStateOf<Map<CheckLine, Long?>>(emptyMap()) }
-    var isProbing by remember { mutableStateOf(false) }
 
-    fun runProbe() {
-        scope.launch {
-            isProbing = true
-            val checker = UpdateChecker(context)
-            latencies = coroutineScope {
-                CheckLine.values().filter { it.probeUrl != null }.map { line ->
-                    async { line to checker.probeLatencyMs(line.probeUrl!!) }
-                }.awaitAll().toMap()
-            }
-            isProbing = false
-        }
-    }
-
-    // 检查动作抽成一个本地函数：线路选择和失败弹窗里的「换线路」共用同一条路径，
-    // 保证重试走的就是首次检查的逻辑，不会出现两条实现漂移。
-    fun runCheck(line: CheckLine) {
-        lastLine = line
+    // 点「检查更新」直接三线并发竞速，不再先选线路；失败弹窗的重试走同一条路径。
+    fun runCheck() {
         scope.launch {
             isChecking = true
-            val info = checkUpdate(context, line)
+            val info = checkUpdate(context)
             isChecking = false
             updateInfo = info
             showUpdateDialog = true
@@ -311,9 +207,9 @@ fun AboutScreen() {
 
             Spacer(Modifier.height(6.dp))
             BgGhostButton(
-                text = if (isChecking) "正在检查…" else "检查更新",
+                text = if (isChecking) "正在检查（三线竞速）…" else "检查更新",
                 enabled = !isChecking,
-                onClick = { showLinePicker = true },
+                onClick = { runCheck() },
             )
 
             Spacer(Modifier.height(26.dp))
@@ -384,72 +280,6 @@ fun AboutScreen() {
         }
     }
 
-    /* ── 线路选择弹窗 ── */
-    if (showLinePicker) {
-        AlertDialog(
-            onDismissRequest = { showLinePicker = false },
-            containerColor = c.paper,
-            shape = RoundedCornerShape(BgRadius.r2),
-            title = {
-                Text(
-                    text = "选择检查线路",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = c.ink,
-                )
-            },
-            text = {
-                Column {
-                    CheckLine.values().forEach { line ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    showLinePicker = false
-                                    runCheck(line)
-                                }
-                                .padding(vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = line.label,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.ink,
-                                modifier = Modifier.width(64.dp),
-                            )
-                            Text(
-                                text = line.desc,
-                                fontSize = 12.5.sp,
-                                color = c.ink2,
-                                modifier = Modifier.weight(1f),
-                            )
-                            val ms = latencies[line]
-                            if (line.probeUrl != null && latencies.containsKey(line)) {
-                                Text(
-                                    text = if (ms == null) "不通" else "${ms} ms",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    color = if (ms == null) c.ink3 else c.accent,
-                                )
-                            }
-                        }
-                        if (line != CheckLine.values().last()) BgHair()
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { runProbe() }, enabled = !isProbing) {
-                    Text(if (isProbing) "测速中…" else "测速", color = c.accent)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLinePicker = false }) {
-                    Text("取消", color = c.ink3)
-                }
-            },
-        )
-    }
-
     /* ── 更新弹窗 ── */
     if (showUpdateDialog) {
         val info = updateInfo
@@ -482,28 +312,11 @@ fun AboutScreen() {
                     // 直接 info.error 编译器未必认账。
                     val checkError = info?.error
                     if (checkError != null) {
-                        // 错误态：显示失败原因，并给出换线路入口 ——
-                        // 默认线路连不上时用户能自己换一条，不用干等。
                         Text(
                             text = checkError,
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.ink2,
                         )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = "换一条线路：",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = c.ink,
-                        )
-                        CheckLine.values().filter { it != lastLine }.forEach { line ->
-                            TextButton(onClick = {
-                                showUpdateDialog = false
-                                runCheck(line)
-                            }) {
-                                Text("${line.label} · ${line.desc}", color = c.accent)
-                            }
-                        }
                     } else {
                         Text(
                             text = "当前版本: v${BuildConfig.VERSION_NAME}",
@@ -524,6 +337,15 @@ fun AboutScreen() {
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = "最后更新: ${info.packagedAt}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                color = c.ink3,
+                            )
+                        }
+                        if (info != null && info.sourceLine.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "采纳线路: ${info.sourceLine} · ${info.checkElapsedMs}ms",
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.5.sp,
                                 color = c.ink3,
@@ -566,14 +388,14 @@ fun AboutScreen() {
                     info?.error != null -> {
                         TextButton(onClick = {
                             showUpdateDialog = false
-                            runCheck(lastLine)
+                            runCheck()
                         }) {
-                            Text("重试本线路", color = c.accent)
+                            Text("重新检查", color = c.accent)
                         }
                     }
                     info?.hasUpdate == true && info.downloadUrl.isNotBlank() -> {
                         // 应用内下载：把结果递给 ForceUpdateFlow，
-                        // 复用它那条测速选线 → 下载 → 校验 → 安装的完整链路，
+                        // 复用它那条下载选线竞速 → 下载 → 校验 → 安装的完整链路，
                         // 不再跳浏览器让用户自己找下载文件。
                         TextButton(onClick = {
                             showUpdateDialog = false
@@ -586,6 +408,8 @@ fun AboutScreen() {
                                     notesVersionCount = info.notesVersionCount,
                                     sha256 = info.sha256,
                                     size = info.size,
+                                    sourceLine = info.sourceLine,
+                                    packagedAt = info.packagedAt,
                                 )
                             )
                         }) {

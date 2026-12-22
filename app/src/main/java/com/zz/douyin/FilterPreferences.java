@@ -29,7 +29,6 @@ public final class FilterPreferences {
     public static final String KEY_SKIP_ADS = "skip_ads";
     public static final String KEY_SKIP_IMAGES = "skip_images";
     public static final String KEY_SKIP_LIVES = "skip_lives";
-    public static final String KEY_SKIP_VIDEOS = "skip_videos";
     public static final String KEY_VIDEO_KEYWORDS = "video_keywords";
     /*
      * 以下三个**都有完整 hook 链路，但此前一直没有 UI 入口**（现已补上）：
@@ -69,17 +68,6 @@ public final class FilterPreferences {
      */
     public static final String KEY_COMMENT_DOWNLOAD = "comment_download";
 
-    /*
-     * 暂停视频时的一次性使用提示（ImmersiveUi.maybeShowPauseHint）。
-     *
-     * 放 content_filter 这一组的原因和 KEY_LOG_ENABLED 一样：hook 跑在抖音进程，
-     * 只能读远程偏好，App 私有偏好读不到。
-     *
-     * 默认 true：提示只在进程内弹一次，关掉它的用户必须是自己主动关的，
-     * 不能因为「拿不到偏好」就静默不弹（读不到 ≠ 用户关掉）。
-     */
-    public static final String KEY_PAUSE_HINT_ENABLED = "pause_hint_enabled";
-
     /** 清晰度选项：跟随抖音自动调整。 */
     public static final String QUALITY_AUTO = "auto";
     /** 清晰度选项：始终选择可用档位中最高的。 */
@@ -89,7 +77,6 @@ public final class FilterPreferences {
     public static final boolean DEFAULT_SKIP_ADS = true;
     public static final boolean DEFAULT_SKIP_IMAGES = true;
     public static final boolean DEFAULT_SKIP_LIVES = true;
-    public static final boolean DEFAULT_SKIP_VIDEOS = false;
     public static final boolean DEFAULT_SHOW_DANMAKU = false;
     public static final boolean DEFAULT_DOUBLE_TAP_COMMENTS = false;
     public static final boolean DEFAULT_HIDE_FLUX_COMPONENTS = false;
@@ -104,9 +91,6 @@ public final class FilterPreferences {
 
     /** 评论区媒体下载：新功能默认关，愿意用的人自己开。 */
     public static final boolean DEFAULT_COMMENT_DOWNLOAD = false;
-
-    /** 暂停提示：默认开，行为与「读不到偏好」时的容错一致（null → true）。 */
-    public static final boolean DEFAULT_PAUSE_HINT_ENABLED = true;
 
     private FilterPreferences() {
     }
@@ -128,7 +112,6 @@ public final class FilterPreferences {
                 DEFAULT_SKIP_ADS,
                 DEFAULT_SKIP_IMAGES,
                 DEFAULT_SKIP_LIVES,
-                DEFAULT_SKIP_VIDEOS,
                 ""
         );
     }
@@ -141,7 +124,6 @@ public final class FilterPreferences {
                 preferences.getBoolean(KEY_SKIP_ADS, DEFAULT_SKIP_ADS),
                 preferences.getBoolean(KEY_SKIP_IMAGES, DEFAULT_SKIP_IMAGES),
                 preferences.getBoolean(KEY_SKIP_LIVES, DEFAULT_SKIP_LIVES),
-                preferences.getBoolean(KEY_SKIP_VIDEOS, DEFAULT_SKIP_VIDEOS),
                 preferences.getString(KEY_VIDEO_KEYWORDS, "")
         );
     }
@@ -205,22 +187,6 @@ public final class FilterPreferences {
         );
     }
 
-    /**
-     * 暂停提示开关。
-     *
-     * preferences == null 时返回 true —— 照抄 readModuleEnabled / readImmersiveEnabled
-     * 的容错：onPackageReady 阶段远程偏好可能整个拿不到（safeRemotePrefs 失败即 null），
-     * 那时既不能误关（用户没关过）也不能误开一个用户明确关掉的功能，而这一项的
-     * 默认值本来就是 true，所以「读不到」按默认走。
-     */
-    public static boolean readPauseHintEnabled(SharedPreferences preferences) {
-        return preferences == null
-                || preferences.getBoolean(
-                KEY_PAUSE_HINT_ENABLED,
-                DEFAULT_PAUSE_HINT_ENABLED
-        );
-    }
-
     public static String readVideoQuality(SharedPreferences preferences) {
         if (preferences == null) {
             return DEFAULT_VIDEO_QUALITY;
@@ -248,11 +214,6 @@ public final class FilterPreferences {
         public final boolean skipAds;
         public final boolean skipImages;
         public final boolean skipLives;
-        /**
-         * 已停用：FeedContentTracker 里的「整条 feed 全跳过」分支已移除。
-         * 字段保留只为让 prefs 里可能存在的旧值不报错，读到的值不再产生任何行为。
-         */
-        public final boolean skipVideos;
         public final String keywordText;
         private final List<String> keywords;
 
@@ -260,13 +221,11 @@ public final class FilterPreferences {
                 boolean skipAds,
                 boolean skipImages,
                 boolean skipLives,
-                boolean skipVideos,
                 String keywordText
         ) {
             this.skipAds = skipAds;
             this.skipImages = skipImages;
             this.skipLives = skipLives;
-            this.skipVideos = skipVideos;
             this.keywordText = keywordText == null ? "" : keywordText;
             this.keywords = parseKeywords(this.keywordText);
         }

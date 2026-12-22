@@ -78,10 +78,12 @@ import java.util.Set;
  *       <td>点击监听 {@code X.1SW0.onClick} 里
  *           {@code if ((zLIZJ || LIZIZ()) && (dialog = fn.a.LIZIZ) != null) dialog.dismiss()}
  *           —— 点完让宿主自己把面板关掉（Dialog 是从模板抄来的 {@code a} 字段）。</td></tr>
- *   <tr><td>{@code LJIILJJIL()Z}</td><td>跑我们的下载，返回 true</td>
- *       <td>点击监听里 {@code if (!adapter.LJLJJLL(...)) { item.LIZ.LJIILJJIL(); ... }} ——
- *           这就是每项的「执行动作」。宿主的 {@code DownloadFunction} 也是覆写它。</td></tr>
- *   <tr><td>{@code LJIIJ()/LJII()}</td><td>"下载"</td>
+ *   <tr><td>{@code LJIILIIL()Z}</td><td>跑我们的下载，返回 true</td>
+ *       <td>41.6.0 静态核对：点击监听先过 adapter 点击保护，再调
+ *           {@code function.LJIILIIL()} —— 这才是每项的「执行动作」，
+ *           宿主的 {@code DownloadFunction} 也是覆写它。旧注释误记为
+ *           {@code LJIILJJIL()Z}，实际该名是单参 void，不是点击。</td></tr>
+ *   <tr><td>{@code LJIIJ()/LJII()}</td><td>"无水印下载"</td>
  *       <td>bind 里 {@code name.setText(item.LIZ.LJIIJ())}（offset 0x724-0x72e）。</td></tr>
  *   <tr><td>{@code LJIIIIZZ()/LJIIIZ()}</td><td>我们自己的 key</td>
  *       <td>{@code LJLJJLL} 里 {@code getDisabledShareEntryToast(LJIIIIZZ())} 非空就会
@@ -107,8 +109,8 @@ final class ShareFunctionEntry {
     private static final String FUNCTION_CLASS =
             "com.ss.android.ugc.aweme.im.share.aweme.only.sharepanel.core.IShareFunction";
 
-    /** 图标下面那行字。 */
-    private static final String TITLE = "下载";
+    /** 图标下面那行字。和宿主自带「下载」区分开，表明走的是无水印链路。 */
+    private static final String TITLE = "无水印下载";
     /** 宿主用来查「这一项被禁用了吗」的 key，用自己的保证查不到。 */
     private static final String ENTRY_KEY = "zz_douyin_download_entry";
 
@@ -181,7 +183,7 @@ final class ShareFunctionEntry {
     /**
      * 点击保护：宿主点击监听先调 {@code adapter.LJLJJLL(context, item, pos, Function0)}，
      * 它返回 true 就把点击**吞掉**（被禁用 / 被 IImShareCallback 拦截），根本走不到
-     * {@code LJIILJJIL()}。我们那一项必须永远放行，否则点了没反应。
+     * {@code LJIILIIL()}。我们那一项必须永远放行，否则点了没反应。
      *
      * <p>只对**我们自己的项**改返回值，宿主其它项原样 {@code chain.proceed()}。
      * 41.6.0 起方法名为 LJLIL，旧版 LJLJJLL 仍按相同签名兼容。
@@ -619,31 +621,42 @@ final class ShareFunctionEntry {
     /** 我们自己定的返回值；不归我们管的方法返回 {@link #NOT_HANDLED}。 */
     private static Object ourValue(Method method, List<Object> args) {
         Class<?> returnType = method.getReturnType();
+        boolean noArg = method.getParameterCount() == 0;
         switch (method.getName()) {
             case "LJIIJ":
             case "LJII":
                 // 标题：bind 里 name.setText(LJIIJ())
-                return String.class.isAssignableFrom(returnType) ? TITLE : NOT_HANDLED;
+                return noArg && String.class.isAssignableFrom(returnType)
+                        ? TITLE : NOT_HANDLED;
             case "LJIIIIZZ":
             case "LJIIIZ":
-                // key：LJLJJLL 用它查「这一项被禁用了吗」，用自己的保证查不到
-                return String.class.isAssignableFrom(returnType) ? ENTRY_KEY : NOT_HANDLED;
-            case "LJIILJJIL":
-                // 点击动作：X.1SW0.onClick 里 item.LIZ.LJIILJJIL()
-                if (returnType == boolean.class || returnType == Boolean.class) {
+                // key：点击保护用它查「这一项被禁用了吗」，用自己的保证查不到
+                return noArg && String.class.isAssignableFrom(returnType)
+                        ? ENTRY_KEY : NOT_HANDLED;
+            case "LJIILIIL":
+                // 点击动作（41.6.0 实测）：名字+无参+boolean 返回三重校验。
+                // 旧代码认的 LJIILJJIL()Z 不存在，点下去走的是模板的宿主动作。
+                if (noArg && booleanOrBoolean(returnType)) {
                     SharePanelInjector.startDownload(null);
                     return Boolean.TRUE;
                 }
                 return NOT_HANDLED;
+            case "LJIILJJIL":
+                // 实际是 LJIILJJIL(单参)V（基类空实现），不是点击。
+                // 空实现放行，绝不转发模板、更不能当点击触发下载。
+                return returnType == void.class ? null : NOT_HANDLED;
             case "LIZJ":
                 // false = 可用（true 会 setAlpha(0.34f) 置灰）
-                return booleanOrBoolean(returnType) ? Boolean.FALSE : NOT_HANDLED;
+                return noArg && booleanOrBoolean(returnType)
+                        ? Boolean.FALSE : NOT_HANDLED;
             case "LIZIZ":
                 // true = 点完让宿主 dismiss 面板
-                return booleanOrBoolean(returnType) ? Boolean.TRUE : NOT_HANDLED;
+                return noArg && booleanOrBoolean(returnType)
+                        ? Boolean.TRUE : NOT_HANDLED;
             case "LJIJ":
                 // true ⇒ getItemViewType 恒 2（经典 ViewHolder）+ 徽标走「不 inflate」分支
-                return booleanOrBoolean(returnType) ? Boolean.TRUE : NOT_HANDLED;
+                return noArg && booleanOrBoolean(returnType)
+                        ? Boolean.TRUE : NOT_HANDLED;
             case "LJIIZILJ":
             case "LJIILL":
                 // 面板侧回调，模板的行为不该替我们跑：直接空实现
