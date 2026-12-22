@@ -137,12 +137,27 @@ final class ImagePickerDialog {
         root.setBackground(GlassStyle.panelBackground(palette, density, GlassStyle.RADIUS_DP));
         root.setOnClickListener(v -> { });
 
+        // 标题行：标题 + 全选胶囊。原来全选/取消/下载三键挤底部一行，
+        // 「下载 128 张」+大字体+小屏必然互相挤压截断，挪上来后底部只剩两键。
+        LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(activity);
         title.setText("选择要下载的图片");
         title.setTextSize(17f);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setTextColor(contentColor);
-        root.addView(title);
+        header.addView(title, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView toggleAll = new TextView(activity);
+        toggleAll.setTextSize(13.5f);
+        toggleAll.setTextColor(contentColor);
+        toggleAll.setBackground(GlassStyle.capsule(density, palette.chip, palette.chipStroke, 999));
+        toggleAll.setMinHeight(px(density, 36));
+        toggleAll.setGravity(Gravity.CENTER);
+        toggleAll.setPadding(px(density, 14), px(density, 6), px(density, 14), px(density, 6));
+        header.addView(toggleAll);
+        root.addView(header);
 
         final TextView summary = new TextView(activity);
         summary.setTextSize(12.5f);
@@ -162,10 +177,13 @@ final class ImagePickerDialog {
         int maxRowsByHeight = Math.max(1,
                 (int) (screenHeight * 0.55f) / Math.max(1, cellSize + px(density, 6)));
         int visibleRows = Math.min(Math.min(rows, 4), maxRowsByHeight);
+        // 横屏/小高屏封顶：标题+底部按钮约占 230dp，网格再高就把按钮顶出屏；
+        // 封顶后网格自己滚动，至少露 80dp
+        int gridHeight = Math.min(
+                visibleRows * cellSize + Math.max(0, visibleRows - 1) * px(density, 6),
+                Math.max(px(density, 80), screenHeight - px(density, 250)));
         grid.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                visibleRows * cellSize + Math.max(0, visibleRows - 1) * px(density, 6)
-        ));
+                ViewGroup.LayoutParams.MATCH_PARENT, gridHeight));
 
         /*
          * 点击格子时要刷新「已选 N / M 张」和「下载 N 张」这两个文案，
@@ -194,20 +212,6 @@ final class ImagePickerDialog {
         actions.setGravity(Gravity.CENTER_VERTICAL);
         actions.setPadding(0, px(density, 16), 0, 0);
 
-        TextView toggleAll = new TextView(activity);
-        toggleAll.setTextSize(13.5f);
-        toggleAll.setTextColor(contentColor);
-        toggleAll.setBackground(GlassStyle.capsule(density, palette.chip, palette.chipStroke, 999));
-        // 底部三键热区 ≥44dp（审查条目 12：此前全选约 32dp、取消/确认约 40dp）
-        toggleAll.setMinHeight(px(density, 44));
-        toggleAll.setGravity(Gravity.CENTER);
-        toggleAll.setPadding(px(density, 16), px(density, 8), px(density, 16), px(density, 8));
-        actions.addView(toggleAll);
-
-        View spacer = new View(activity);
-        spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
-        actions.addView(spacer);
-
         TextView cancel = new TextView(activity);
         cancel.setText("取消");
         cancel.setTextSize(14.5f);
@@ -216,7 +220,9 @@ final class ImagePickerDialog {
         cancel.setMinHeight(px(density, 44));
         cancel.setGravity(Gravity.CENTER);
         cancel.setPadding(px(density, 14), px(density, 10), px(density, 14), px(density, 10));
-        actions.addView(cancel);
+        cancel.setMaxLines(1);
+        actions.addView(cancel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         View actionGap = new View(activity);
         actionGap.setLayoutParams(new LinearLayout.LayoutParams(px(density, 10), 1));
         actions.addView(actionGap);
@@ -229,7 +235,9 @@ final class ImagePickerDialog {
         confirm.setMinHeight(px(density, 44));
         confirm.setGravity(Gravity.CENTER);
         confirm.setPadding(px(density, 18), px(density, 10), px(density, 18), px(density, 10));
-        actions.addView(confirm);
+        confirm.setMaxLines(1);
+        actions.addView(confirm, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
 
         root.addView(actions);
 

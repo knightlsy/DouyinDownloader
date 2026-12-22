@@ -12,6 +12,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.List;
@@ -53,6 +54,7 @@ final class GlassChooser {
             }
             float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
             int screenWidth = activity.getResources().getDisplayMetrics().widthPixels;
+            int screenHeight = activity.getResources().getDisplayMetrics().heightPixels;
 
             dialog = new Dialog(activity);
             final Dialog shown = dialog;
@@ -76,7 +78,6 @@ final class GlassChooser {
 
             LinearLayout card = new LinearLayout(activity);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(GlassStyle.panelBackground(palette, density, GlassStyle.RADIUS_DP));
             card.setPadding(
                     GlassStyle.dp(density, CONTENT_PADDING_DP),
                     GlassStyle.dp(density, 20),
@@ -115,6 +116,7 @@ final class GlassChooser {
                 }
                 row.setTextColor(primary ? palette.accentInk : palette.item);
                 row.setGravity(Gravity.CENTER);
+                row.setMaxLines(2);
                 row.setMinHeight(GlassStyle.dp(density, ROW_MIN_HEIGHT_DP));
                 row.setPadding(GlassStyle.dp(density, 16), 0, GlassStyle.dp(density, 16), 0);
                 row.setBackground(primary
@@ -166,7 +168,23 @@ final class GlassChooser {
             cancelParams.topMargin = GlassStyle.dp(density, 10);
             card.addView(cancel, cancelParams);
 
-            FrameLayout column = GlassStyle.shadowed(activity, card, density, GlassStyle.RADIUS_DP);
+            // 横屏/大字体时选项多会超高：卡片外套限高 ScrollView，超了内部滚，
+            // 不把取消按钮顶出屏幕。玻璃背景挂在 ScrollView 上随卡片一起。
+            ScrollView scroll = new ScrollView(activity) {
+                @Override
+                protected void onMeasure(int widthSpec, int heightSpec) {
+                    int cap = Math.max(GlassStyle.dp(density, 200),
+                            screenHeight - GlassStyle.dp(density, 96));
+                    super.onMeasure(widthSpec,
+                            MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST));
+                }
+            };
+            scroll.setBackground(GlassStyle.panelBackground(palette, density, GlassStyle.RADIUS_DP));
+            scroll.setVerticalScrollBarEnabled(false);
+            scroll.addView(card, new ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            FrameLayout column = GlassStyle.shadowed(activity, scroll, density, GlassStyle.RADIUS_DP);
             columnRef[0] = column;
             FrameLayout.LayoutParams columnParams = new FrameLayout.LayoutParams(
                     panelWidth + shadowMargin * 2,
