@@ -520,8 +520,12 @@ internal fun TabBar(
             // 左边缘对不齐 —— 一眼就能看出来的栅格破坏。
             .padding(start = BgSpace.gutter, end = BgSpace.gutter)
             .fillMaxWidth()
-            // heightIn（审查 33）：大字体时 Tab 栏能长高不裁字
-            .heightIn(min = 56.dp)
+            // 固定 56dp，不能用 heightIn(min=56)：内部 BoxWithConstraints/Row/
+            // TabItem 全是 fillMaxSize，heightIn 只给下限时整栏会撑满 Column
+            // 剩余高度，把 weight(1f) 内容区挤成 0（2026-12-23 真机事故：
+            // 巨型空白玻璃卡 + Tab 文字浮在屏幕中部）。11sp 文字 fontScale
+            // 1.3× 约 14.3sp，56dp 内放得下，大字体不裁字。
+            .height(56.dp)
             // 不再采 Haze：Tab 栏现在固定在内容动画之外，背后是各页面的标题栏
             // 而不是滚动的列表，采样意义不大；半透明 + 细边就够，也省掉一层模糊开销。
             // 注意去掉 shadow：clip=false 的阴影边缘处最深，浅色底上看着就是一圈灰线
