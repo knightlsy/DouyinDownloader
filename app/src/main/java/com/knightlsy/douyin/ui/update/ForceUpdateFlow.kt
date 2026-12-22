@@ -158,13 +158,12 @@ fun ForceUpdateFlow(context: Context) {
     }
 
 
-    /* 不再在启动那一刻查更新。
+    /* 启动检查在 MainViewModel 里跑（每次冷启动查一次，解析时不再查），
+     * 查完把结果 publish 到 DailyUpdateGate，这边只负责接住并弹窗。
+     * AboutScreen 手动检查到新版本点「应用内下载更新」也走同一条 publish，
+     * 复用这里的测速选线 → 下载 → 校验 → 安装链路。
      *
-     * 原来这里是 LaunchedEffect(Unit) { checkForUpdate(...) }，每次冷启动都发一次
-     * 请求，而绝大多数启动用户根本不会解析视频。现在改成「每天第一次解析时」查：
-     * MainViewModel 查完把结果 publish 到 DailyUpdateGate，这边只负责接住并弹窗。
-     *
-     * 查不到、超时、已是最新 —— 那边都不会 publish，所以这里不弹，用户照常解析。
+     * 查不到、超时、已是最新 —— 那边都不会 publish，所以这里不弹。
      */
     LaunchedEffect(Unit) {
         DailyUpdateGate.pending.collect { result ->

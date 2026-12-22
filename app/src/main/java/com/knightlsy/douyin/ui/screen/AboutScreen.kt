@@ -47,9 +47,14 @@ import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.data.DailyUpdateGate
 import com.knightlsy.douyin.data.ReleaseNotes
 import com.knightlsy.douyin.data.UpdateChecker
+import com.knightlsy.douyin.data.UpdateResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URL
@@ -72,6 +77,9 @@ private data class UpdateInfo(
      * 把「我查不到」伪装成「你没问题」，用户会因此错过真实的更新。
      */
     val error: String? = null,
+    /** 应用内下载校验用；为空表示该线路没提供，此时降级不校验。 */
+    val sha256: String = "",
+    val size: Long = 0L,
 )
 
 /** 把 GitHub 的 ISO 时间（2026-10-11T12:34:56Z）转成 2026-10-11 */
@@ -100,11 +108,11 @@ private fun formatPackagedAt(iso: String): String = try {
  * 为什么要能手选：默认线路连不上时原来直接弹「检查失败」，用户没有
  * 任何自救手段，只能等。给三条独立线路，哪条通走哪条。
  */
-private enum class CheckLine(val label: String, val desc: String) {
-    AUTO("自动", "优先 GitHub，失败自动换自有服务器"),
-    LINE1("线路一", "自有服务器"),
-    LINE2("线路二", "GitHub 直连"),
-    LINE3("线路三", "镜像加速"),
+private enum class CheckLine(val label: String, val desc: String, val probeUrl: String?) {
+    AUTO("自动", "优先 GitHub，失败自动换自有服务器", null),
+    LINE1("线路一", "自有服务器", UpdateChecker.SERVER_CHECK_URL),
+    LINE2("线路二", "GitHub 直连", UpdateChecker.GITHUB_CHECK_URL),
+    LINE3("线路三", "镜像加速", UpdateChecker.MIRROR_RELEASES_API),
 }
 
 private fun UpdateChecker.GithubReleaseInfo.toUpdateInfo(current: String) = UpdateInfo(
@@ -114,6 +122,8 @@ private fun UpdateChecker.GithubReleaseInfo.toUpdateInfo(current: String) = Upda
     releaseNotes = notes.text,
     notesVersionCount = notes.versionCount,
     packagedAt = publishedAt.let { if (it.isBlank()) "" else formatPackagedAt(it) },
+    sha256 = sha256,
+    size = size,
 )
 
 private suspend fun checkUpdate(
@@ -182,6 +192,8 @@ private fun checkFromServer(): UpdateInfo? = try {
             // 这条路只有最新一版的内容。仍然过一遍 markdown 清理，
             // 保证和 GitHub 那条路显示出来的格式是同一套。
             releaseNotes = ReleaseNotes.toPlainText(obj.optString("release_notes")),
+            sha256 = obj.optString("sha256"),
+            size = obj.optLong("size"),
             packagedAt = obj.optString("published_at").let {
                 if (it.isBlank()) "" else formatPackagedAt(it)
             }
@@ -215,6 +227,22 @@ fun AboutScreen() {
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isChecking by remember { mutableStateOf(false) }
     var lastLine by remember { mutableStateOf(CheckLine.AUTO) }
+    // 线路延迟：null=没测过，-1=不通，>=0 为毫秒
+    var latencies by remember { mutableStateOf<Map<CheckLine, Long?>>(emptyMap()) }
+    var isProbing by remember { mutableStateOf(false) }
+
+    fun runProbe() {
+        scope.launch {
+            isProbing = true
+            val checker = UpdateChecker(context)
+            latencies = coroutineScope {
+                CheckLine.values().filter { it.probeUrl != null }.map { line ->
+                    async { line to checker.probeLatencyMs(line.probeUrl!!) }
+                }.awaitAll().toMap()
+            }
+            isProbing = false
+        }
+    }
 
     // 检查动作抽成一个本地函数：线路选择和失败弹窗里的「换线路」共用同一条路径，
     // 保证重试走的就是首次检查的逻辑，不会出现两条实现漂移。
@@ -389,13 +417,32 @@ fun AboutScreen() {
                                 color = c.ink,
                                 modifier = Modifier.width(64.dp),
                             )
-                            Text(text = line.desc, fontSize = 12.5.sp, color = c.ink2)
+                            Text(
+                                text = line.desc,
+                                fontSize = 12.5.sp,
+                                color = c.ink2,
+                                modifier = Modifier.weight(1f),
+                            )
+                            val ms = latencies[line]
+                            if (line.probeUrl != null && latencies.containsKey(line)) {
+                                Text(
+                                    text = if (ms == null) "不通" else "${ms} ms",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    color = if (ms == null) c.ink3 else c.accent,
+                                )
+                            }
                         }
                         if (line != CheckLine.values().last()) BgHair()
                     }
                 }
             },
             confirmButton = {
+                TextButton(onClick = { runProbe() }, enabled = !isProbing) {
+                    Text(if (isProbing) "测速中…" else "测速", color = c.accent)
+                }
+            },
+            dismissButton = {
                 TextButton(onClick = { showLinePicker = false }) {
                     Text("取消", color = c.ink3)
                 }
@@ -525,15 +572,24 @@ fun AboutScreen() {
                         }
                     }
                     info?.hasUpdate == true && info.downloadUrl.isNotBlank() -> {
+                        // 应用内下载：把结果递给 ForceUpdateFlow，
+                        // 复用它那条测速选线 → 下载 → 校验 → 安装的完整链路，
+                        // 不再跳浏览器让用户自己找下载文件。
                         TextButton(onClick = {
                             showUpdateDialog = false
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl))
+                            DailyUpdateGate.publish(
+                                UpdateResult(
+                                    hasUpdate = true,
+                                    version = info.version,
+                                    downloadUrl = info.downloadUrl,
+                                    releaseNotes = info.releaseNotes,
+                                    notesVersionCount = info.notesVersionCount,
+                                    sha256 = info.sha256,
+                                    size = info.size,
                                 )
-                            }
+                            )
                         }) {
-                            Text("下载更新", color = c.accent)
+                            Text("应用内下载更新", color = c.accent)
                         }
                     }
                     else -> {

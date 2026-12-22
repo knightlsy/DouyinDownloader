@@ -101,6 +101,37 @@ class MainViewModel @JvmOverloads constructor(
                 Log.w("MainVM", "Restore pending tasks failed: ${e.message}")
             }
         }
+        checkUpdateOnStartup()
+    }
+
+    /**
+     * 每次启动自动检查更新（2026-12-22 改：原来是每天第一次解析时查，
+     * 用户要求启动就查、解析时不要再查）。
+     *
+     * 后台静默跑：查不到 / 超时 / 已是最新都不打扰用户；
+     * 只有明确有新版本才 publish 给 ForceUpdateFlow 弹窗。
+     * 不再用每日门控 —— 每次冷启动都查，ViewModel 只创建一次，
+     * 天然不会重复触发。
+     */
+    private fun checkUpdateOnStartup() {
+        viewModelScope.launch {
+            try {
+                LogStore.i("update", "启动更新检查开始")
+                val check = runCatching {
+                    withTimeoutOrNull(UPDATE_CHECK_TIMEOUT_MS) {
+                        UpdateChecker(getApplication()).checkForUpdate(BuildConfig.VERSION_NAME)
+                    }
+                }.getOrNull()
+                if (check != null && check.hasUpdate) {
+                    LogStore.i("update", "发现新版本 ${check.version}")
+                    DailyUpdateGate.publish(check)
+                } else {
+                    LogStore.i("update", if (check == null) "更新检查没拿到结果" else "已是最新版本")
+                }
+            } catch (error: Throwable) {
+                LogStore.w("update", "更新检查异常：${error.message}")
+            }
+        }
     }
 
     /** 解析任务的句柄。没有它就无法中断正在跑的解析 —— 网络卡住时用户只能杀 App。 */
@@ -118,7 +149,7 @@ class MainViewModel @JvmOverloads constructor(
         /** 解析超时：超过这个时间基本可判定网络或链接有问题，不该让用户干等。 */
         const val PARSE_TIMEOUT_MS = 25_000L
 
-        /** 每日更新检查最多等这么久。超时就当没查到，直接解析 —— 不能因为更新服务慢把人卡住。 */
+        /** 启动更新检查最多等这么久。超时就当没查到，不打扰用户。 */
         private const val UPDATE_CHECK_TIMEOUT_MS = 8_000L
     }
 
@@ -321,39 +352,6 @@ class MainViewModel @JvmOverloads constructor(
         val generation = ++parseGeneration
         parseJob = viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isLoading = true, error = null, contentInfo = null, contentType = null)
-
-            /* 每天第一次解析时顺手查一次更新。
-             *
-             * 查失败、超时、拿不到更新信息 —— 一律当作「没有更新」继续解析。
-             * 更新检查是附加动作，绝不能因为它坏了就让用户解析不了视频。
-             * 只有明确查到有新版本才拦人（拦的理由是旧版可能已经解析不了新版抖音链接）。
-             */
-            if (DailyUpdateGate.shouldCheckToday(getApplication()) && DailyUpdateGate.tryAcquire()) {
-                try {
-                    LogStore.i("update", "每日更新检查开始")
-                    val check = runCatching {
-                        withTimeoutOrNull(UPDATE_CHECK_TIMEOUT_MS) {
-                            UpdateChecker(getApplication()).checkForUpdate(BuildConfig.VERSION_NAME)
-                        }
-                    }.getOrNull()
-                    DailyUpdateGate.markChecked(getApplication())
-                    if (check != null && check.hasUpdate) {
-                        LogStore.i("update", "发现新版本 ${check.version}，先更新再继续")
-                        DailyUpdateGate.publish(check)
-                        if (generation == parseGeneration) {
-                            _uiState.value = _uiState.value.copy(isLoading = false)
-                        }
-                        return@launch
-                    }
-                    LogStore.i("update", if (check == null) "更新检查没拿到结果，直接解析" else "已是最新版本，直接解析")
-                } catch (error: Throwable) {
-                    // 走到这里说明 runCatching 都没兜住（比如取 context 失败），同样放行
-                    LogStore.w("update", "更新检查异常，直接解析：${error.message}")
-                    DailyUpdateGate.markChecked(getApplication())
-                } finally {
-                    DailyUpdateGate.release()
-                }
-            }
 
             try {
                 val contentId = repository.extractVideoId(url)
