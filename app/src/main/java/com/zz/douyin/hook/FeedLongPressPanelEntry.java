@@ -3,10 +3,14 @@ package com.zz.douyin.hook;
 import android.app.Activity;
 import android.content.Context;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 /**
  * Feed 长按面板（图文/视频长按弹出的那一排操作）注入「下载」项。
@@ -63,6 +67,20 @@ final class FeedLongPressPanelEntry {
      * 弱引用形同虚设。现在改成「读 item.g 比对 id」，零静态状态、零泄漏。
      */
     private static volatile boolean warnedAwemeFieldMissing;
+
+    /**
+     * 跨分组去重（2026-12-23 真机事故：三个分组各出现一个「保存至相册」）。
+     *
+     * <p>列表构建方法每个配置分组各调一次、每组是不同的 List，原来只查
+     * 「当前 List 里有没有我们的 id」——每组都查不到，于是每组各注入一份。
+     * 同一面板的各分组共享同一份 params 对象（接线时读的就是它），以它为
+     * 身份键记录「这个面板已经处理过」；WeakHashMap 不憋住宿主对象。
+     * 时间窗兜底：params 被宿主复用到下一次打开时，过了窗口仍能再注入；
+     * 同一面板的分组构建在同一帧内，1.5 秒足够覆盖。
+     */
+    private static final long PANEL_DEDUP_WINDOW_MS = 1500L;
+    private static final Map<Object, Long> HANDLED_PANELS = new WeakHashMap<>();
+    private static volatile long lastHandledAtMs;
 
     private FeedLongPressPanelEntry() {
     }
@@ -170,6 +188,35 @@ final class FeedLongPressPanelEntry {
                     "LppDownloadModule.LJJIJ/LJJIJIIJIL 均不存在", null);
         }
 
+        // 标题：宿主下载模块建 View 时把标题写死成字符串资源「保存至相册」
+        // （41.6.0 dex 实查 LJIJJLI(Context,ViewGroup)View 里 view.LLLZ(resId)）。
+        // 只在我们自己的实例上、建完 View 后把文字换成模块标题；按签名找方法
+        // （返回 View、参数 Context+ViewGroup），不认混淆名，找不到就不改名，
+        // 入口照常能用。宿主自己的下载项不受影响（isOurs 门控）。
+        Method buildView = findBuildView(downloadClass);
+        if (buildView != null) {
+            try {
+                module.hook(buildView)
+                        .setId("douyin-lpp-title")
+                        .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object view = chain.proceed();
+                            try {
+                                if (isOurs(chain.getThisObject()) && view instanceof View) {
+                                    retitle((View) view);
+                                }
+                            } catch (Throwable error) {
+                                HookFailure.record(HookFailure.PARSE_FAILED,
+                                        "FeedLongPressPanelEntry.retitle", error);
+                            }
+                            return view;
+                        });
+            } catch (Throwable error) {
+                HookFailure.record(HookFailure.METHOD_ABSENT,
+                        "hook " + buildView.getName() + "（建 View）失败", error);
+            }
+        }
+
         HostMenuInjector.log("长按面板注入已装载");
     }
 
@@ -188,30 +235,106 @@ final class FeedLongPressPanelEntry {
         if (!ImmersiveUi.isModuleEnabled()) {
             return;
         }
+        // 跨分组去重：同一面板的后续分组直接跳过（见 HANDLED_PANELS 说明）。
+        // 只查当前 List 是不够的 —— 每组是不同的 List，查不到上一组的注入。
+        Object panelKey = panelKeyOf(group);
+        if (panelRecentlyHandled(panelKey)) {
+            return;
+        }
         boolean hostHasOwn = false;
         for (Object item : list) {
             if (item == null) {
                 continue;
             }
             if (OUR_ID.equals(readField(item, "g"))) {
-                // 列表构建方法每个配置分组各调一次，同一面板会进来多次：已经加过就不再重复。
+                markPanelHandled(panelKey);
                 return;
             }
             if (downloadClass.isInstance(item)) {
                 hostHasOwn = true;
             }
         }
-        // 宿主自己已经放了这个下载项（视频场景常见），不重复加。
+        // 宿主自己已经放了这个下载项（视频场景常见），不重复加；
+        // 同时记账，后续分组也不再注入，避免和宿主项并排出现两份。
         if (hostHasOwn) {
+            markPanelHandled(panelKey);
             HostMenuInjector.log("长按面板：宿主已有下载项，跳过注入");
             return;
         }
         Object ours = buildItem(group, downloadClass, list);
         if (ours == null) {
+            // 造项失败不记账：下一组还有机会重试，面板不至于完全没入口。
             return;
         }
         list.add(ours);   // ← 唯一一处对宿主 List 的写，已在 caller 的 try/catch 内
+        markPanelHandled(panelKey);
         HostMenuInjector.log("长按面板注入「下载」项成功");
+    }
+
+    /** 面板身份键：各分组共享的 params 对象；拿不到就退 presenter/link，再不行返回 null 走纯时间窗。 */
+    private static Object panelKeyOf(Object group) {
+        Object params = callNoArg(group, "LJIILJJIL");
+        if (params == null) {
+            params = callNoArg(group, "LJIIZILJ");
+        }
+        if (params != null) {
+            return params;
+        }
+        Object presenter = callNoArg(group, "LJIIJJI");
+        return presenter != null ? presenter : callNoArg(group, "LJIILIIL");
+    }
+
+    private static boolean panelRecentlyHandled(Object panelKey) {
+        long now = System.currentTimeMillis();
+        synchronized (HANDLED_PANELS) {
+            if (panelKey != null) {
+                Long at = HANDLED_PANELS.get(panelKey);
+                return at != null && now - at < PANEL_DEDUP_WINDOW_MS;
+            }
+            return now - lastHandledAtMs < PANEL_DEDUP_WINDOW_MS;
+        }
+    }
+
+    private static void markPanelHandled(Object panelKey) {
+        long now = System.currentTimeMillis();
+        synchronized (HANDLED_PANELS) {
+            lastHandledAtMs = now;
+            if (panelKey != null) {
+                HANDLED_PANELS.put(panelKey, now);
+            }
+        }
+    }
+
+    /** 按签名找建 View 方法：声明在下载模块类上、返回 View、参数 (Context, ViewGroup)。 */
+    private static Method findBuildView(Class<?> downloadClass) {
+        for (Method method : downloadClass.getDeclaredMethods()) {
+            Class<?>[] types = method.getParameterTypes();
+            if (types.length == 2
+                    && types[0] == Context.class
+                    && types[1] == ViewGroup.class
+                    && View.class.isAssignableFrom(method.getReturnType())) {
+                method.setAccessible(true);
+                return method;
+            }
+        }
+        return null;
+    }
+
+    /** 把我们那项的标题文字换成模块标题。只改写着宿主原名的 TextView，不碰其它文字。 */
+    private static void retitle(View view) {
+        if (view instanceof TextView) {
+            CharSequence text = ((TextView) view).getText();
+            if (text != null && "保存至相册".contentEquals(text)) {
+                ((TextView) view).setText("无水印下载");
+            }
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                retitle(group.getChildAt(i));
+            }
+        }
     }
 
     /**
