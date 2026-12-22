@@ -45,6 +45,7 @@ import coil.compose.AsyncImage
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgMotion
 import kotlinx.coroutines.launch
+import androidx.compose.ui.layout.onSizeChanged
 
 /**
  * 全屏看图。
@@ -107,7 +108,7 @@ fun ImageViewerDialog(
 
                 Box(
                     Modifier.fillMaxSize()
-                        .androidx.compose.ui.layout.onSizeChanged { boxSize = it },
+                        .onSizeChanged { boxSize = it },
                     contentAlignment = Alignment.Center,
                 ) {
                     AsyncImage(

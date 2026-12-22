@@ -88,6 +88,7 @@ import java.util.Date
 import java.util.Locale
 import com.knightlsy.douyin.data.ModuleHistoryReader
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 
 /**
  * 下载历史。
@@ -317,7 +318,7 @@ fun HistoryScreen(
                             onDone = { focusManager.clearFocus() }
                         ),
                         modifier = Modifier.fillMaxWidth()
-                            .androidx.compose.ui.semantics.semantics {
+                            .semantics {
                                 contentDescription = "搜索历史记录"
                             },
                     )

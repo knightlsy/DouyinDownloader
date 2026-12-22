@@ -48,6 +48,7 @@ import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import kotlinx.coroutines.delay
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 
 /**
  * 链接输入卡。
@@ -158,7 +159,7 @@ fun LinkInputCard(
                     keyboardActions = KeyboardActions(onGo = { submit() }),
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
                     modifier = Modifier.fillMaxWidth()
-                        .androidx.compose.ui.semantics.semantics {
+                        .semantics {
                             contentDescription = "抖音分享链接输入框"
                         },
                 )
