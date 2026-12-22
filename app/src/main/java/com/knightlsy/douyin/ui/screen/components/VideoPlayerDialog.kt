@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -22,7 +23,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -103,6 +103,11 @@ fun VideoPlayerDialog(
     videoUrl: String,
     onDownload: (String) -> Unit,
     onDismiss: () -> Unit,
+    /**
+     * 右上下载键文案。主页是直接建任务（「下载此视频」）；
+     * 历史页是跳回主页重新解析，调用方传「重新解析下载」，同名不同义要分开。
+     */
+    downloadLabel: String = "下载此视频",
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
@@ -159,10 +164,15 @@ fun VideoPlayerDialog(
     // 正确做法是调用方维护「播放中 3 秒自动隐藏 / 暂停立即显示 / 点画面唤出」。
     var isPlaying by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
+    // 播放错误态：本地文件被删/损坏、直链失效时原来只有黑屏无解释
+    var playerError by remember(videoUrl) { mutableStateOf<String?>(null) }
 
     DisposableEffect(exoPlayer) {
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                playerError = "播放失败，文件可能已不存在或已损坏，也可能是播放地址已失效"
+            }
         }
         exoPlayer.addListener(listener)
         onDispose { exoPlayer.removeListener(listener) }
@@ -298,20 +308,67 @@ fun VideoPlayerDialog(
                 )
             }
 
-            // 右上：下载当前视频
+            // 播放错误覆盖层：说明 + 重试/关闭，不留黑屏猜
+            playerError?.let { message ->
+                Column(
+                    Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        text = message,
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.9f),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
+                                .pressable(onClick = {
+                                    playerError = null
+                                    exoPlayer.prepare()
+                                    exoPlayer.playWhenReady = true
+                                })
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .background(c.accent)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("重试", fontSize = 13.sp, color = c.accentInk)
+                        }
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
+                                .pressable(onClick = onDismiss)
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .background(Color.White.copy(alpha = 0.16f))
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("关闭", fontSize = 13.sp, color = Color.White)
+                        }
+                    }
+                }
+            }
+
+            // 右上：下载当前视频（热区补到 44dp，原来约 30dp 高）
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
+                    .heightIn(min = 44.dp)
                     .pressable(onClick = { onDownload(videoUrl) })
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.accent)
-                    .padding(horizontal = 13.dp, vertical = 9.dp)
+                    .padding(horizontal = 13.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "↓  下载此视频",
+                    text = "↓  $downloadLabel",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     letterSpacing = 1.0.sp,
                     color = c.accentInk,
                 )

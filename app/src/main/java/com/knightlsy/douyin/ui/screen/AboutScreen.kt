@@ -3,9 +3,8 @@ package com.knightlsy.douyin.ui.screen
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,25 +34,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.BuildConfig
+import com.knightlsy.douyin.data.DailyUpdateGate
+import com.knightlsy.douyin.data.UpdateChecker
+import com.knightlsy.douyin.data.UpdateResult
 import com.knightlsy.douyin.ui.components.BgGhostButton
 import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
+import com.knightlsy.douyin.ui.theme.BgAboutCyan
+import com.knightlsy.douyin.ui.theme.BgAboutPurple
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
-import com.knightlsy.douyin.data.DailyUpdateGate
-import com.knightlsy.douyin.data.UpdateChecker
-import com.knightlsy.douyin.data.UpdateResult
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
+
+/**
+ * 青紫点缀色：只用在关于页标题下的一条细渐变线，与后台看板的青紫呼应。
+ * App 身份仍是暖黑+橙/绿，这两个色不进主题 token、不做别处装饰。
+ */
 
 private data class UpdateInfo(
     val hasUpdate: Boolean,
@@ -62,7 +67,7 @@ private data class UpdateInfo(
     val releaseNotes: String = "",
     /** [releaseNotes] 里合并了几个版本的更新内容。>1 时界面上提示「含 N 个版本」。 */
     val notesVersionCount: Int = 1,
-    /** 最后一次完成打包的日期（yyyy-MM-dd），取自 Release 的发布时间 */
+    /** 发布日期（yyyy-MM-dd），取自 Release 的发布时间 */
     val packagedAt: String = "",
     /**
      * 检查失败的原因。null = 检查成功。
@@ -77,7 +82,6 @@ private data class UpdateInfo(
     val size: Long = 0L,
     /** 三条线路竞速采纳的是哪条，界面显示用。 */
     val sourceLine: String = "",
-    val checkElapsedMs: Long = 0L,
 )
 
 /**
@@ -102,8 +106,7 @@ private suspend fun checkUpdate(context: Context): UpdateInfo {
     if (result.checkFailed) {
         return UpdateInfo(
             hasUpdate = false,
-            error = "三条线路（自有服务器 / GitHub 直连 / 镜像加速）都没返回有效结果，" +
-                "请检查网络后重试。",
+            error = "暂时连不上更新服务器，请检查网络后重试。",
         )
     }
     return UpdateInfo(
@@ -116,14 +119,13 @@ private suspend fun checkUpdate(context: Context): UpdateInfo {
         sha256 = result.sha256,
         size = result.size,
         sourceLine = result.sourceLine,
-        checkElapsedMs = result.checkElapsedMs,
     )
 }
 
 /**
  * 关于页。
  *
- * 内容一项没删：软件信息、10 项技术架构、8 项功能特性、开源信息、更新检查。
+ * 内容：软件信息、技术架构（合并成 5 行）、10 项功能特性、开源信息、更新检查。
  * 但把旧版的「图标 + 卡片 + 分组标题」全部拆掉，换成
  * 「等宽小节标签 + 细线 + 左边标签右边值」的排版。
  *
@@ -188,12 +190,26 @@ fun AboutScreen() {
                     Text(
                         text = "无水印 · 图集下载",
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
+                        fontSize = 10.5.sp,
                         letterSpacing = 1.4.sp,
                         color = c.ink3,
                     )
                 }
             }
+
+            // 青紫细线：全 App 只此一处，与后台看板呼应，不改配色身份
+            Spacer(Modifier.height(14.dp))
+            Box(
+                Modifier
+                    .width(48.dp)
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(BgAboutCyan, BgAboutPurple)
+                        )
+                    )
+            )
 
             Spacer(Modifier.height(26.dp))
             BgSectionLabel("软件信息")
@@ -207,7 +223,7 @@ fun AboutScreen() {
 
             Spacer(Modifier.height(6.dp))
             BgGhostButton(
-                text = if (isChecking) "正在检查（三线竞速）…" else "检查更新",
+                text = if (isChecking) "正在检查更新…" else "检查更新",
                 enabled = !isChecking,
                 onClick = { runCheck() },
             )
@@ -218,22 +234,17 @@ fun AboutScreen() {
             BgHair()
 
             KVRow("开发语言", "Kotlin")
-            KVRow("UI 框架", "Jetpack Compose")
-            KVRow("设计规范", "Material Design 3")
-            KVRow("网络库", "OkHttp3")
-            KVRow("JSON 解析", "Gson")
-            KVRow("图片加载", "Coil")
-            KVRow("视频播放", "Media3 ExoPlayer")
-            KVRow("异步处理", "Kotlin Coroutines")
-            KVRow("状态管理", "StateFlow")
-            KVRow("本地数据库", "Room")
+            KVRow("UI 框架", "Jetpack Compose · Material 3")
+            KVRow("网络与数据", "OkHttp · Gson · Room")
+            KVRow("图片与视频", "Coil · Media3 ExoPlayer")
+            KVRow("异步与状态", "Coroutines · StateFlow")
 
             Spacer(Modifier.height(26.dp))
-            BgSectionLabel("功能特性", accent = "· 8 项")
+            BgSectionLabel("功能特性", accent = "· 10 项")
             Spacer(Modifier.height(6.dp))
             BgHair()
 
-            listOf(
+            val features = listOf(
                 "无水印下载抖音视频",
                 "支持图集批量下载",
                 "自动解析短链接",
@@ -241,8 +252,11 @@ fun AboutScreen() {
                 "断点续传与自动重试",
                 "实时下载进度通知",
                 "下载历史记录管理",
+                "抖音增强模块（抖音内长按/分享面板下载）",
+                "续火花（自动续好友火花）",
                 "深色模式支持",
-            ).forEachIndexed { i, t ->
+            )
+            features.forEachIndexed { i, t ->
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -250,14 +264,14 @@ fun AboutScreen() {
                     Text(
                         text = (i + 1).toString().padStart(2, '0'),
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp,
+                        fontSize = 10.5.sp,
                         letterSpacing = 0.6.sp,
                         color = c.ink3,
                         modifier = Modifier.width(26.dp),
                     )
                     Text(t, fontSize = 13.sp, color = c.ink2)
                 }
-                if (i != 7) BgHair()
+                if (i != features.lastIndex) BgHair()
             }
 
             Spacer(Modifier.height(26.dp))
@@ -270,8 +284,15 @@ fun AboutScreen() {
             BgGhostButton(
                 text = "访问 GitHub 仓库",
                 onClick = {
-                    runCatching {
+                    try {
                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(githubUrl)))
+                    } catch (e: Exception) {
+                        // 没浏览器/被系统拦下时不能静默没反应
+                        Toast.makeText(
+                            context,
+                            "无法打开浏览器，请手动访问 github.com/knightlsy/DouyinDownloader",
+                            Toast.LENGTH_LONG,
+                        ).show()
                     }
                 },
             )
@@ -336,7 +357,16 @@ fun AboutScreen() {
                         if (info != null && info.packagedAt.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "最后更新: ${info.packagedAt}",
+                                text = "发布日期: ${info.packagedAt}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.5.sp,
+                                color = c.ink3,
+                            )
+                        }
+                        if (info != null && info.hasUpdate && info.size > 0L) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "安装包大小: 约 %.1f MB".format(info.size / 1048576.0),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.5.sp,
                                 color = c.ink3,
@@ -345,7 +375,8 @@ fun AboutScreen() {
                         if (info != null && info.sourceLine.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "采纳线路: ${info.sourceLine} · ${info.checkElapsedMs}ms",
+                                // 人话版：只说从哪确认到的，不报竞速耗时
+                                text = "已通过${info.sourceLine.substringAfter('·', info.sourceLine)}确认更新信息",
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.5.sp,
                                 color = c.ink3,
@@ -397,6 +428,8 @@ fun AboutScreen() {
                         // 应用内下载：把结果递给 ForceUpdateFlow，
                         // 复用它那条下载选线竞速 → 下载 → 校验 → 安装的完整链路，
                         // 不再跳浏览器让用户自己找下载文件。
+                        // manual=true：这是用户手动触发的，更新弹窗允许
+                        // 关闭/取消，不像冷启动强制更新那样全屏锁定。
                         TextButton(onClick = {
                             showUpdateDialog = false
                             DailyUpdateGate.publish(
@@ -410,6 +443,7 @@ fun AboutScreen() {
                                     size = info.size,
                                     sourceLine = info.sourceLine,
                                     packagedAt = info.packagedAt,
+                                    manual = true,
                                 )
                             )
                         }) {

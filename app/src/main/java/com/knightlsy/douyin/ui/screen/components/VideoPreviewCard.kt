@@ -2,8 +2,6 @@ package com.knightlsy.douyin.ui.screen.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +21,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,7 +29,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.formatCount
@@ -77,11 +74,22 @@ fun VideoPreviewCard(
                 .background(c.raise)
                 .pressable(pressedScale = 0.985f, onClick = onPlay)
         ) {
-            AsyncImage(
+            // 封面加载失败给占位说明，不留一块无解释的深色底
+            SubcomposeAsyncImage(
                 model = video.coverUrl,
                 contentDescription = video.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
+                error = {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "封面加载失败",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            color = c.ink3,
+                        )
+                    }
+                },
             )
 
             // 左上角：分辨率
@@ -95,9 +103,10 @@ fun VideoPreviewCard(
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = "${video.height}p",
+                        // 分辨率档位按短边算：竖屏 1080x1920 是 1080p，不是「1920p」
+                        text = "${minOf(video.width, video.height)}p",
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 8.5.sp,
+                        fontSize = 10.5.sp,
                         letterSpacing = 0.5.sp,
                         color = c.accentInk,
                     )
@@ -117,7 +126,7 @@ fun VideoPreviewCard(
                     Text(
                         text = formatDuration(video.duration),
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 9.sp,
+                        fontSize = 10.5.sp,
                         color = Color.White,
                     )
                 }
@@ -210,9 +219,10 @@ private fun MonoMeta(text: String) {
     Text(
         text = text,
         fontFamily = FontFamily.Monospace,
-        fontSize = 9.5.sp,
+        fontSize = 10.5.sp,
         letterSpacing = 0.2.sp,
         color = c.ink3,
         maxLines = 1,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
     )
 }

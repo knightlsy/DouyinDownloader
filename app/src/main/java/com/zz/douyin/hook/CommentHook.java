@@ -2,6 +2,7 @@ package com.zz.douyin.hook;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -161,7 +162,7 @@ final class CommentHook {
 
     private static WeakReference<TextView> saveButton = new WeakReference<>(null);
     private static Runnable hideButton;
-    private static AlertDialog chooser;
+    private static Dialog chooser;
 
     private CommentHook() {
     }
@@ -866,12 +867,14 @@ final class CommentHook {
 
         removeSaveButton();
         TextView button = new TextView(activity);
-        button.setText("↓\n评论");
+        // 入口文案统一叫法（审查 31）：与分享面板一致叫「无水印下载」，
+        // 不再是只有内部才懂的「↓评论」
+        button.setText("无水印\n下载");
         button.setTextColor(Color.WHITE);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         button.setGravity(Gravity.CENTER);
         button.setIncludeFontPadding(false);
-        button.setContentDescription("保存该评论的图片或语音");
+        button.setContentDescription("无水印下载该评论的图片或语音");
         button.setClickable(true);
         button.setFocusable(true);
         button.setElevation(dp(decor, 6));
@@ -973,9 +976,32 @@ final class CommentHook {
             return;
         }
         dismissChooser();
+        // 评论 chooser 复用玻璃弹窗（审查 31：此前是系统 AlertDialog，
+        // 与作品下载的玻璃弹窗是两套语言）；失败退回 AlertDialog 降级。
+        // 标题与分享面板入口统一叫「无水印下载」。
+        try {
+            Dialog glass = GlassChooser.show(activity, "无水印下载", labels, which -> {
+                try {
+                    startDownload(activity, media, imageKind.get(which));
+                } catch (Throwable error) {
+                    Log.w(TAG, "comment chooser pick failed", error);
+                }
+            });
+            if (glass != null) {
+                chooser = glass;
+                chooser.setOnDismissListener(dialog -> {
+                    if (chooser == dialog) {
+                        chooser = null;
+                    }
+                });
+                return;
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "comment glass chooser unavailable, fallback", error);
+        }
         try {
             chooser = new AlertDialog.Builder(activity)
-                    .setTitle("保存评论媒体")
+                    .setTitle("无水印下载")
                     .setItems(labels.toArray(new String[0]), (dialog, which) -> {
                         // 回调跑在宿主点击分发里，抛异常就是崩宿主，必须隔离。
                         try {
@@ -999,7 +1025,7 @@ final class CommentHook {
     }
 
     private static void dismissChooser() {
-        AlertDialog current = chooser;
+        Dialog current = chooser;
         chooser = null;
         if (current != null) {
             try {

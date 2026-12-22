@@ -108,8 +108,8 @@ final class CommentItemEntry {
             "androidx.fragment.app.DialogFragment";
 
     /** 图标下面那行字。图片带张数（「下载图片（3 张）」），语音只有一条不带数。 */
-    private static final String TITLE_IMAGES = "下载图片";
-    private static final String TITLE_AUDIO = "下载语音";
+    private static final String TITLE_IMAGES = "无水印下载图片";
+    private static final String TITLE_AUDIO = "无水印下载语音";
 
     private static String titleFor(boolean images, int count) {
         if (!images) {

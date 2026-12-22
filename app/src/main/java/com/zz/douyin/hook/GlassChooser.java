@@ -3,6 +3,7 @@ package com.zz.douyin.hook;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
@@ -282,10 +283,13 @@ final class GlassChooser {
             column.addView(shadowed(activity, panel, density));
 
             // ── 取消单独一组 ──
+            // 取消与选项区分（审查 31：此前同色同字重）：取消用 medium 字重
+            // + 标题色（更实），选项保持 regular —— iOS alert 的取消就是加粗的
             TextView cancel = new TextView(activity);
             cancel.setText("取消");
             cancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
-            cancel.setTextColor(itemColor);
+            cancel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            cancel.setTextColor(titleColor);
             cancel.setGravity(Gravity.CENTER);
             cancel.setMinHeight(dp(density, ROW_MIN_HEIGHT_DP));
             cancel.setBackground(rowBackground(density, pressedColor));
@@ -435,16 +439,111 @@ final class GlassChooser {
         return states;
     }
 
-    /** 跟随抖音当前的深色/浅色；读不到时按浅色处理（白玻璃上的深字最稳）。 */
+    /**
+     * 判宿主当前深浅（审查条目 31）。
+     *
+     * 此前只看系统 uiMode：系统浅色 + 抖音深色（抖音内单独开深色）时，
+     * 面板按浅色画、压在深色画面上对比度靠运气。现在先采样宿主自己的
+     * 背景色算亮度（复用选图弹窗的 luminance 方案）：decor 背景 →
+     * 主题 colorBackground / windowBackground 属性，任一拿到实色就以
+     * 亮度为准；全拿不到才退回 uiMode。任何一步失败不抛，降级链完整，
+     * 调用方还有 AlertDialog 兜底。
+     */
     private static boolean isDark(Activity activity) {
         try {
+            Integer sampled = sampleHostBackground(activity);
+            if (sampled != null) {
+                boolean dark = relativeLuminance(sampled) <= 0.5;
+                Log.i(TAG, "glass chooser theme: sampled=#"
+                        + Integer.toHexString(sampled) + " dark=" + dark);
+                return dark;
+            }
             int uiMode = activity.getResources().getConfiguration().uiMode
                     & Configuration.UI_MODE_NIGHT_MASK;
             return uiMode == Configuration.UI_MODE_NIGHT_YES;
         } catch (Throwable error) {
-            Log.w(TAG, "glass chooser: read uiMode failed, assume light", error);
+            Log.w(TAG, "glass chooser: theme probe failed, assume light", error);
             return false;
         }
+    }
+
+    /** 采样宿主背景实色；拿不到返回 null（调用方退 uiMode）。 */
+    private static Integer sampleHostBackground(Activity activity) {
+        try {
+            View decor = activity.getWindow() == null
+                    ? null : activity.getWindow().getDecorView();
+            Integer fromDecor = solidColorOf(decor == null ? null : decor.getBackground());
+            if (fromDecor != null) {
+                return fromDecor;
+            }
+            // 内容根视图的背景（抖音页面底色常挂在这里）
+            if (decor instanceof ViewGroup group && group.getChildCount() > 0) {
+                Integer fromContent = solidColorOf(group.getChildAt(0).getBackground());
+                if (fromContent != null) {
+                    return fromContent;
+                }
+            }
+            for (int attr : new int[]{
+                    android.R.attr.colorBackground,
+                    android.R.attr.windowBackground}) {
+                TypedValue value = new TypedValue();
+                if (!activity.getTheme().resolveAttribute(attr, value, true)) {
+                    continue;
+                }
+                if (value.type >= TypedValue.TYPE_FIRST_COLOR_INT
+                        && value.type <= TypedValue.TYPE_LAST_COLOR_INT
+                        && Color.alpha(value.data) > 0) {
+                    return value.data | 0xFF000000;
+                }
+                if (value.resourceId != 0) {
+                    try {
+                        Integer fromDrawable = solidColorOf(
+                                activity.getResources().getDrawable(
+                                        value.resourceId, activity.getTheme()));
+                        if (fromDrawable != null) {
+                            return fromDrawable;
+                        }
+                    } catch (Throwable ignored) {
+                        // 资源是图片/选择器就跳过，继续试下一个属性
+                    }
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "glass chooser: sample host background failed", error);
+        }
+        return null;
+    }
+
+    /** drawable 是实色（或渐变取首色）时返回其颜色，否则 null。 */
+    private static Integer solidColorOf(Drawable drawable) {
+        if (drawable instanceof ColorDrawable colorDrawable) {
+            int color = colorDrawable.getColor();
+            return Color.alpha(color) > 0 ? (color | 0xFF000000) : null;
+        }
+        if (drawable instanceof GradientDrawable gradient) {
+            try {
+                int[] colors = gradient.getColors();
+                if (colors != null && colors.length > 0
+                        && Color.alpha(colors[0]) > 0) {
+                    return colors[0] | 0xFF000000;
+                }
+                ColorStateList solid = gradient.getColor();
+                if (solid != null && Color.alpha(solid.getDefaultColor()) > 0) {
+                    return solid.getDefaultColor() | 0xFF000000;
+                }
+            } catch (Throwable ignored) {
+                // getColors/getColor 在个别 ROM 上可能抛，拿不到就退 uiMode
+            }
+        }
+        return null;
+    }
+
+    /** 相对亮度（与 ImagePickerDialog 同一公式）：0 纯黑，1 纯白。 */
+    private static double relativeLuminance(int color) {
+        double r = ((color >> 16) & 0xFF) / 255.0;
+        double g = ((color >> 8) & 0xFF) / 255.0;
+        double b = (color & 0xFF) / 255.0;
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     }
 
     /**

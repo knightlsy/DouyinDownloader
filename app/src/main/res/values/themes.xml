@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.DouyinDownloader" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@android:color/white</item>
-        <item name="android:colorPrimary">#FE2C55</item>
-        <item name="android:colorAccent">#25F4EE</item>
+        <!-- 冷启动首帧底色与 Compose 浅色 paper (#F2EFEB) 对齐，避免白闪；
+             primary/accent 用现行身份色：橙 #AC4A1B（浅底压暗档）/ 绿 #287A60 -->
+        <item name="android:windowBackground">#F2EFEB</item>
+        <item name="android:colorPrimary">#AC4A1B</item>
+        <item name="android:colorAccent">#287A60</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>

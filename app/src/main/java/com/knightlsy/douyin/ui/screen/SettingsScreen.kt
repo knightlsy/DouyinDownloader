@@ -14,15 +14,12 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,8 +45,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -64,7 +62,6 @@ import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.components.pressable
-import com.knightlsy.douyin.ui.components.pressFeedbackOnly
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
@@ -85,7 +82,10 @@ import com.zz.douyin.XposedServiceBridge
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import android.content.SharedPreferences
 import android.widget.Toast
+import java.io.File
+import kotlinx.coroutines.CancellationException
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.text.BasicTextField
@@ -190,7 +190,6 @@ fun SettingsScreen(
              * prefs() 返回 null，UI 上整块置灰 —— 不让用户拨一个空开关。
              */
             var bridgeConnected by remember { mutableStateOf(XposedServiceBridge.isConnected()) }
-            var bridgeDesc by remember { mutableStateOf(XposedServiceBridge.describe()) }
             // 总开关初值给 false，不是 true：FilterPreferences.readModuleEnabled 对
             // prefs == null 返回 true（把「读不到」当成「开」），UI 若也默认 true，
             // 就会出现「显示成开、其实读不到」的错觉。真实值只在 prefs 拿到时才写进来。
@@ -230,6 +229,20 @@ fun SettingsScreen(
             // 续火花：独立偏好组（spark），只读它自己的总开关键。
             // 同样不给 true 的初值 —— 读不到就是读不到，不能显示成「已开启」。
             var sparkEnabled by remember { mutableStateOf(false) }
+            // 清背景图是不可撤销操作（ViewModel 直接删文件），先确认再执行
+            var clearBackdropDialogOpen by remember { mutableStateOf(false) }
+            var cacheDialogOpen by remember { mutableStateOf(false) }
+            /** 缓存总大小（字节），null = 还没算完。遍历目录放 IO，不堵首帧。 */
+            var cacheSizeBytes by remember { mutableStateOf<Long?>(null) }
+
+            fun refreshCacheSize() {
+                scope.launch(Dispatchers.IO) {
+                    val size = cacheDirs(context).sumOf { dirSize(it) }
+                    withContext(Dispatchers.Main) { cacheSizeBytes = size }
+                }
+            }
+
+            LaunchedEffect(Unit) { refreshCacheSize() }
 
             // 从远程偏好重读全部开关。service 绑定是异步的，
             // 首次进入设置页时可能还没连上，所以连接状态变化也要触发重读。
@@ -240,7 +253,6 @@ fun SettingsScreen(
                 // 这里全部下沉到 IO，读成一份快照再回主线程一次性写状态。
                 scope.launch(Dispatchers.IO) {
                     val conn = XposedServiceBridge.isConnected()
-                    val desc = XposedServiceBridge.describe()
                     val prefs = XposedServiceBridge.prefs()
                     val mEnabled = prefs?.let { FilterPreferences.readModuleEnabled(it) }
                     val iEnabled = prefs?.let { FilterPreferences.readImmersiveEnabled(it) }
@@ -256,7 +268,6 @@ fun SettingsScreen(
                     val sEnabled = sparkPrefs?.getBoolean(SparkPreferences.KEY_ENABLED, false)
                     withContext(Dispatchers.Main) {
                         bridgeConnected = conn
-                        bridgeDesc = desc
                         // prefs 拿不到（服务未连接）时只更新连接状态，保留上一次的值
                         if (mEnabled != null) {
                             moduleEnabled = mEnabled
@@ -288,36 +299,80 @@ fun SettingsScreen(
                 onDispose { XposedServiceBridge.removeListener(listener) }
             }
 
-            // 写不进去（service 断开）就什么都不做，UI 那边已经置灰了
-            fun writeModulePref(key: String, value: Boolean) {
-                XposedServiceBridge.prefs()?.edit()?.putBoolean(key, value)?.apply()
-            }
-
-            fun writeModulePrefString(key: String, value: String) {
-                XposedServiceBridge.prefs()?.edit()?.putString(key, value)?.apply()
-            }
-
-            // 续火花写的是 spark 那组远程偏好，键名与 hook 侧 SparkPreferences.KEY_ENABLED 一致。
-            // 用 commit() 而不是 apply()：写失败（返回 false）必须能报出来，
-            // 否则用户看到开关拨过去了、hook 侧读到的还是旧值。
-            fun writeSparkEnabled(enabled: Boolean) {
-                val prefs = XposedServiceBridge.prefs(SparkPreferences.NAME)
-                if (prefs == null) {
-                    Toast.makeText(context, "未连接 LSPosed，未保存", Toast.LENGTH_SHORT).show()
-                    return
-                }
-                val ok = prefs.edit()
-                    .putBoolean(SparkPreferences.KEY_ENABLED, enabled)
-                    .commit()
-                if (ok) {
-                    sparkEnabled = enabled
+            /*
+             * 所有远程偏好写入统一走 commit() + 失败回滚 + Toast。
+             *
+             * 以前只有续火花开关这么做，其余开关用 apply() 且不查 prefs 是否为 null：
+             * 服务中途断开时用户拨一排开关，界面全是新状态，抖音里毫无变化，
+             * 重进设置页才被打回原形 —— 典型的「设置坏了」。
+             * 现在写入失败（未连接 / commit 返回 false / 抛异常）一律把本地状态
+             * 回滚到拨动前的值并明确告诉用户没保存。
+             */
+            fun commitRemotePref(
+                prefsName: String?,
+                edit: (SharedPreferences.Editor) -> SharedPreferences.Editor,
+                onRollback: () -> Unit,
+            ): Boolean {
+                val prefs = if (prefsName == null) {
+                    XposedServiceBridge.prefs()
                 } else {
+                    XposedServiceBridge.prefs(prefsName)
+                }
+                if (prefs == null) {
+                    onRollback()
+                    Toast.makeText(context, "抖音增强未连接，未保存", Toast.LENGTH_SHORT).show()
+                    return false
+                }
+                val ok = try {
+                    edit(prefs.edit()).commit()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!ok) {
+                    onRollback()
                     Toast.makeText(
                         context,
-                        "写入失败，hook 侧读到的还是旧值",
+                        "保存失败，已恢复原来的设置",
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
+                return ok
+            }
+
+            fun writeModulePref(
+                key: String,
+                value: Boolean,
+                onRollback: () -> Unit,
+            ): Boolean = commitRemotePref(null, { it.putBoolean(key, value) }, onRollback)
+
+            /** 三档选择一次写两个互斥布尔：同一个 commit，要么都成要么都回滚。 */
+            fun writeModulePrefs(
+                pairs: List<Pair<String, Boolean>>,
+                onRollback: () -> Unit,
+            ): Boolean = commitRemotePref(
+                null,
+                { editor -> pairs.fold(editor) { acc, (k, v) -> acc.putBoolean(k, v) } },
+                onRollback,
+            )
+
+            fun writeModulePrefString(
+                key: String,
+                value: String,
+                onRollback: () -> Unit,
+            ): Boolean = commitRemotePref(null, { it.putString(key, value) }, onRollback)
+
+            // 续火花写的是 spark 那组远程偏好，键名与 hook 侧 SparkPreferences.KEY_ENABLED 一致。
+            // 本地状态只在 commit 成功后才更新，失败时界面保持原样（天然回滚）。
+            fun writeSparkEnabled(enabled: Boolean) {
+                val previous = sparkEnabled
+                val ok = commitRemotePref(
+                    SparkPreferences.NAME,
+                    { it.putBoolean(SparkPreferences.KEY_ENABLED, enabled) },
+                    onRollback = { sparkEnabled = previous },
+                )
+                if (ok) sparkEnabled = enabled
             }
 
             // 关键词分隔符归一化：中文逗号/顿号/分号都换成英文逗号。
@@ -326,10 +381,10 @@ fun SettingsScreen(
             fun normalizeKeywords(raw: String): String =
                 raw.replace("，", ",").replace("、", ",").replace("；", ",")
 
-            BgSectionLabel("外观", accent = null)
+            BgSectionLabel("外观与背景", accent = null)
 
             SettingsCard(
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 10.dp),
             ) {
                 Text(
                     text = "主题",
@@ -343,17 +398,11 @@ fun SettingsScreen(
                     selected = themeMode,
                     onSelect = onSelectTheme,
                 )
-            }
-
-            Spacer(Modifier.height(22.dp))
-            BgSectionLabel("背景", accent = null)
-
-            SettingsCard(
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 10.dp),
-            ) {
+                Spacer(Modifier.height(14.dp))
+                RowDivider()
                 SettingsSwitchRow(
                     title = "强调色跟随背景图",
-                    description = "从背景图取色替代橙色。关闭时固定用橙色 #FF7A3A",
+                    description = "从背景图取色作为强调色；关闭时用默认橙色",
                     checked = accentFromWallpaper,
                     onChange = ::toggleAccentFromWallpaper,
                 )
@@ -404,7 +453,7 @@ fun SettingsScreen(
                             Modifier
                                 .heightIn(min = 44.dp)
                                 .clip(RoundedCornerShape(BgRadius.r1))
-                                .pressable(onClick = onClearBackdrop)
+                                .pressable(onClick = { clearBackdropDialogOpen = true })
                                 .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -425,30 +474,29 @@ fun SettingsScreen(
                         color = c.accent,
                     )
                 }
-                RowDivider()
             }
 
             Spacer(Modifier.height(22.dp))
-            BgSectionLabel("增强模块", accent = null)
+            BgSectionLabel("抖音增强", accent = null)
             /*
              * Xposed 功能已经内置在本应用里，不再需要单独装一个模块。
              * 开关写的是 FilterPreferences（content_filter 这个 prefs），
              * hook 侧通过 getRemotePreferences 读同一个文件 —— 名字必须严格一致，
              * 换成别的 prefs 名开关就形同虚设。
              *
-             * ## 两层渐进披露
-             * 第一层：总开关 module_enabled。关着时下面一项都不显示（不是置灰）——
-             * 模块停用时这些开关拨了也不会有任何效果（hook 压根没装，
-             * DouyinModule.onPackageReady 直接 return），平铺着只会让人以为「改了会生效」。
-             * 第二层：每个功能各自一个开关，打开才展开它自己的子项。
-             * 子项只在父开关打开时出现，收起时整块从布局里摘掉。
+             * ## 展示口径
+             * 总开关 module_enabled 关着或未连接时，子项整块置灰预览（不隐藏）：
+             * 没启用的人也要能看到启用后能获得什么、连接方法写在哪。
+             * 置灰是真禁用（整行 toggleable enabled=false / 三档拦截按压），
+             * 不是「点了没反应」。每个功能自己的子项（如保留弹幕、关键词入口）
+             * 仍只在父功能打开时展开。
              */
             SettingsCard(
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
             ) {
                 Column(Modifier.padding(vertical = 14.dp)) {
                     Text(
-                        text = "Xposed 增强（已内置）",
+                        text = "抖音增强",
                         fontFamily = FontFamily.SansSerif,
                         fontSize = 14.5.sp,
                         fontWeight = FontWeight.W500,
@@ -458,34 +506,34 @@ fun SettingsScreen(
                     // 连接状态必须显式显示：没连上时开关是灰的，
                     // 不解释原因用户只会觉得「设置坏了」
                     Text(
-                        // bridgeDesc 形如 "LSPosed · API 102"：API 版本号是 Xposed 术语，
-                        // 普通用户不需要也不理解，可见正文里截掉只留框架名；
-                        // describe() 异常兜底返回「已连接」（无框架名）时显示默认名
+                        // 对用户只用一个叫法「抖音增强」；LSPosed 只出现在
+                        // 下面的连接方法里（那是操作指引，必须点名）。
                         text = if (bridgeConnected) {
-                            val framework = if (" · API " in bridgeDesc) {
-                                bridgeDesc.substringBefore(" · API ")
-                            } else {
-                                "LSPosed"
-                            }
-                            "已连接 · $framework"
+                            "已连接 · 可以修改下面的设置"
                         } else {
-                            "未连接 LSPosed，设置不可修改"
+                            "未连接 · 下面的设置暂时改不了"
                         },
                         fontFamily = FontFamily.SansSerif,
                         fontSize = 11.sp,
                         color = if (bridgeConnected) c.accent else c.ink3,
                     )
-                    // 说明跟着总开关走：总开关关着时一项功能都没展开，
-                    // 「需重启抖音才生效」这类说明只是占地方。
-                    Disclosure(visible = moduleEnabled) {
+                    /*
+                     * 连接说明在未连接 / 未启用时显示，已启用后收起。
+                     * 以前恰好反过来：说明被 moduleEnabled 包住，没启用的人
+                     * 只看到「未连接」+ 灰开关，不知道下一步干嘛。
+                     */
+                    Disclosure(visible = !bridgeConnected || !moduleEnabled) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "在 LSPosed 里启用本应用、作用域勾选抖音，重启抖音后生效。" +
-                                "不启用也完全不影响本应用的下载功能。" +
-                                // 生效时机统一说明：不同开关机制不同（有的 hook 内
-                                // OnSharedPreferenceChangeListener 即时生效，有的需重启），
-                                // 不说明的话用户只能反复试
-                                "开关改动对已打开的抖音页面多数即时生效，部分设置需重启抖音后完全生效。",
+                            text = if (!bridgeConnected) {
+                                "连接方法：在 LSPosed 里启用本应用，作用域勾选抖音，" +
+                                    "然后重启抖音。连上后这里的开关才能改；" +
+                                    "不启用也完全不影响本应用的下载功能。" +
+                                    "下面灰色的是功能预览，开关状态以连上后读到的为准。"
+                            } else {
+                                "打开下面的开关后重启抖音，抖音里的增强功能才会生效。" +
+                                    "下面灰色的是功能预览，启用后才能修改。"
+                            },
                             fontFamily = FontFamily.SansSerif,
                             fontSize = 11.5.sp,
                             lineHeight = 17.sp,
@@ -494,159 +542,243 @@ fun SettingsScreen(
                     }
                 }
                 RowDivider()
+                // 子项只有「已连接且总开关开着」时能改；其余时候置灰预览而不是隐藏，
+                // 让没启用的人也能先看到启用后能获得什么。
+                val moduleEditable = bridgeConnected && moduleEnabled
                 SettingsSwitchRow(
-                    title = "启用模块功能",
+                    title = "启用抖音增强",
                     // 两个方向的实际生效速度不同：
                     // 关 → 开：hook 压根没装（onPackageReady 直接 return），必须重启抖音
                     // 开 → 关：各 hook 内部有 OnSharedPreferenceChangeListener，近似即时
                     // 关着时不提「需重启」：那句说明在打开后的说明段里，这里只留状态。
                     description = when {
                         // 没连上就直说没连上，不要拿「已停用」冒充一个真实状态
-                        !bridgeConnected -> "未连接 LSPosed，无法读取当前状态"
-                        !moduleKnown -> "未连接，状态未知"
-                        moduleEnabled -> "已启用 · 关闭后立刻停止拦截"
-                        else -> "已停用"
+                        !bridgeConnected -> "未连接，暂时改不了"
+                        !moduleKnown -> "正在读取当前状态…"
+                        // 生效时机写在这里：不同开关机制不同（有的即时生效，
+                        // 有的需重启抖音），不说明用户只能反复试
+                        moduleEnabled -> "已启用 · 多数改动对已打开的抖音即时生效，" +
+                            "部分需重启抖音；关闭后抖音里立刻恢复原样"
+                        else -> "已停用 · 打开后重启抖音生效"
                     },
                     checked = moduleEnabled,
                     enabled = bridgeConnected,
                     onChange = { enabled ->
+                        val previous = moduleEnabled
                         moduleEnabled = enabled
-                        writeModulePref(FilterPreferences.KEY_MODULE_ENABLED, enabled)
+                        writeModulePref(
+                            FilterPreferences.KEY_MODULE_ENABLED,
+                            enabled,
+                            onRollback = { moduleEnabled = previous },
+                        )
                     },
                 )
-                Disclosure(visible = moduleEnabled) {
-                    RowDivider()
-                    /*
-                     * 「播放页精简」三档：关 / 精简组件 / 沉浸式。
-                     * 底层仍是原有两个布尔（immersive_enabled 默认开、
-                     * hide_flux_components 默认关），档位互斥写回：
-                     *   关 → 两者都关；精简组件 → 只开 hide；沉浸式 → 只开 immersive。
-                     * 读现有值推导档位：沉浸式开→沉浸式档（历史双开也按沉浸式显示，
-                     * 下次保存写回互斥值）；否则精简开→精简档；都关→关。
-                     * 精简组件需重启抖音（FluxComponentHook install 时读一次）。
-                     */
-                    SettingsSegmentedRow(
-                        title = "播放页精简",
-                        description = when {
-                            immersiveEnabled -> "沉浸式：全屏沉浸、隐藏原生控件"
-                            hideFluxComponents -> "精简组件：移除点赞、标题、音乐封面 · 需重启抖音"
-                            else -> "关：播放页保持抖音原样"
-                        },
-                        options = listOf("关", "精简组件", "沉浸式"),
-                        selectedIndex = when {
-                            immersiveEnabled -> 2
-                            hideFluxComponents -> 1
-                            else -> 0
-                        },
-                        enabled = bridgeConnected,
-                        onSelect = { index ->
-                            immersiveEnabled = index == 2
-                            hideFluxComponents = index == 1
-                            writeModulePref(
-                                FilterPreferences.KEY_IMMERSIVE_ENABLED,
-                                immersiveEnabled,
-                            )
-                            writeModulePref(
-                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS,
-                                hideFluxComponents,
-                            )
-                        },
-                    )
-                    // 子项「保留弹幕」只在沉浸式档显示：hook 侧 show_danmaku
-                    // 只在沉浸式真的生效时才被读到。
-                    Disclosure(visible = immersiveEnabled) {
-                        SettingsSwitchRow(
-                            nested = true,
-                            title = "沉浸式保留弹幕",
-                            description = "全屏沉浸时不隐藏弹幕层（关闭时弹幕随其他浮层一起收起）",
-                            checked = showDanmaku,
-                            enabled = bridgeConnected,
-                            onChange = { enabled ->
-                                showDanmaku = enabled
-                                writeModulePref(FilterPreferences.KEY_SHOW_DANMAKU, enabled)
+                // 子项常驻渲染：未启用/未连接时置灰预览（moduleEditable=false）
+                RowDivider()
+                SettingsGroupLabel("播放页")
+                /*
+                 * 「播放页精简」三档：关 / 精简组件 / 沉浸式。
+                 * 底层仍是原有两个布尔（immersive_enabled 默认开、
+                 * hide_flux_components 默认关），档位互斥写回：
+                 *   关 → 两者都关；精简组件 → 只开 hide；沉浸式 → 只开 immersive。
+                 * 读现有值推导档位：沉浸式开→沉浸式档（历史双开也按沉浸式显示，
+                 * 下次保存写回互斥值）；否则精简开→精简档；都关→关。
+                 * 精简组件需重启抖音（FluxComponentHook install 时读一次）。
+                 */
+                SettingsSegmentedRow(
+                    title = "播放页精简",
+                    description = when {
+                        immersiveEnabled -> "沉浸式：全屏播放，点赞、标题等按钮先收起"
+                        hideFluxComponents -> "精简组件：播放页不再显示点赞按钮、标题和音乐封面" +
+                            "（不影响点赞本身）· 需重启抖音"
+                        else -> "关：播放页保持抖音原样"
+                    },
+                    options = listOf("关", "精简组件", "沉浸式"),
+                    selectedIndex = when {
+                        immersiveEnabled -> 2
+                        hideFluxComponents -> 1
+                        else -> 0
+                    },
+                    enabled = moduleEditable,
+                    onSelect = { index ->
+                        val previousImmersive = immersiveEnabled
+                        val previousHide = hideFluxComponents
+                        immersiveEnabled = index == 2
+                        hideFluxComponents = index == 1
+                        writeModulePrefs(
+                            listOf(
+                                FilterPreferences.KEY_IMMERSIVE_ENABLED to immersiveEnabled,
+                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS to hideFluxComponents,
+                            ),
+                            onRollback = {
+                                immersiveEnabled = previousImmersive
+                                hideFluxComponents = previousHide
                             },
                         )
-                    }
-                    RowDivider()
-                    // 评论区媒体保存：入口是我们自己的悬浮按钮 + 选择框
-                    // （CommentHook），不依赖抖音混淆过的「保存到相册」链路。
-                    // 改这个开关要重启抖音（hook 是进程启动时装的）。
+                    },
+                )
+                // 子项「保留弹幕」只在沉浸式档显示：hook 侧 show_danmaku
+                // 只在沉浸式真的生效时才被读到。
+                Disclosure(visible = immersiveEnabled) {
                     SettingsSwitchRow(
-                        title = "保存评论图片/语音",
-                        description = "长按带图片或语音的评论时出现保存入口（图片进相册、语音转 MP3）· 需重启抖音",
-                        checked = commentDownload,
-                        enabled = bridgeConnected,
+                        nested = true,
+                        title = "沉浸式保留弹幕",
+                        description = "全屏沉浸时不隐藏弹幕层（关闭时弹幕随其他浮层一起收起）",
+                        checked = showDanmaku,
+                        enabled = moduleEditable,
                         onChange = { enabled ->
-                            commentDownload = enabled
+                            val previous = showDanmaku
+                            showDanmaku = enabled
                             writeModulePref(
-                                FilterPreferences.KEY_COMMENT_DOWNLOAD,
+                                FilterPreferences.KEY_SHOW_DANMAKU,
                                 enabled,
+                                onRollback = { showDanmaku = previous },
                             )
                         },
                     )
-                    RowDivider()
-                    SettingsGroupLabel("内容过滤")
-                    SettingsSwitchRow(
-                        title = "跳过广告",
-                        description = "自动划走信息流广告",
-                        checked = skipAds,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            skipAds = enabled
-                            writeModulePref(FilterPreferences.KEY_SKIP_ADS, enabled)
-                        },
-                    )
-                    RowDivider()
-                    // 这两个默认是 true（FilterPreferences.DEFAULT_SKIP_IMAGES/LIVES），
-                    // 之前没有入口 —— 用户在抖音里会莫名其妙被自动划走图文和直播，
-                    // 却找不到任何开关能关掉。
-                    SettingsSwitchRow(
-                        title = "跳过图文",
-                        description = "自动划走纯图文作品",
-                        checked = skipImages,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            skipImages = enabled
-                            writeModulePref(FilterPreferences.KEY_SKIP_IMAGES, enabled)
-                        },
-                    )
-                    RowDivider()
-                    SettingsSwitchRow(
-                        title = "跳过直播",
-                        description = "自动划走直播推荐",
-                        checked = skipLives,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            skipLives = enabled
-                            writeModulePref(FilterPreferences.KEY_SKIP_LIVES, enabled)
-                        },
-                    )
-                    RowDivider()
-                    /*
-                     * 视频关键词过滤：替代已移除的「跳过全部视频」。
-                     * 原开关一旦打开会把整条 feed 全部划走，而且没有 UI 能关掉。
-                     * 同样只有 video_keywords 一个键：留空 = 不过滤（hook 侧 keywords 为空直接返回）。
-                     */
-                    SettingsSwitchRow(
-                        title = "视频关键词过滤",
-                        description = "标题或描述命中关键词的视频会被自动划走",
-                        checked = videoKeywordText.isNotBlank(),
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            if (enabled) {
-                                // 之前关掉时保留的词表，优先拿来当草稿，省得重新输
-                                val draft = videoKeywordText.ifBlank { keywordBackup }
-                                keywordDraft = draft
-                                keywordDialogOpen = true
-                            } else {
-                                /* 只有 video_keywords 一个键，留空 = 不过滤，所以关掉必须写空串。
-                                 *
-                                 * 但直接清掉太粗暴 —— 用户重新打开还得把词一个个敲回去。
-                                 * 这里把词表留在内存里，下次打开开关先恢复它，只让他确认一次。
-                                 */
-                                keywordBackup = videoKeywordText
-                                videoKeywordText = ""
-                                writeModulePrefString(FilterPreferences.KEY_VIDEO_KEYWORDS, "")
+                }
+                RowDivider()
+                // 评论区媒体保存：入口是我们自己的悬浮按钮 + 选择框
+                // （CommentHook），不依赖抖音混淆过的「保存到相册」链路。
+                // 改这个开关要重启抖音（hook 是进程启动时装的）。
+                SettingsSwitchRow(
+                    title = "保存评论图片/语音",
+                    description = "长按带图片或语音的评论时出现保存入口（图片进相册、语音转 MP3）· 需重启抖音",
+                    checked = commentDownload,
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        val previous = commentDownload
+                        commentDownload = enabled
+                        writeModulePref(
+                            FilterPreferences.KEY_COMMENT_DOWNLOAD,
+                            enabled,
+                            onRollback = { commentDownload = previous },
+                        )
+                    },
+                )
+                RowDivider()
+                /*
+                 * 「双击行为」三档：默认 / 防误触 / 进评论区。
+                 * 底层仍是原有两个布尔（block_double_tap、double_tap_comments，
+                 * 默认都关），档位互斥写回。读现有值推导档位：历史双开时
+                 * hook 侧 DoubleTapGuard 先判进评论区，实际行为就是进评论区，
+                 * 所以双开按「进评论区」档显示，下次保存写回互斥值。
+                 */
+                SettingsSegmentedRow(
+                    title = "双击行为",
+                    description = when {
+                        doubleTapComments -> "进评论区：双击屏幕直接打开评论区（替代点赞）"
+                        blockDoubleTap -> "防误触：双击屏幕不再点赞或跳进评论"
+                        else -> "默认：双击点赞（抖音原行为）"
+                    },
+                    options = listOf("默认", "防误触", "进评论区"),
+                    selectedIndex = when {
+                        doubleTapComments -> 2
+                        blockDoubleTap -> 1
+                        else -> 0
+                    },
+                    enabled = moduleEditable,
+                    onSelect = { index ->
+                        val previousBlock = blockDoubleTap
+                        val previousComments = doubleTapComments
+                        blockDoubleTap = index == 1
+                        doubleTapComments = index == 2
+                        writeModulePrefs(
+                            listOf(
+                                FilterPreferences.KEY_BLOCK_DOUBLE_TAP to blockDoubleTap,
+                                FilterPreferences.KEY_DOUBLE_TAP_COMMENTS to doubleTapComments,
+                            ),
+                            onRollback = {
+                                blockDoubleTap = previousBlock
+                                doubleTapComments = previousComments
+                            },
+                        )
+                    },
+                )
+                RowDivider()
+                SettingsGroupLabel("内容过滤")
+                SettingsSwitchRow(
+                    title = "跳过广告",
+                    description = "自动划走信息流广告",
+                    checked = skipAds,
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        val previous = skipAds
+                        skipAds = enabled
+                        writeModulePref(
+                            FilterPreferences.KEY_SKIP_ADS,
+                            enabled,
+                            onRollback = { skipAds = previous },
+                        )
+                    },
+                )
+                RowDivider()
+                // 这两个默认是 true（FilterPreferences.DEFAULT_SKIP_IMAGES/LIVES），
+                // 之前没有入口 —— 用户在抖音里会莫名其妙被自动划走图文和直播，
+                // 却找不到任何开关能关掉。
+                SettingsSwitchRow(
+                    title = "跳过图文",
+                    description = "自动划走纯图文作品",
+                    checked = skipImages,
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        val previous = skipImages
+                        skipImages = enabled
+                        writeModulePref(
+                            FilterPreferences.KEY_SKIP_IMAGES,
+                            enabled,
+                            onRollback = { skipImages = previous },
+                        )
+                    },
+                )
+                RowDivider()
+                SettingsSwitchRow(
+                    title = "跳过直播",
+                    description = "自动划走直播推荐",
+                    checked = skipLives,
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        val previous = skipLives
+                        skipLives = enabled
+                        writeModulePref(
+                            FilterPreferences.KEY_SKIP_LIVES,
+                            enabled,
+                            onRollback = { skipLives = previous },
+                        )
+                    },
+                )
+                RowDivider()
+                /*
+                 * 视频关键词过滤：替代已移除的「跳过全部视频」。
+                 * 原开关一旦打开会把整条 feed 全部划走，而且没有 UI 能关掉。
+                 * 同样只有 video_keywords 一个键：留空 = 不过滤（hook 侧 keywords 为空直接返回）。
+                 */
+                SettingsSwitchRow(
+                    title = "视频关键词过滤",
+                    description = "标题或描述命中关键词的视频会被自动划走",
+                    checked = videoKeywordText.isNotBlank(),
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        if (enabled) {
+                            // 之前关掉时保留的词表，优先拿来当草稿，省得重新输
+                            val draft = videoKeywordText.ifBlank { keywordBackup }
+                            keywordDraft = draft
+                            keywordDialogOpen = true
+                        } else {
+                            /* 只有 video_keywords 一个键，留空 = 不过滤，所以关掉必须写空串。
+                             *
+                             * 但直接清掉太粗暴 —— 用户重新打开还得把词一个个敲回去。
+                             * 这里把词表留在内存里，下次打开开关先恢复它，只让他确认一次。
+                             */
+                            val previousText = videoKeywordText
+                            keywordBackup = videoKeywordText
+                            videoKeywordText = ""
+                            val saved = writeModulePrefString(
+                                FilterPreferences.KEY_VIDEO_KEYWORDS,
+                                "",
+                                onRollback = { videoKeywordText = previousText },
+                            )
+                            if (saved) {
                                 Toast.makeText(
                                     context,
                                     if (keywordBackup.isBlank()) "已关闭关键词过滤"
@@ -654,116 +786,86 @@ fun SettingsScreen(
                                     Toast.LENGTH_SHORT,
                                 ).show()
                             }
+                        }
+                    },
+                )
+                Disclosure(visible = videoKeywordText.isNotBlank()) {
+                    SettingsNavRow(
+                        nested = true,
+                        enabled = moduleEditable,
+                        title = "关键词",
+                        value = "${videoKeywordText.split(",").count { it.isNotBlank() }} 个",
+                        onClick = {
+                            keywordDraft = videoKeywordText
+                            keywordDialogOpen = true
                         },
                     )
-                    Disclosure(visible = videoKeywordText.isNotBlank()) {
-                        SettingsNavRow(
-                            nested = true,
-                            title = "关键词",
-                            value = "${videoKeywordText.split(",").count { it.isNotBlank() }} 个",
-                            onClick = {
-                                keywordDraft = videoKeywordText
-                                keywordDialogOpen = true
-                            },
-                        )
-                    }
-                    RowDivider()
-                    /*
-                     * 「双击行为」三档：默认 / 防误触 / 进评论区。
-                     * 底层仍是原有两个布尔（block_double_tap、double_tap_comments，
-                     * 默认都关），档位互斥写回。读现有值推导档位：历史双开时
-                     * hook 侧 DoubleTapGuard 先判进评论区，实际行为就是进评论区，
-                     * 所以双开按「进评论区」档显示，下次保存写回互斥值。
-                     */
-                    SettingsSegmentedRow(
-                        title = "双击行为",
-                        description = when {
-                            doubleTapComments -> "进评论区：双击屏幕直接打开评论区（替代点赞）"
-                            blockDoubleTap -> "防误触：双击屏幕不再点赞或跳进评论"
-                            else -> "默认：双击点赞（抖音原行为）"
-                        },
-                        options = listOf("默认", "防误触", "进评论区"),
-                        selectedIndex = when {
-                            doubleTapComments -> 2
-                            blockDoubleTap -> 1
-                            else -> 0
-                        },
-                        enabled = bridgeConnected,
-                        onSelect = { index ->
-                            blockDoubleTap = index == 1
-                            doubleTapComments = index == 2
-                            writeModulePref(
-                                FilterPreferences.KEY_BLOCK_DOUBLE_TAP,
-                                blockDoubleTap,
-                            )
-                            writeModulePref(
-                                FilterPreferences.KEY_DOUBLE_TAP_COMMENTS,
-                                doubleTapComments,
-                            )
-                        },
-                    )
-                    RowDivider()
-                    /*
-                     * 下载画质。hook 侧只有 video_quality 一个字符串键，没有独立的「开/关」键：
-                     * QualityHooks.enforcing() = moduleEnabled && !"auto".equals(qualitySetting)，
-                     * 也就是 auto = 不干预。所以开关状态只能从值推导（auto = 关），
-                     * 不新增一个 hook 侧没人读的键。
-                     * 打开时不能替用户挑档位，直接弹选择器；没选就是没开。
-                     */
-                    SettingsSwitchRow(
-                        title = "指定下载画质",
-                        // 只影响抖音内 ↓ 按钮下载（QualityHooks/FeedContentTracker），
-                        // 不影响本应用粘贴链接后的下载 —— 不在入口写明，
-                        // 用户会以为这里管的是 App 内的下载清晰度
-                        description = "仅影响抖音内 ↓ 按钮下载的清晰度；本应用粘贴链接下载不受影响",
-                        checked = videoQuality != FilterPreferences.QUALITY_AUTO,
-                        enabled = bridgeConnected,
-                        onChange = { enabled ->
-                            if (enabled) {
-                                qualityDialogOpen = true
-                            } else {
-                                videoQuality = FilterPreferences.QUALITY_AUTO
-                                writeModulePrefString(
-                                    FilterPreferences.KEY_VIDEO_QUALITY,
-                                    FilterPreferences.QUALITY_AUTO,
-                                )
-                            }
-                        },
-                    )
-                    Disclosure(visible = videoQuality != FilterPreferences.QUALITY_AUTO) {
-                        SettingsNavRow(
-                            nested = true,
-                            title = "画质档位",
-                            value = when (videoQuality) {
-                                "max" -> "最高可用"
-                                else -> "${videoQuality}P"
-                            },
-                            onClick = { qualityDialogOpen = true },
-                        )
-                    }
-                    RowDivider()
-                    /*
-                     * 续火花。独立偏好组（spark），不是 content_filter —— 名字必须严格一致。
-                     * 归在总开关下面不是排版偏好：DouyinModule.onPackageReady 在
-                     * module_enabled 为 false 时直接 return，SparkRunner 压根不会装。
-                     * hook 侧每次执行前重读配置，所以这个开关本身不需要重启抖音。
-                     */
-                    SettingsSwitchRow(
-                        title = "续火花",
-                        description = "打开抖音时自动给快断的火花发消息",
-                        checked = sparkEnabled,
-                        enabled = bridgeConnected,
-                        onChange = { enabled -> writeSparkEnabled(enabled) },
-                    )
-                    Disclosure(visible = sparkEnabled) {
-                        SettingsNavRow(
-                            nested = true,
-                            title = "续火花设置",
-                            value = "",
-                            onClick = onNavigateToSpark,
-                        )
-                    }
                 }
+                RowDivider()
+                SettingsGroupLabel("下载")
+                /*
+                 * 下载画质。hook 侧只有 video_quality 一个字符串键，没有独立的「开/关」键：
+                 * QualityHooks.enforcing() = moduleEnabled && !"auto".equals(qualitySetting)，
+                 * 也就是 auto = 不干预。所以开关状态只能从值推导（auto = 关），
+                 * 不新增一个 hook 侧没人读的键。
+                 * 打开时不能替用户挑档位，直接弹选择器；没选就是没开。
+                 */
+                SettingsSwitchRow(
+                    title = "指定下载画质",
+                    // 只影响抖音内 ↓ 按钮下载（QualityHooks/FeedContentTracker），
+                    // 不影响本应用粘贴链接后的下载 —— 不在入口写明，
+                    // 用户会以为这里管的是 App 内的下载清晰度
+                    description = "仅影响抖音内 ↓ 按钮下载的清晰度；本应用粘贴链接下载不受影响",
+                    checked = videoQuality != FilterPreferences.QUALITY_AUTO,
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        if (enabled) {
+                            qualityDialogOpen = true
+                        } else {
+                            val previous = videoQuality
+                            videoQuality = FilterPreferences.QUALITY_AUTO
+                            writeModulePrefString(
+                                FilterPreferences.KEY_VIDEO_QUALITY,
+                                FilterPreferences.QUALITY_AUTO,
+                                onRollback = { videoQuality = previous },
+                            )
+                        }
+                    },
+                )
+                Disclosure(visible = videoQuality != FilterPreferences.QUALITY_AUTO) {
+                    SettingsNavRow(
+                        nested = true,
+                        enabled = moduleEditable,
+                        title = "画质档位",
+                        value = when (videoQuality) {
+                            "max" -> "最高可用"
+                            else -> "${videoQuality}P"
+                        },
+                        onClick = { qualityDialogOpen = true },
+                    )
+                }
+                RowDivider()
+                SettingsGroupLabel("续火花")
+                /*
+                 * 续火花。独立偏好组（spark），不是 content_filter —— 名字必须严格一致。
+                 * 归在总开关下面不是排版偏好：DouyinModule.onPackageReady 在
+                 * module_enabled 为 false 时直接 return，SparkRunner 压根不会装。
+                 * hook 侧每次执行前重读配置，所以这个开关本身不需要重启抖音。
+                 */
+                SettingsSwitchRow(
+                    title = "续火花",
+                    description = "打开抖音时自动给快断的火花发消息",
+                    checked = sparkEnabled,
+                    enabled = moduleEditable,
+                    onChange = { enabled -> writeSparkEnabled(enabled) },
+                )
+                SettingsNavRow(
+                    nested = true,
+                    title = "续火花设置",
+                    value = if (sparkEnabled) "已开启" else "未开启",
+                    description = "规则、名单和手动续都在里面",
+                    onClick = onNavigateToSpark,
+                )
             }
 
             Spacer(Modifier.height(22.dp))
@@ -777,7 +879,13 @@ fun SettingsScreen(
                     value = if (LogStore.isEnabled()) "${LogStore.lineCount()} 条" else "已关闭",
                     onClick = onNavigateToLogs,
                 )
-
+                RowDivider()
+                SettingsNavRow(
+                    title = "清除缓存",
+                    value = cacheSizeBytes?.let { formatBytes(it) } ?: "计算中…",
+                    description = "图片等临时文件，不影响下载的文件和设置",
+                    onClick = { cacheDialogOpen = true },
+                )
             }
 
             Spacer(Modifier.height(22.dp))
@@ -790,6 +898,70 @@ fun SettingsScreen(
                     title = "关于抖音下载器",
                     value = "v${BuildConfig.VERSION_NAME}",
                     onClick = onNavigateToAbout,
+                )
+            }
+
+            if (clearBackdropDialogOpen) {
+                AlertDialog(
+                    onDismissRequest = { clearBackdropDialogOpen = false },
+                    title = { Text("清除自定义背景图？", fontWeight = FontWeight.Bold) },
+                    text = { Text("清除后恢复默认背景，这张图需要重新从相册选择。", fontSize = 13.sp) },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                clearBackdropDialogOpen = false
+                                onClearBackdrop()
+                            },
+                        ) { Text("清除") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { clearBackdropDialogOpen = false }) { Text("取消") }
+                    },
+                )
+            }
+
+            if (cacheDialogOpen) {
+                AlertDialog(
+                    onDismissRequest = { cacheDialogOpen = false },
+                    title = { Text("清除缓存？", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Text(
+                            "将清除约 ${cacheSizeBytes?.let { formatBytes(it) } ?: "—"} " +
+                                "图片等临时缓存，不影响下载的文件和设置。" +
+                                "下次打开图片时会重新加载。",
+                            fontSize = 13.sp,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                cacheDialogOpen = false
+                                scope.launch(Dispatchers.IO) {
+                                    val ok = try {
+                                        cacheDirs(context).forEach { clearDirContents(it) }
+                                        true
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        false
+                                    }
+                                    val size = cacheDirs(context).sumOf { dirSize(it) }
+                                    withContext(Dispatchers.Main) {
+                                        cacheSizeBytes = size
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "缓存已清除"
+                                            else "清除缓存失败，可到系统设置里清除",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            },
+                        ) { Text("清除") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { cacheDialogOpen = false }) { Text("取消") }
+                    },
                 )
             }
 
@@ -823,25 +995,18 @@ fun SettingsScreen(
                     confirmButton = {
                         TextButton(
                             onClick = {
-                                // 没连上 LSPosed 时写不进远程偏好，静默丢弃会让用户
-                                // 以为已生效（本项目踩过同款坑）。这里显式拦住。
-                                val prefs = XposedServiceBridge.prefs()
-                                if (prefs == null) {
-                                    Toast.makeText(
-                                        context,
-                                        "未连接 LSPosed，未保存",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                    return@TextButton
-                                }
                                 // 保存前再归一化一次兜底（防御：即使输入路径被绕过，
-                                // 例如旧版本已存入的顿号分隔文本重新编辑时）
+                                // 例如旧版本已存入的顿号分隔文本重新编辑时）。
+                                // 写失败（未连接 / commit 失败）回滚并留在弹窗里，
+                                // 不静默丢弃让用户以为已生效。
+                                val previousText = videoKeywordText
                                 videoKeywordText = normalizeKeywords(keywordDraft).trim()
-                                writeModulePrefString(
+                                val saved = writeModulePrefString(
                                     FilterPreferences.KEY_VIDEO_KEYWORDS,
                                     videoKeywordText,
+                                    onRollback = { videoKeywordText = previousText },
                                 )
-                                keywordDialogOpen = false
+                                if (saved) keywordDialogOpen = false
                             },
                             enabled = bridgeConnected,
                         ) { Text("保存") }
@@ -881,25 +1046,24 @@ fun SettingsScreen(
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
+                                        // 原来约 40dp 高，低于自家 44dp 标准
+                                        .heightIn(min = 48.dp)
                                         .clip(RoundedCornerShape(8.dp))
-                                        .clickable(enabled = bridgeConnected) {
-                                            val prefs = XposedServiceBridge.prefs()
-                                            if (prefs == null) {
-                                                Toast.makeText(
-                                                    context,
-                                                    "未连接 LSPosed，未保存",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                                return@clickable
-                                            }
+                                        .selectable(
+                                            selected = selected,
+                                            enabled = bridgeConnected,
+                                            role = Role.RadioButton,
+                                        ) {
+                                            val previous = videoQuality
                                             videoQuality = key
-                                            writeModulePrefString(
+                                            val saved = writeModulePrefString(
                                                 FilterPreferences.KEY_VIDEO_QUALITY,
                                                 key,
+                                                onRollback = { videoQuality = previous },
                                             )
-                                            qualityDialogOpen = false
+                                            if (saved) qualityDialogOpen = false
                                         }
-                                        .padding(vertical = 11.dp, horizontal = 4.dp),
+                                        .padding(horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Box(
@@ -1012,6 +1176,8 @@ private fun SettingsNavRow(
     title: String,
     value: String,
     onClick: () -> Unit,
+    /** false 时整行置灰且真禁用（无按压反馈、TalkBack 宣布不可用）。 */
+    enabled: Boolean = true,
     /** 可选副标题：入口行直接写明作用范围，用户不必点开才知道 */
     description: String? = null,
     /** 子项：左缩进一档 + 标题字号/颜色弱一档，从属关系一眼可见。 */
@@ -1022,7 +1188,8 @@ private fun SettingsNavRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
-            .pressable(onClick = onClick)
+            .alpha(if (enabled) 1f else 0.55f)
+            .pressable(onClick = onClick, enabled = enabled)
             .padding(start = if (nested) BgSpace.rowY else 0.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1116,11 +1283,14 @@ private fun SettingsSegmentedRow(
             color = c.ink3,
         )
         Spacer(Modifier.height(10.dp))
+        // 置灰真禁用：BgSegmented enabled=false 时无按压反馈、语义宣布不可用，
+        // 不再靠透明拦截层吞点击。
         BgSegmented(
             options = options,
             selectedIndex = selectedIndex,
-            onSelect = { index -> if (enabled) onSelect(index) },
+            onSelect = onSelect,
             modifier = Modifier.fillMaxWidth(),
+            enabled = enabled,
         )
     }
 }
@@ -1187,10 +1357,10 @@ private fun SettingsSwitchRow(
             )
         }
         Spacer(Modifier.width(14.dp))
-        BgSettingSwitch(
-            checked = checked,
-            onChange = { if (enabled) onChange(it) },
-        )
+        // 内层开关只画视觉：整行已经是 toggleable(role=Switch, enabled)，
+        // 内层再挂一个 toggleable 会让 TalkBack 在同一行聚焦两次，
+        // 置灰时内层还会宣布「可用」。
+        BgSettingSwitch(checked = checked)
     }
 }
 
@@ -1253,7 +1423,6 @@ private fun ThemeSegmented(
 @Composable
 private fun BgSettingSwitch(
     checked: Boolean,
-    onChange: (Boolean) -> Unit,
 ) {
     val c = LocalBgColors.current
     val reduced = rememberReducedMotion()
@@ -1266,22 +1435,8 @@ private fun BgSettingSwitch(
         animationSpec = knobSpec,
         label = "knobStart",
     )
-    // 按压缩放挂在 graphicsLayer 上，按下期间不触发重组。
-    val interaction = remember { MutableInteractionSource() }
     Box(
-        Modifier
-            .size(width = 56.dp, height = 44.dp) // 44dp 热区
-            .pressFeedbackOnly(interaction)
-            // toggleable 而非 clickable + role：它会把 checked 写进语义
-            // （stateDescription「已开启 / 已关闭」），TalkBack 才读得出开关状态；
-            // 原来只有 Role.Switch 没有状态，读出来永远是一句光秃秃的开关名。
-            .toggleable(
-                value = checked,
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Switch,
-                onValueChange = onChange,
-            ),
+        Modifier.size(width = 56.dp, height = 44.dp),
         contentAlignment = Alignment.Center,
     ) {
         val trackShape = RoundedCornerShape(14.dp)
@@ -1302,4 +1457,35 @@ private fun BgSettingSwitch(
             )
         }
     }
+}
+
+
+/* ═══════════════════════════════════════════════════════
+   清缓存（诊断节入口）：只清 cacheDir / externalCacheDir 内容，
+   不碰下载文件（外部 files 目录）与设置。
+   ═══════════════════════════════════════════════════════ */
+
+private fun cacheDirs(context: android.content.Context): List<File> =
+    listOfNotNull(context.cacheDir, context.externalCacheDir)
+
+/** 递归算目录大小；读不到的文件按 0 计，不抛异常。 */
+private fun dirSize(file: File): Long {
+    if (!file.exists()) return 0L
+    if (file.isFile) return file.length()
+    return file.listFiles()?.sumOf { dirSize(it) } ?: 0L
+}
+
+/** 删掉目录里的全部内容（保留目录本身，系统与图片库还要往里写）。 */
+private fun clearDirContents(dir: File) {
+    dir.listFiles()?.forEach { child ->
+        if (child.isDirectory) clearDirContents(child)
+        child.delete()
+    }
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024 -> "%.1f KB".format(bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024))
+    else -> "%.2f GB".format(bytes / (1024.0 * 1024 * 1024))
 }

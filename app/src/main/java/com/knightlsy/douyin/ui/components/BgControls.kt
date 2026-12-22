@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,11 +42,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -203,9 +215,16 @@ fun BgCheckBox(
     Box(
         modifier
             .size(44.dp)
+            // 无障碍（审查 32）：宣布为复选框 + 已勾选/未勾选 + 禁用态；
+            // role 交给这里，pressable 传 null 避免 Button role 覆盖
+            .semantics(mergeDescendants = true) {
+                role = Role.Checkbox
+                toggleableState = ToggleableState(checked)
+                if (!enabled) disabled()
+            }
             // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现；
-            // disabled 由 pressable 的 enabled 直接关掉点击
-            .pressable(onClick = onToggle, enabled = enabled)
+            // disabled 由 pressable 的 enabled 直接关掉点击与按下反馈
+            .pressable(onClick = onToggle, enabled = enabled, role = null)
             .alpha(if (enabled) 1f else 0.55f),
         contentAlignment = Alignment.Center,
     ) {
@@ -217,18 +236,34 @@ fun BgCheckBox(
                 .border(BorderStroke(1.2.dp, edgeColor), shape),
             contentAlignment = Alignment.Center,
         ) {
-            // 勾号常驻组合树（scale 0 即不可见），否则取消选中时没有「缩回去」的过程
-            Text(
-                text = "✓",
-                fontSize = 9.sp,
-                lineHeight = 9.sp,
-                color = if (overlay) Color.White else c.paper,
-                modifier = Modifier.graphicsLayer {
-                    // 形变走 graphicsLayer（draw 阶段），不触发 measure/layout
-                    scaleX = checkScale.value
-                    scaleY = checkScale.value
-                },
-            )
+            // 勾号常驻组合树（scale 0 即不可见），否则取消选中时没有「缩回去」的过程。
+            // 向量绘制而非「✓」字符（审查第三档图标混用）：字符勾的粗细/基线
+            // 随字体走，和 Material 图标并排不一致；Canvas 路径粗细可控。
+            val checkColor = if (overlay) Color.White else c.paper
+            Canvas(
+                Modifier
+                    .size(11.dp)
+                    .graphicsLayer {
+                        // 形变走 graphicsLayer（draw 阶段），不触发 measure/layout
+                        scaleX = checkScale.value
+                        scaleY = checkScale.value
+                    }
+            ) {
+                val path = Path().apply {
+                    moveTo(size.width * 0.08f, size.height * 0.55f)
+                    lineTo(size.width * 0.38f, size.height * 0.85f)
+                    lineTo(size.width * 0.92f, size.height * 0.15f)
+                }
+                drawPath(
+                    path = path,
+                    color = checkColor,
+                    style = Stroke(
+                        width = 1.8.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                    ),
+                )
+            }
         }
     }
 }
@@ -319,7 +354,9 @@ fun BgPrimaryButton(
     Box(
         modifier
             .fillMaxWidth()
-            .height(height)
+            // heightIn 而非固定 height（审查 33）：fontScale 1.3× 时文字
+            // 能把按钮撑高，不贴边裁切；常态仍是 height
+            .heightIn(min = height)
             .graphicsLayer {
                 // 形变走 graphicsLayer（draw 阶段），不触发 measure/layout
                 scaleX = scale.value
@@ -359,15 +396,17 @@ fun BgPrimaryButton(
                     )
                 }
             }
-            .then(
-                if (enabled && !loading) {
-                    Modifier.clickable(
-                        interactionSource = interactionSource,
-                        indication = null,
-                        onClick = onClick,
-                    )
-                } else Modifier
-            ),
+            // 禁用/加载也保留 clickable 节点（enabled=false）：TalkBack 能
+            // 找到这个按钮并宣布已禁用，而不是它从无障碍树里消失（审查 32）；
+            // disabled 时不发 pressed，按下缩放/高光都不会触发
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled && !loading,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         if (loading) {
@@ -392,6 +431,8 @@ fun BgPrimaryButton(
                 // 禁用态底是 30% 淡橙，白字在上面看不清，改用深色文字
                 color = if (enabled) c.accentInk else c.ink2,
                 textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -425,7 +466,7 @@ fun BgGhostButton(
     )
     Box(
         modifier
-            .height(height)
+            .heightIn(min = height)
             .graphicsLayer {
                 // 形变走 graphicsLayer（draw 阶段），不触发 measure/layout
                 scaleX = scale.value
@@ -435,17 +476,17 @@ fun BgGhostButton(
             // 次按钮描边压淡，避免和主按钮抢注意力
             .border(BorderStroke(1.dp, c.hair.copy(alpha = 0.6f)), RoundedCornerShape(BgRadius.r2))
             .alpha(if (enabled) 1f else 0.55f)
-            .bgInnerShadow(shadowAlpha)
-            .then(
-                if (enabled) {
-                    Modifier.clickable(
-                        interactionSource = interactionSource,
-                        indication = null,
-                        onClick = onClick,
-                    )
-                } else Modifier
+            // 同主按钮：禁用保留节点 + Role.Button + 真禁用反馈（审查 32）；
+            // 内阴影在禁用时关掉，避免灰底上一圈深边像脏边
+            .bgInnerShadow(if (enabled) shadowAlpha else 0f)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
             )
-            .padding(horizontal = 15.dp),
+            .padding(horizontal = 15.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -454,6 +495,7 @@ fun BgGhostButton(
             fontSize = 12.5.sp,
             color = color,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -517,9 +559,9 @@ fun BgWarn(
                 Spacer(Modifier.height(5.dp))
                 Text(
                     text = actionText,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    letterSpacing = 0.6.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
                     color = c.accent,
                 )
             }
@@ -543,14 +585,15 @@ fun BgMonoLabel(
     text: String,
     modifier: Modifier = Modifier,
     color: Color = LocalBgColors.current.ink3,
-    size: Float = 9.5f,
+    size: Float = 10.5f,
     tracking: Float = 1.6f,
 ) {
     Text(
         text = text,
         modifier = modifier,
         fontFamily = FontFamily.Monospace,
-        fontSize = size.sp,
+        // 元信息字号下限 10.5sp（审查 33）：调用处传更小也钳到下限
+        fontSize = size.coerceAtLeast(10.5f).sp,
         letterSpacing = tracking.sp,
         color = color,
     )
@@ -585,7 +628,7 @@ fun BgSectionLabel(
             Text(
                 text = accent,
                 fontFamily = FontFamily.Monospace,
-                fontSize = 9.5.sp,
+                fontSize = 10.5.sp,
                 letterSpacing = 1.0.sp,
                 color = c.accent.copy(alpha = 0.75f),
             )

@@ -96,10 +96,15 @@ final class ImagePickerDialog {
             return;
         }
 
-        final int dp = Math.max(1, (int) activity.getResources().getDisplayMetrics().density);
+        // 密度用 float（审查条目 12）：此前 (int) density 在 2.625 密度机型上
+        // 整体缩小约 24%，所有尺寸都偏小一截
+        final float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
         final int screenWidth = activity.getResources().getDisplayMetrics().widthPixels;
-        // 对话框左右各 16dp，网格 3 列、列间距 3dp
-        final int cellSize = (screenWidth - dp * 32 - dp * 6) / 3;
+        final int screenHeight = activity.getResources().getDisplayMetrics().heightPixels;
+        // 对话框左右各 16dp，网格 3 列、列间距 3dp；宽度封顶 560dp，
+        // 横屏/平板上不再全宽拉伸（选图浮层尺寸自适应）
+        final int dialogWidth = Math.min(screenWidth, px(density, 560));
+        final int cellSize = (dialogWidth - px(density, 32) - px(density, 6)) / 3;
 
         final Set<Integer> selected = new HashSet<>();
         for (int index = 0; index < images.size(); index++) {
@@ -108,7 +113,7 @@ final class ImagePickerDialog {
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp * 16, dp * 14, dp * 16, dp * 10);
+        root.setPadding(px(density, 16), px(density, 14), px(density, 16), px(density, 10));
 
         // 这一对颜色必须自己定，不能交给 TextView 默认色：
         // 背板用 resolveSurfaceColor 算（抖音没给 colorBackground 时落到浅色 #F7F7F7），
@@ -127,22 +132,25 @@ final class ImagePickerDialog {
 
         final TextView summary = new TextView(activity);
         summary.setTextSize(12f);
-        summary.setPadding(0, dp * 3, 0, dp * 8);
+        summary.setPadding(0, px(density, 3), 0, px(density, 8));
         summary.setTextColor(secondaryColor);
         root.addView(summary);
 
         GridView grid = new GridView(activity);
         grid.setNumColumns(3);
-        grid.setHorizontalSpacing(dp * 3);
-        grid.setVerticalSpacing(dp * 3);
+        grid.setHorizontalSpacing(px(density, 3));
+        grid.setVerticalSpacing(px(density, 3));
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         // GridView 在 Dialog 里没有父约束时高度会是 0，必须自己算：
-        // 每行 cellSize，最多露 4 行，再多就滚动
+        // 每行 cellSize，最多露 4 行，再多就滚动；同时按屏高封顶
+        // （横屏时 4 行会把标题和底部按钮顶出屏幕），至少露 1 行
         int rows = (images.size() + 2) / 3;
-        int visibleRows = Math.min(rows, 4);
+        int maxRowsByHeight = Math.max(1,
+                (int) (screenHeight * 0.55f) / Math.max(1, cellSize + px(density, 3)));
+        int visibleRows = Math.min(Math.min(rows, 4), maxRowsByHeight);
         grid.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                visibleRows * cellSize + Math.max(0, visibleRows - 1) * dp * 3
+                visibleRows * cellSize + Math.max(0, visibleRows - 1) * px(density, 3)
         ));
 
         /*
@@ -155,7 +163,7 @@ final class ImagePickerDialog {
          */
         final Runnable[] refreshRef = new Runnable[1];
         final ImageAdapter adapter = new ImageAdapter(
-                activity, images, selected, cellSize, dp, accentColor,
+                activity, images, selected, cellSize, density, accentColor,
                 () -> {
                     Runnable target = refreshRef[0];
                     if (target != null) {
@@ -170,12 +178,15 @@ final class ImagePickerDialog {
         LinearLayout actions = new LinearLayout(activity);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER_VERTICAL);
-        actions.setPadding(0, dp * 10, 0, 0);
+        actions.setPadding(0, px(density, 10), 0, 0);
 
         TextView toggleAll = new TextView(activity);
         toggleAll.setTextSize(13f);
         toggleAll.setTextColor(contentColor);
-        toggleAll.setPadding(dp * 4, dp * 8, dp * 4, dp * 8);
+        // 底部三键热区 ≥44dp（审查条目 12：此前全选约 32dp、取消/确认约 40dp）
+        toggleAll.setMinHeight(px(density, 44));
+        toggleAll.setGravity(Gravity.CENTER_VERTICAL);
+        toggleAll.setPadding(px(density, 8), px(density, 8), px(density, 8), px(density, 8));
         actions.addView(toggleAll);
 
         View spacer = new View(activity);
@@ -186,14 +197,18 @@ final class ImagePickerDialog {
         cancel.setText("取消");
         cancel.setTextSize(14f);
         cancel.setTextColor(contentColor);
-        cancel.setPadding(dp * 14, dp * 10, dp * 14, dp * 10);
+        cancel.setMinHeight(px(density, 44));
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(px(density, 14), px(density, 10), px(density, 14), px(density, 10));
         actions.addView(cancel);
 
         TextView confirm = new TextView(activity);
         confirm.setTextSize(14f);
         confirm.setTypeface(null, android.graphics.Typeface.BOLD);
         confirm.setTextColor(accentColor);
-        confirm.setPadding(dp * 18, dp * 10, dp * 18, dp * 10);
+        confirm.setMinHeight(px(density, 44));
+        confirm.setGravity(Gravity.CENTER);
+        confirm.setPadding(px(density, 18), px(density, 10), px(density, 18), px(density, 10));
         actions.addView(confirm);
 
         root.addView(actions);
@@ -210,11 +225,13 @@ final class ImagePickerDialog {
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             // 圆角背板：不依赖宿主的卡片背景，自己画一层
             GradientDrawable background = new GradientDrawable();
-            background.setCornerRadius(dp * 16);
+            // 圆角向玻璃弹窗（30dp）靠拢（审查 31 三种弹窗语言）：选图是
+            // 大面板，24dp 介于原 16 与玻璃 30 之间，不显得是另一套 UI
+            background.setCornerRadius(px(density, 24));
             background.setColor(surfaceColor);
             root.setBackground(background);
             window.setLayout(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dialogWidth,
                     ViewGroup.LayoutParams.WRAP_CONTENT
             );
         }
@@ -285,6 +302,11 @@ final class ImagePickerDialog {
         }
     }
 
+    /** dp → px（float 密度，不取整截断）。 */
+    private static int px(float density, float value) {
+        return Math.round(density * value);
+    }
+
     private static void dismissQuietly(Dialog dialog) {
         try {
             if (dialog != null && dialog.isShowing()) {
@@ -323,7 +345,7 @@ final class ImagePickerDialog {
         private final List<FeedContentTracker.ImageUrl> images;
         private final Set<Integer> selected;
         private final int cellSize;
-        private final int dp;
+        private final float density;
         /** 复选框的勾选色：跟随背板明暗取深橙/亮橙，否则默认色在浅背板上发虚。 */
         private final int accentColor;
         private final Runnable onSelectionChanged;
@@ -333,7 +355,7 @@ final class ImagePickerDialog {
                 List<FeedContentTracker.ImageUrl> images,
                 Set<Integer> selected,
                 int cellSize,
-                int dp,
+                float density,
                 int accentColor,
                 Runnable onSelectionChanged
         ) {
@@ -341,7 +363,7 @@ final class ImagePickerDialog {
             this.images = images;
             this.selected = selected;
             this.cellSize = cellSize;
-            this.dp = dp;
+            this.density = density;
             this.accentColor = accentColor;
             this.onSelectionChanged = onSelectionChanged;
         }
@@ -382,14 +404,14 @@ final class ImagePickerDialog {
                 TextView badge = new TextView(activity);
                 badge.setTextSize(9f);
                 badge.setTextColor(Color.WHITE);
-                badge.setPadding(dp * 3, dp, dp * 3, dp);
+                badge.setPadding(px(density, 3), px(density, 1), px(density, 3), px(density, 1));
                 badge.setBackgroundColor(0x99000000);
                 FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                 );
                 badgeParams.gravity = Gravity.START | Gravity.TOP;
-                badgeParams.setMargins(dp * 3, dp * 3, 0, 0);
+                badgeParams.setMargins(px(density, 3), px(density, 3), 0, 0);
                 cell.addView(badge, badgeParams);
 
                 CheckBox check = new CheckBox(activity);
@@ -397,23 +419,23 @@ final class ImagePickerDialog {
                 check.setFocusable(false);
                 check.setButtonTintList(ColorStateList.valueOf(accentColor));
                 FrameLayout.LayoutParams checkParams = new FrameLayout.LayoutParams(
-                        dp * 26, dp * 26
+                        px(density, 26), px(density, 26)
                 );
                 checkParams.gravity = Gravity.END | Gravity.TOP;
-                checkParams.setMargins(0, dp * 2, dp * 2, 0);
+                checkParams.setMargins(0, px(density, 2), px(density, 2), 0);
                 cell.addView(check, checkParams);
 
                 TextView live = new TextView(activity);
                 live.setTextSize(8f);
                 live.setTextColor(Color.WHITE);
-                live.setPadding(dp * 3, dp, dp * 3, dp);
+                live.setPadding(px(density, 3), px(density, 1), px(density, 3), px(density, 1));
                 live.setBackgroundColor(0x99000000);
                 FrameLayout.LayoutParams liveParams = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                 );
                 liveParams.gravity = Gravity.START | Gravity.BOTTOM;
-                liveParams.setMargins(dp * 3, 0, 0, dp * 3);
+                liveParams.setMargins(px(density, 3), 0, 0, px(density, 3));
                 cell.addView(live, liveParams);
 
                 cell.setTag(new CellHolder(thumb, badge, check, live));

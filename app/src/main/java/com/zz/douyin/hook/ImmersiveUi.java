@@ -86,9 +86,13 @@ final class ImmersiveUi {
     private static volatile boolean blockDoubleTap;
     private static volatile boolean immersiveEnabled = true;
     // 首次使用引导：只允许弹一次 Toast，避免每次暂停都骚扰用户。
-    // 只在进程内记一次（不写 SharedPreferences：抖音进程对模块偏好是只读桥接，
-    // 写回去会引入跨进程写风险，静态标志已满足「首次提示」语义）。
+    // 持久化（审查条目 7）：此前只有进程内标志，抖音每重启一次就再弹一遍。
+    // 远程偏好在 hook 侧只读（libxposed 契约，写了静默失效），所以「已展示」
+    // 落宿主私有目录的标记文件 —— 与 SparkRunner 续火花账本同一套做法。
+    // 同时读远程偏好键 pause_hint_shown：App 侧将来若写这个键，这里直接认。
     private static volatile boolean pauseHintShown;
+    private static final String PAUSE_HINT_MARKER = "douxianren_pause_hint_shown";
+    private static final String KEY_PAUSE_HINT_SHOWN = "pause_hint_shown";
     private static SharedPreferences immersivePreferences;
     private static final SharedPreferences.OnSharedPreferenceChangeListener
             PREFERENCE_LISTENER = (preferences, key) -> {
@@ -1032,17 +1036,56 @@ final class ImmersiveUi {
     }
 
     /**
-     * 首次使用引导：第一次确认用户暂停时，提示下载入口在哪（长按作品，在菜单里点「下载」）。
+     * 首次使用引导：第一次确认用户暂停时，提示下载入口在哪。
      *
-     * <p>只弹一次（进程内标志 pauseHintShown），没有开关。
+     * <p>只弹一次且跨进程持久化（标记文件 + 远程偏好键双读），没有开关。
+     * 文案同时给出两个入口：长按菜单「下载」与分享面板「无水印下载」
+     * （此前只提长按，分享入口用户无从知道）。
      */
     private static void maybeShowPauseHint(Activity activity) {
         if (pauseHintShown || activity == null) {
             return;
         }
         pauseHintShown = true;
+        if (isPauseHintPersisted(activity)) {
+            return;
+        }
+        persistPauseHintShown(activity);
         postHintToast(activity,
-                "抖音下载器：长按作品，在菜单里点「下载」");
+                "抖音下载器：长按作品点「下载」，或分享面板点「无水印下载」");
+    }
+
+    /** 已展示过？远程偏好键（App 侧可写）或宿主私有目录标记文件任一命中即算。 */
+    private static boolean isPauseHintPersisted(Activity activity) {
+        try {
+            SharedPreferences prefs = immersivePreferences;
+            if (prefs != null && prefs.getBoolean(KEY_PAUSE_HINT_SHOWN, false)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+            // 远程偏好桥死了就只看标记文件
+        }
+        try {
+            return new java.io.File(
+                    activity.getApplicationContext().getFilesDir(),
+                    PAUSE_HINT_MARKER).isFile();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 落标记文件。失败只意味着下个进程可能再弹一次，绝不抛给宿主。 */
+    private static void persistPauseHintShown(Activity activity) {
+        try {
+            java.io.File marker = new java.io.File(
+                    activity.getApplicationContext().getFilesDir(),
+                    PAUSE_HINT_MARKER);
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(marker)) {
+                out.write('1');
+            }
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "pause hint marker persist failed", error);
+        }
     }
 
     /**
@@ -1054,7 +1097,8 @@ final class ImmersiveUi {
             android.content.Context appContext = activity.getApplicationContext();
             MAIN.post(() -> {
                 try {
-                    Toast.makeText(appContext, message, Toast.LENGTH_LONG).show();
+                    // SHORT（审查条目 7）：引导提示不需要占屏 3.5 秒
+                    Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show();
                 } catch (Throwable error) {
                     Log.w(DouyinModule.TAG, "hint toast failed", error);
                 }

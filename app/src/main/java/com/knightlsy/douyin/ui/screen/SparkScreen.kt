@@ -3,6 +3,12 @@ package com.knightlsy.douyin.ui.screen
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +25,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -26,7 +35,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -44,6 +58,10 @@ import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.delay
 
 /**
  * 续火花页：状态看板 + 规则设置。
@@ -128,31 +146,90 @@ private fun cycleForce(
 }
 
 
+/** 今天的「yyyy-MM-dd」，和执行流水的日期口径一致。 */
+private fun currentDay(): String =
+    java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)
+        .format(java.util.Date())
+
 @Composable
 fun SparkScreen() {
     val c = LocalBgColors.current
     val context = LocalContext.current
 
     var config by remember { mutableStateOf(SparkConfigStore.load()) }
-    val available = remember { SparkConfigStore.isAvailable() }
+    // available 必须是可变状态：去 LSPosed 启用完切回来要能重判，
+    // 一次性求值的话页面永远停在「未连接」。
+    var available by remember { mutableStateOf(SparkConfigStore.isAvailable()) }
     var sessions by remember { mutableStateOf<List<SparkRepository.Session>>(emptyList()) }
     var results by remember { mutableStateOf<List<SparkRepository.RunResult>>(emptyList()) }
-    var refreshed by remember { mutableIntStateOf(0) }
+    var today by remember { mutableStateOf(currentDay()) }
+    /** 常驻状态条文案：需要记住的操作指令放这里，不用几秒就消失的 Toast。 */
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var showAllSessions by remember { mutableStateOf(false) }
 
     /* 本次勾选的会话。只存在内存里 —— 这是「这一次要续谁」的临时选择，
      * 不是持久配置。重新进页面就该重新挑，不该记住上次勾了谁。
      */
     var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    // 每次刷新都重读盘：hook 可能在上次进入页面后更新过快照
-    androidx.compose.runtime.LaunchedEffect(refreshed) {
+    /*
+     * 只重读本机数据（快照 / 流水 / 配置 / 可用性），不通知抖音、不跳应用。
+     * hook 在抖音进程里更新过快照后，切回本页靠这个拿到新结果。
+     */
+    fun reloadFromDisk() {
+        available = SparkConfigStore.isAvailable()
+        // 连不上时保留上一次读到的配置做置灰预览，不把规则卡整个抽掉；
+        // 从没读到过（config == null）时保持 null，界面显示连接说明。
+        if (available) {
+            SparkConfigStore.load()?.let { config = it }
+        }
         sessions = SparkRepository.loadSessions(context)
         results = SparkRepository.loadResults(context, 5)
+        today = currentDay()
     }
 
-    fun persist(next: SparkConfigStore.Config) {
+    androidx.compose.runtime.LaunchedEffect(Unit) { reloadFromDisk() }
+
+    /*
+     * 回到前台就重读：按提示去抖音等它发完、或去 LSPosed 启用完，
+     * 切回来看到的应该是新状态，而不是进入页面那一刻的旧快照。
+     *
+     * 不用 LocalLifecycleOwner：项目 lifecycle 是 2.6.2，
+     * androidx.lifecycle.compose.LocalLifecycleOwner 要 2.8+ 才有
+     * （MainScreen 里有同样的注释）。从 Context 链上找 Activity 的
+     * LifecycleOwner，ON_RESUME 正是「从抖音/LSPosed 切回来」的时机。
+     */
+    val lifecycleOwner = remember(context) {
+        generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<LifecycleOwner>()
+            .firstOrNull()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) reloadFromDisk()
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+
+    /*
+     * 保存失败必须回滚 + 提示：以前 persist() 丢弃 save() 返回值，
+     * 服务断开时开关拨了、界面是新值，抖音里还是旧规则。
+     * 文案模板逐字输入也会走到这里，失败 Toast 做节流，避免连环弹。
+     */
+    var lastPersistFailToastAt by remember { mutableStateOf(0L) }
+    fun persist(next: SparkConfigStore.Config): Boolean {
+        val previous = config
         config = next
-        SparkConfigStore.save(next)
+        if (SparkConfigStore.save(next)) return true
+        config = previous
+        statusMessage = "保存失败，已恢复原来的设置。先确认抖音增强已连接，再重试。"
+        val now = System.currentTimeMillis()
+        if (now - lastPersistFailToastAt > 3000L) {
+            lastPersistFailToastAt = now
+            Toast.makeText(context, "保存失败，已恢复原来的设置", Toast.LENGTH_SHORT).show()
+        }
+        return false
     }
     val cfg = config
     val pending = sessions.count { it.needsRenew }
@@ -172,15 +249,16 @@ fun SparkScreen() {
 
         // ── 总览 ──
         BgGlassCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                BgSectionLabel("续火花", accent = "AUTO")
-                Spacer(Modifier.weight(1f))
-                if (cfg != null) {
-                    BgCheckBox(
-                        checked = cfg.enabled,
-                        onToggle = { persist(cfg.copy(enabled = !cfg.enabled)) },
-                    )
-                }
+            BgSectionLabel("续火花")
+            Spacer(Modifier.height(6.dp))
+            // 总开关带文字标签整行可点；读不到配置时也保留这一行（置灰），
+            // 不让它凭空消失、用户不知道自动续在哪开。
+            ToggleRow(
+                label = "自动续火花",
+                checked = cfg?.enabled == true,
+                enabled = available && cfg != null,
+            ) { want ->
+                if (cfg != null) persist(cfg.copy(enabled = want))
             }
 
             Spacer(Modifier.height(12.dp))
@@ -204,89 +282,121 @@ fun SparkScreen() {
                 )
             }
 
-            val today = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).format(java.util.Date()) }
             // 「今天跑过没有」只能从执行流水判断：hook 侧远程偏好只读，
             // 它写不回 last_run_day，App 读那个键永远是空。
             val ranToday = results.any { isSameDay(it.at, today) }
             Spacer(Modifier.height(10.dp))
-            BgMonoLabel(
-                text = if (ranToday) "TODAY · 已自动执行过" else "TODAY · 尚未执行",
+            Text(
+                text = if (ranToday) "今天：已自动执行过" else "今天：尚未执行",
+                fontSize = 12.sp,
                 color = if (ranToday) c.ink3 else c.ink2,
             )
 
             Spacer(Modifier.height(14.dp))
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                BgPrimaryButton(
-                    // 勾了人就只发这些人；没勾才回落到规则
-                    text = if (pickedIds.isEmpty()) "按规则续全部"
-                    else "续选中的 ${pickedIds.size} 个",
-                    onClick = {
-                        /* 两条路：
-                         *   勾了人 → 只续勾选的（一次性名单，发完即清）
-                         *   没勾   → 按规则续全部（回到原来的自动逻辑）
-                         *
-                         * 勾选路径优先，因为「挑了人」是更明确的意图。
-                         */
-                        val picked = pickedIds
+            val mainEnabled = available && (pickedIds.isNotEmpty() || cfg?.enabled == true)
+            BgPrimaryButton(
+                // 勾了人就只发这些人；没勾才回落到规则
+                text = if (pickedIds.isEmpty()) "按规则续全部"
+                else "续选中的 ${pickedIds.size} 个",
+                onClick = {
+                    /* 两条路：
+                     *   勾了人 → 只续勾选的（一次性名单，发完即清）
+                     *   没勾   → 按规则续全部（回到原来的自动逻辑）
+                     *
+                     * 勾选路径优先，因为「挑了人」是更明确的意图。
+                     */
+                    val picked = pickedIds
+                    LogStore.i(
+                        "spark",
+                        if (picked.isEmpty()) "点击「按规则续全部」"
+                        else "点击「续选中的 ${picked.size} 个」",
+                    )
+                    val accepted = if (picked.isNotEmpty()) {
+                        SparkConfigStore.requestRenewSelected(picked)
+                    } else {
+                        SparkConfigStore.forceRun()
+                    }
+                    if (!accepted) {
+                        statusMessage = "请求没写进去：抖音增强未连接。先按上方说明连接，再重试。"
+                        Toast.makeText(
+                            context,
+                            "抖音增强未连接，请求没写进去",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        if (picked.isNotEmpty()) {
+                            // 发完就清空：名单是一次性的，不清会一直挂着
+                            pickedIds = emptySet()
+                        }
+                        val launched = launchDouyin(context)
+                        // 「请求写进去了但抖音没拉起来」是静默失败的高发点，必须留痕
                         LogStore.i(
                             "spark",
-                            if (picked.isEmpty()) "点击「按规则续全部」"
-                            else "点击「续选中的 ${picked.size} 个」",
+                            if (launched) "已拉起抖音，hook 会在 onResume 里读到请求"
+                            else "没能拉起抖音（getLaunchIntentForPackage 返回 null），请求会滞留到 5 分钟有效期结束",
                         )
-                        val accepted = if (picked.isNotEmpty()) {
-                            SparkConfigStore.requestRenewSelected(picked)
-                        } else {
-                            SparkConfigStore.forceRun()
+                        // 长指令改常驻状态条：Toast 在跳抖音的瞬间弹出，
+                        // 几秒就消失，用户切回来根本看不到「接下来干嘛」。
+                        statusMessage = when {
+                            !launched ->
+                                "请求已写好，但没找到抖音。请手动打开一次抖音，它会开始续；" +
+                                    "完成后切回本页会自动更新结果。"
+                            picked.isNotEmpty() ->
+                                "已拉起抖音，正在续你选的 ${picked.size} 个。" +
+                                    "等几秒切回本页会自动更新结果；没更新就点「只刷新本页」。"
+                            else ->
+                                "已拉起抖音，正在按规则续火花。" +
+                                    "等几秒切回本页会自动更新结果；没更新就点「只刷新本页」。"
                         }
-                        if (!accepted) {
-                            Toast.makeText(
-                                context,
-                                "LSPosed 未连接，请求没写进去",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        } else {
-                            if (picked.isNotEmpty()) {
-                                // 发完就清空：名单是一次性的，不清会一直挂着
-                                pickedIds = emptySet()
-                            }
-                            val launched = launchDouyin(context)
-                            // 「请求写进去了但抖音没拉起来」是静默失败的高发点，必须留痕
-                            LogStore.i(
-                                "spark",
-                                if (launched) "已拉起抖音，hook 会在 onResume 里读到请求"
-                                else "没能拉起抖音（getLaunchIntentForPackage 返回 null），请求会滞留到 5 分钟有效期结束",
-                            )
-                            Toast.makeText(
-                                context,
-                                when {
-                                    !launched -> "没找到抖音，请手动打开一次"
-                                    picked.isNotEmpty() -> "已开始续你选的 ${picked.size} 个，完成后点「刷新状态」看结果"
-                                    else -> "已拉起抖音，几秒后点「刷新状态」看结果"
-                                },
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                        refreshed++
+                    }
+                    reloadFromDisk()
+                },
+                // 勾了人就不看总开关 —— 那是一次性动作，不该被「自动续」的开关拦住
+                enabled = mainEnabled,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (!mainEnabled) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = if (!available) {
+                        "按钮不可用：抖音增强未连接，先按上方说明连接。"
+                    } else {
+                        "按钮不可用：自动续火花没开。打开上方开关，" +
+                            "或先在下面勾选要续的人。"
                     },
-                    // 勾了人就不看总开关 —— 那是一次性动作，不该被「自动续」的开关拦住
-                    enabled = available && (pickedIds.isNotEmpty() || cfg?.enabled == true),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = c.ink3,
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+            /*
+             * 刷新拆成两个动作：
+             * 「只刷新本页」只重读本机快照，不跳应用 —— 看结果用这个；
+             * 「让抖音重新读取」才通知抖音进程重读会话并把抖音拉起来。
+             * 以前只有一个「刷新状态」且必然跳抖音，看结果要来回跑两三趟。
+             */
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                BgGhostButton(
+                    text = "只刷新本页",
+                    onClick = {
+                        reloadFromDisk()
+                        statusMessage = "已重新读取本机记录。" +
+                            "如果结果还是旧的，点「让抖音重新读取」。"
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 BgGhostButton(
-                    text = "刷新状态",
+                    text = "让抖音重新读取",
                     onClick = {
-                        /* 只读不发。
-                         *
-                         * 原来这里只做 refreshed++（重读本地盘）—— 点了等于没点，
-                         * 因为盘上的快照本来就还是旧的那份。真正的刷新必须让抖音
-                         * 进程里的 hook 重新去读一遍会话。
-                         */
-                        LogStore.i("spark", "点击「刷新状态」（只读不发消息）")
+                        LogStore.i("spark", "点击「让抖音重新读取」（只读不发消息）")
                         if (!SparkConfigStore.forceRefresh()) {
+                            statusMessage = "刷新请求没写进去：抖音增强未连接。先按上方说明连接。"
                             Toast.makeText(
                                 context,
-                                "LSPosed 未连接，刷新请求没写进去",
+                                "抖音增强未连接，刷新请求没写进去",
                                 Toast.LENGTH_SHORT,
                             ).show()
                         } else {
@@ -296,22 +406,52 @@ fun SparkScreen() {
                                 if (launched) "已拉起抖音重新读取会话"
                                 else "没能拉起抖音，快照不会更新",
                             )
-                            Toast.makeText(
-                                context,
-                                if (launched) "已通知抖音重新读取，几秒后再点一次看结果"
-                                else "没找到抖音，请先手动打开一次再刷新",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            statusMessage = if (launched) {
+                                "已通知抖音重新读取会话。等几秒切回本页会自动更新；" +
+                                    "没更新就点「只刷新本页」。"
+                            } else {
+                                "没找到抖音。请手动打开一次抖音、进一次「消息」页，" +
+                                    "再切回本页看结果。"
+                            }
                         }
-                        refreshed++
+                        reloadFromDisk()
                     },
+                    modifier = Modifier.weight(1f),
                 )
+            }
+
+            // 常驻状态条：指令留在这里，直到下一次操作覆盖它
+            val status = statusMessage
+            if (status != null) {
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(BgRadius.r2))
+                        .background(c.raise)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = status,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = c.ink2,
+                    )
+                }
             }
         }
 
         // ── 会话状态 ──
         BgGlassCard {
             BgSectionLabel("会话状态", accent = "${sessions.size}")
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "左侧勾选是这一次要续谁；右侧按钮点按循环：" +
+                    "规则（按下方规则决定）→ 必续 → 不续 → 规则。",
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = c.ink3,
+            )
             Spacer(Modifier.height(10.dp))
 
             if (sessions.isEmpty()) {
@@ -323,7 +463,7 @@ fun SparkScreen() {
                  * 一屏就能看全，不用在几个半真半假的状态卡之间来回猜。
                  */
                 Text(
-                    "还没有读到会话。打开一次抖音、进一次「消息」页，再回来点「刷新状态」。",
+                    "还没有读到会话。打开一次抖音、进一次「消息」页，再回来点「让抖音重新读取」。",
                     fontSize = 13.sp,
                     color = c.ink3,
                     lineHeight = 18.sp,
@@ -344,7 +484,7 @@ fun SparkScreen() {
                 )
                 val renewIds = cfg?.forcedRenew.orEmpty().splitIds()
                 val skipIds = cfg?.forcedSkip.orEmpty().splitIds()
-                ordered.take(30).forEach { s ->
+                (if (showAllSessions) ordered else ordered.take(30)).forEach { s ->
                     val state = when {
                         renewIds.contains(s.id) -> ForceState.RENEW
                         skipIds.contains(s.id) -> ForceState.SKIP
@@ -364,33 +504,60 @@ fun SparkScreen() {
                             )
                         },
                         forceState = state,
-                        onCycle = if (conf == null) null else {
+                        onCycle = if (conf == null || !available) null else {
                             {
                                 val next = cycleForce(conf, s.id, renewIds, skipIds)
-                                persist(next)
-                                LogStore.i(
-                                    "spark",
-                                    "手动指定 ${s.name} → " +
-                                        when {
-                                            next.forcedRenew.splitIds().contains(s.id) -> "必续"
-                                            next.forcedSkip.splitIds().contains(s.id) -> "不续"
-                                            else -> "按规则"
+                                // 保存成功才明示新状态：误触变成「不续」时
+                                // 用户必须当场知道这个人会被自动续跳过
+                                if (persist(next)) {
+                                    val label = when {
+                                        next.forcedRenew.splitIds().contains(s.id) -> "必续"
+                                        next.forcedSkip.splitIds().contains(s.id) -> "不续"
+                                        else -> "按规则"
+                                    }
+                                    LogStore.i("spark", "手动指定 ${s.name} → $label")
+                                    Toast.makeText(
+                                        context,
+                                        when (label) {
+                                            "必续" -> "已设为必续：${s.name}（自动续时优先续）"
+                                            "不续" -> "已设为不续：${s.name}（自动续时跳过，手动勾选仍可续）"
+                                            else -> "已恢复按规则：${s.name}"
                                         },
-                                )
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
                             }
                         },
                     )
                 }
                 if (ordered.size > 30) {
-                    Spacer(Modifier.height(6.dp))
-                    BgMonoLabel(text = "还有 ${ordered.size - 30} 个未显示")
+                    Spacer(Modifier.height(8.dp))
+                    BgGhostButton(
+                        text = if (showAllSessions) {
+                            "收起，只看前 30 个"
+                        } else {
+                            "显示全部 ${ordered.size} 个（还有 ${ordered.size - 30} 个）"
+                        },
+                        onClick = { showAllSessions = !showAllSessions },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
 
         // ── 规则 ──
         if (cfg != null) {
-            RulesCard(cfg) { persist(it) }
+            RulesCard(cfg, enabled = available) { persist(it) }
+        } else {
+            BgGlassCard {
+                BgSectionLabel("规则")
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "连接抖音增强后，这里会显示续火花规则。",
+                    fontSize = 13.sp,
+                    color = c.ink3,
+                )
+            }
         }
 
         // ── 说明 ──
@@ -401,6 +568,7 @@ fun SparkScreen() {
             ExplainLine("· 群聊默认不续：在群里发消息的影响面比私聊大得多。")
             ExplainLine("· 连续失败会自动中止本轮，不硬撑 —— 避免把账号推进风控。")
             ExplainLine("· 状态徽章显示的是抖音真实状态，规则只决定「谁被续」。")
+            ExplainLine("· 会话右侧按钮点按循环：规则 → 必续 → 不续 → 规则；设为「不续」的人自动续时会被跳过。")
         }
     }
 }
@@ -410,11 +578,13 @@ fun SparkScreen() {
 private fun NotConnectedCard() {
     val c = LocalBgColors.current
     BgGlassCard {
-        BgSectionLabel("LSPosed 未连接", accent = "!")
+        BgSectionLabel("抖音增强未连接", accent = "!")
         Spacer(Modifier.height(8.dp))
         Text(
-            "设置改不了也存不下 —— 在 LSPosed 里启用本模块、勾选抖音作用域，然后重启抖音。",
+            "设置改不了也存不下。连接方法：在 LSPosed 里启用本应用，" +
+                "作用域勾选抖音，然后重启抖音。连上后切回本页会自动刷新。",
             fontSize = 13.sp,
+            lineHeight = 19.sp,
             color = c.ink2,
         )
     }
@@ -466,6 +636,7 @@ private fun SessionRow(
             fontSize = 13.sp,
             color = if (session.needsRenew) c.ink else c.ink2,
             maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false),
         )
         if (session.isGroup) {
@@ -491,7 +662,7 @@ private fun SessionRow(
          * 会话 ID 是什么，让他在设置页手打一串数字等于这个功能不存在。
          * 点一下循环：按规则 → 必续 → 不续 → 按规则。
          */
-        if (onCycle != null) {
+        run {
             val chipText = when (forceState) {
                 ForceState.AUTO -> "规则"
                 ForceState.RENEW -> "必续"
@@ -504,14 +675,27 @@ private fun SessionRow(
             }
             Box(
                 Modifier
-                    .width(48.dp)
-                    .height(32.dp)
+                    .width(56.dp)
+                    .height(44.dp)
                     .clip(RoundedCornerShape(BgRadius.r1))
                     .background(c.raise)
-                    .pressable(onClick = onCycle, pressedScale = 0.94f),
+                    .alpha(if (onCycle != null) 1f else 0.55f)
+                    .semantics {
+                        contentDescription =
+                            "手动指定：$chipText" +
+                                if (onCycle != null) "，点按切换" else "，未连接不可改"
+                        if (onCycle == null) disabled()
+                    }
+                    .then(
+                        if (onCycle != null) {
+                            Modifier.pressable(onClick = onCycle, pressedScale = 0.94f)
+                        } else {
+                            Modifier
+                        }
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(chipText, fontSize = 10.sp, color = chipColor)
+                Text(chipText, fontSize = 11.5.sp, color = chipColor)
             }
         }
     }
@@ -520,42 +704,54 @@ private fun SessionRow(
 @Composable
 private fun RulesCard(
     cfg: SparkConfigStore.Config,
+    enabled: Boolean,
     onChange: (SparkConfigStore.Config) -> Unit,
 ) {
     val c = LocalBgColors.current
     BgGlassCard {
-        BgSectionLabel("规则", accent = "RULES")
+        BgSectionLabel("规则")
         Spacer(Modifier.height(10.dp))
 
-        ToggleRow("打开抖音时自动续", cfg.autoRun) {
+        ToggleRow("打开抖音时自动续", cfg.autoRun, enabled) {
             onChange(cfg.copy(autoRun = it))
         }
-        ToggleRow("续「待发」（今天还没聊）", cfg.renewState2) {
+        ToggleRow("续「待发」（今天还没聊）", cfg.renewState2, enabled) {
             onChange(cfg.copy(renewState2 = it))
         }
-        ToggleRow("续「待重燃」（火花断了在倒计时）", cfg.renewState3) {
+        ToggleRow("续「待重燃」（火花断了在倒计时）", cfg.renewState3, enabled) {
             onChange(cfg.copy(renewState3 = it))
         }
-        ToggleRow("群聊不续", cfg.skipGroups) {
+        ToggleRow("群聊不续", cfg.skipGroups, enabled) {
             onChange(cfg.copy(skipGroups = it))
         }
 
         Spacer(Modifier.height(10.dp))
 
+        /*
+         * 两个天数门槛的区别（hook 侧 SparkRunner.pick 的实际判定）：
+         * 都是拿会话的「连续聊天天数」和门槛比，达到才续；
+         * minDays 只管「待发」（今天还没聊、火花还在），
+         * state3MinDays 只管「待重燃」（火花已断、重燃倒计时中）。
+         * 设为 0 表示该状态下不看天数、都续。
+         */
         StepperRow(
-            label = "火花至少要这么多天才续",
+            label = "「待发」至少连续天数",
+            description = "今天还没聊、火花还在时，连续聊天天数达到这个数才自动续；0 = 都续",
             value = cfg.minDays,
             step = 1,
             range = 0..365,
             suffix = "天",
+            enabled = enabled,
         ) { onChange(cfg.copy(minDays = it)) }
 
         StepperRow(
-            label = "待重燃门槛",
+            label = "「待重燃」至少连续天数",
+            description = "火花已断、进入重燃倒计时时，连续聊天天数达到这个数才自动续；0 = 都续",
             value = cfg.state3MinDays,
             step = 1,
             range = 0..365,
             suffix = "天",
+            enabled = enabled,
         ) { onChange(cfg.copy(state3MinDays = it)) }
 
         Spacer(Modifier.height(10.dp))
@@ -566,6 +762,7 @@ private fun RulesCard(
             step = 5,
             range = 0..300,
             suffix = "秒",
+            enabled = enabled,
         ) { onChange(cfg.copy(gapMinSec = it, gapMaxSec = maxOf(it, cfg.gapMaxSec))) }
 
         StepperRow(
@@ -574,6 +771,7 @@ private fun RulesCard(
             step = 5,
             range = 0..300,
             suffix = "秒",
+            enabled = enabled,
         ) { onChange(cfg.copy(gapMaxSec = maxOf(it, cfg.gapMinSec))) }
 
         StepperRow(
@@ -582,6 +780,7 @@ private fun RulesCard(
             step = 1,
             range = 1..10,
             suffix = "条",
+            enabled = enabled,
         ) { onChange(cfg.copy(maxFailures = it)) }
 
         Spacer(Modifier.height(10.dp))
@@ -597,22 +796,61 @@ private fun RulesCard(
         SimpleTextInput(
             value = cfg.template,
             placeholder = "早呀～",
+            enabled = enabled,
             onValueChange = { onChange(cfg.copy(template = it)) },
         )
     }
 }
 
+/**
+ * 规则开关行：整行可点（toggleable 带 Switch 语义），右侧勾选框只画视觉。
+ * 以前只有右侧 44dp 勾选框能点，和设置页整行可点不一致；
+ * 内层再挂点击会让 TalkBack 在同一行聚焦两次，所以勾选框做成纯视觉。
+ */
 @Composable
-private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+private fun ToggleRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit,
+) {
     val c = LocalBgColors.current
     Row(
         Modifier
             .fillMaxWidth()
-            .height(44.dp),
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.55f)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, fontSize = 13.sp, color = c.ink, modifier = Modifier.weight(1f))
-        BgCheckBox(checked = checked, onToggle = { onCheckedChange(!checked) })
+        Box(
+            Modifier.size(44.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier
+                    .size(17.dp)
+                    .clip(RoundedCornerShape(BgRadius.r1))
+                    .background(if (checked) c.success else androidx.compose.ui.graphics.Color.Transparent)
+                    .border(
+                        1.2.dp,
+                        if (checked) c.success else c.hair,
+                        RoundedCornerShape(BgRadius.r1),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    Text("✓", fontSize = 10.5.sp, lineHeight = 9.sp, color = c.paper)
+                }
+            }
+        }
     }
 }
 
@@ -623,17 +861,43 @@ private fun StepperRow(
     step: Int,
     range: IntRange,
     suffix: String,
+    enabled: Boolean = true,
+    description: String? = null,
     onChange: (Int) -> Unit,
 ) {
     val c = LocalBgColors.current
+    /*
+     * 长按连发时以按下那一刻的值为基准累加：
+     * 每一步都走 onChange -> persist(commit)，value 会被新值顶掉，
+     * 若拿当前 value 再加步数会越加越快甚至跳过头。
+     * count == 1（刚按下）时刷新基准，之后按总步数算目标值。
+     */
+    var pressBase by remember { mutableIntStateOf(value) }
+    fun applySteps(direction: Int, totalSteps: Int) {
+        if (totalSteps == 1) pressBase = value
+        onChange((pressBase + direction * step * totalSteps).coerceIn(range.first, range.last))
+    }
     Row(
         Modifier
             .fillMaxWidth()
-            .height(44.dp),
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.55f)
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, fontSize = 13.sp, color = c.ink, modifier = Modifier.weight(1f))
-        StepperButton("−") { onChange((value - step).coerceIn(range.first, range.last)) }
+        Column(Modifier.weight(1f)) {
+            Text(label, fontSize = 13.sp, color = c.ink)
+            if (description != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    description,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = c.ink3,
+                )
+            }
+        }
+        StepperButton("−", "减少$label", enabled) { total -> applySteps(-1, total) }
         Text(
             "$value$suffix",
             fontSize = 13.sp,
@@ -641,19 +905,73 @@ private fun StepperRow(
             modifier = Modifier.width(58.dp),
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
-        StepperButton("+") { onChange((value + step).coerceIn(range.first, range.last)) }
+        StepperButton("+", "增加$label", enabled) { total -> applySteps(1, total) }
     }
 }
 
+/**
+ * 步进按钮：44dp 热区，点按一步、长按连发（越按越快）。
+ * 0..365 步长 1 时纯点按要按几百下，长按连发是必需的；
+ * 连发把「从按下起的总步数」报给调用方，由它按基准值算目标。
+ */
 @Composable
-private fun StepperButton(symbol: String, onClick: () -> Unit) {
+private fun StepperButton(
+    symbol: String,
+    description: String,
+    enabled: Boolean,
+    onStep: (totalSteps: Int) -> Unit,
+) {
     val c = LocalBgColors.current
+    val currentOnStep by rememberUpdatedState(onStep)
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    /*
+     * 按下即走一步、按住连发，由按压状态驱动（不手写手势）。
+     * clickable 的 onClick 只做兜底：TalkBack 双击不产生按压状态，
+     * 靠它补一步；真手指点按时按下已经走过一步，onClick 不能再走。
+     */
+    var steppedThisPress by remember { mutableStateOf(false) }
+    LaunchedEffect(pressed, enabled) {
+        if (pressed && enabled) {
+            steppedThisPress = true
+            currentOnStep(1)
+            // 先等一会儿：短按只走一步；按住不放才开始连发
+            delay(400L)
+            var total = 1
+            while (true) {
+                // 按得越久步子越大，0..365 不用等半分钟
+                total += when {
+                    total < 10 -> 1
+                    total < 40 -> 2
+                    else -> 5
+                }
+                currentOnStep(total)
+                delay(if (total < 10) 110L else 60L)
+            }
+        } else if (!pressed) {
+            // 等松手后的 onClick 先处理完，再清标记
+            delay(60L)
+            steppedThisPress = false
+        }
+    }
     Box(
         Modifier
-            .size(36.dp)
+            .size(44.dp)
             .clip(RoundedCornerShape(BgRadius.r1))
-            .background(c.raise)
-            .pressable(onClick = onClick, pressedScale = 0.9f),
+            .background(if (pressed && enabled) c.hair else c.raise)
+            .semantics {
+                contentDescription = description
+                if (!enabled) disabled()
+            }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClickLabel = description,
+            ) {
+                if (!steppedThisPress) currentOnStep(1)
+            },
         contentAlignment = Alignment.Center,
     ) {
         Text(symbol, fontSize = 16.sp, color = c.ink2)
@@ -661,11 +979,17 @@ private fun StepperButton(symbol: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SimpleTextInput(value: String, placeholder: String, onValueChange: (String) -> Unit) {
+private fun SimpleTextInput(
+    value: String,
+    placeholder: String,
+    enabled: Boolean = true,
+    onValueChange: (String) -> Unit,
+) {
     val c = LocalBgColors.current
     androidx.compose.material3.OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
+        enabled = enabled,
         placeholder = { Text(placeholder, fontSize = 13.sp, color = c.ink4) },
         singleLine = true,
         textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = c.ink),

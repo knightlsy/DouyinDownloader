@@ -3,7 +3,6 @@ package com.knightlsy.douyin.ui.screen.components
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,10 +18,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,7 +35,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
+import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.ui.components.BgProgressLine
@@ -69,18 +75,30 @@ fun TaskCard(
 ) {
     val c = LocalBgColors.current
 
-    val statusText = when (task.status) {
-        DownloadStatus.PENDING -> "等待中"
-        DownloadStatus.DOWNLOADING -> "下载中"
-        DownloadStatus.COMPLETED -> "已完成"
-        DownloadStatus.FAILED -> "失败"
-        DownloadStatus.PAUSED -> "已暂停"
-        DownloadStatus.CANCELLED -> "已取消"
+    // 图集部分成功：状态是 COMPLETED 但 errorMessage 带「成功 X 张，失败 Y 张」。
+    // 旧版完成态不显示错误区，20 张只下到 13 张界面也报「已完成」，缺图无从发现。
+    val isPartial = task.status == DownloadStatus.COMPLETED &&
+        !task.errorMessage.isNullOrBlank()
+    var showDeleteDialog by remember(task.id) { mutableStateOf(false) }
+
+    val statusText = when {
+        isPartial -> "部分完成"
+        else -> when (task.status) {
+            DownloadStatus.PENDING -> "等待中"
+            DownloadStatus.DOWNLOADING -> "下载中"
+            DownloadStatus.COMPLETED -> "已完成"
+            DownloadStatus.FAILED -> "失败"
+            DownloadStatus.PAUSED -> "已暂停"
+            DownloadStatus.CANCELLED -> "已取消"
+        }
     }
-    val statusColor = when (task.status) {
-        DownloadStatus.DOWNLOADING -> c.accent
-        DownloadStatus.COMPLETED -> c.success
-        DownloadStatus.FAILED -> c.accent
+    // 失败用 danger，不再和「下载中」同为 accent；部分完成用 accent 警示，
+    // 不冒充全成功的 success 绿。
+    val statusColor = when {
+        isPartial -> c.accent
+        task.status == DownloadStatus.DOWNLOADING -> c.accent
+        task.status == DownloadStatus.COMPLETED -> c.success
+        task.status == DownloadStatus.FAILED -> c.danger
         else -> c.ink3
     }
 
@@ -102,11 +120,27 @@ fun TaskCard(
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.raise)
             ) {
-                AsyncImage(
+                // 封面失败回退链：封面 URL（CDN 可能过期）→ 已下载的本地首个文件
+                // → 类型字占位。不再留一块空白方块让人以为卡片坏了。
+                SubcomposeAsyncImage(
                     model = task.contentInfo.coverUrl,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
+                    error = {
+                        val localFirst = task.downloadedFiles.firstOrNull()
+                        if (localFirst != null) {
+                            SubcomposeAsyncImage(
+                                model = localFirst,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                                error = { CoverFallbackLabel(task.type) },
+                            )
+                        } else {
+                            CoverFallbackLabel(task.type)
+                        }
+                    },
                 )
             }
 
@@ -118,6 +152,7 @@ fun TaskCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = c.ink,
                     maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(5.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -131,14 +166,18 @@ fun TaskCard(
                     Text(
                         text = buildString {
                             append(statusText)
-                            if (task.status == DownloadStatus.DOWNLOADING) {
+                            // 排队（PENDING）只说「等待中」；下载中但进度还是 0
+                            // 也不拼「0%」——那是排队口径，不是真实进度。
+                            if (task.status == DownloadStatus.DOWNLOADING &&
+                                task.overallProgress > 0f
+                            ) {
                                 append(" · ")
                                 append((task.overallProgress * 100).toInt())
                                 append("%")
                             }
                         },
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp,
+                        fontSize = 10.5.sp,
                         letterSpacing = 0.3.sp,
                         color = statusColor,
                     )
@@ -155,25 +194,31 @@ fun TaskCard(
                     Text(
                         text = if (dir.isBlank()) "已保存 · ${task.downloadedFiles.size} 个文件"
                                else "已保存到 $dir · ${task.downloadedFiles.size} 个文件",
-                        fontSize = 9.5.sp,
+                        fontSize = 10.5.sp,
                         color = c.ink3,
                         maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
                 }
             }
 
             // 操作：只有图标可点，触摸区 44dp
             Row(verticalAlignment = Alignment.CenterVertically) {
-                when (task.status) {
-                    DownloadStatus.DOWNLOADING, DownloadStatus.PENDING -> {
+                when {
+                    task.status == DownloadStatus.DOWNLOADING ||
+                        task.status == DownloadStatus.PENDING -> {
                         TouchIcon(Icons.Filled.Close, "取消", onCancel)
                     }
-                    DownloadStatus.FAILED -> {
+                    // 失败/已取消/部分完成都保留重试：误触取消下到 90% 的视频
+                    // 不该只能重解析。重试与删除拉开 8dp，防误点删除。
+                    task.status == DownloadStatus.FAILED ||
+                        task.status == DownloadStatus.CANCELLED || isPartial -> {
                         TouchIcon(Icons.Filled.Refresh, "重试", onRetry)
-                        TouchIcon(Icons.Filled.Delete, "删除", onRemove)
+                        Spacer(Modifier.width(8.dp))
+                        TouchIcon(Icons.Filled.Delete, "删除") { showDeleteDialog = true }
                     }
                     else -> {
-                        TouchIcon(Icons.Filled.Delete, "删除", onRemove)
+                        TouchIcon(Icons.Filled.Delete, "删除") { showDeleteDialog = true }
                     }
                 }
             }
@@ -186,12 +231,41 @@ fun TaskCard(
             if (task.totalFiles > 1) {
                 Spacer(Modifier.height(5.dp))
                 Text(
-                    text = "第 ${task.completedFiles + 1} / ${task.totalFiles} 个文件",
+                    // 并发下载下「第 x/y 个」不成立、还可能闪「第 N+1/N」；
+                    // 改报已完成数并钳制到总数。
+                    text = "已完成 ${task.completedFiles.coerceAtMost(task.totalFiles)}/${task.totalFiles} 个文件",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
+                    fontSize = 10.5.sp,
                     letterSpacing = 0.3.sp,
                     color = c.ink3,
                 )
+            }
+        }
+
+        // 部分完成警示行：文案现成（「成功 X 张，失败 Y 张」），
+        // 补上重试入口（整任务重下，文件同名覆盖，不重复占空间）。
+        if (isPartial) {
+            Spacer(Modifier.height(9.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(BgRadius.r2))
+                    .background(c.raise)
+                    .padding(9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.width(2.dp).height(30.dp).background(c.accent))
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = task.errorMessage.orEmpty(),
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    color = c.ink2,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onRetry) {
+                    Text("重试", fontSize = 12.sp, color = c.accent)
+                }
             }
         }
 
@@ -205,7 +279,7 @@ fun TaskCard(
                     .background(c.raise)
                     .padding(9.dp)
             ) {
-                Box(Modifier.width(2.dp).height(30.dp).background(c.accent))
+                Box(Modifier.width(2.dp).height(30.dp).background(c.danger))
                 Spacer(Modifier.width(9.dp))
                 // 只显示人话。原来拼了 "\n" + 原始异常，用户会看到
                 // 「下载失败，可重试一次」下面紧跟一行 HTTP 403 —— 等于白改。
@@ -218,6 +292,52 @@ fun TaskCard(
                 )
             }
         }
+    }
+
+    // 删除确认：历史页删除有确认、任务页原来没有，误点重试旁的删除
+    // 入口就没了。两页防护统一，确认钮用 danger。
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text("删除任务", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+            },
+            text = {
+                Text(
+                    "确定要删除这个任务记录吗？已下载的文件不会被删除。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteDialog = false
+                    onRemove()
+                }) {
+                    Text("删除", color = c.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("取消", color = c.ink3)
+                }
+            },
+        )
+    }
+}
+
+/** 封面全失败时的类型字占位（视频/图集），不留空白方块。 */
+@Composable
+private fun CoverFallbackLabel(type: ContentType) {
+    val c = LocalBgColors.current
+    Box(Modifier.fillMaxSize().background(c.raise), contentAlignment = Alignment.Center) {
+        Text(
+            text = if (type == ContentType.VIDEO) "视频" else "图集",
+            fontSize = 10.5.sp,
+            color = c.ink3,
+        )
     }
 }
 
@@ -252,8 +372,9 @@ private fun TouchIcon(
 private fun humanizeError(raw: String?): String {
     if (raw == null) return "下载失败"
     return when {
-        "403" in raw -> "播放地址已失效（HTTP 403），可重试一次；仍失败说明该视频已被作者删除"
-        "404" in raw -> "内容不存在（HTTP 404），可能已被删除"
+        // 403/404 也可能是限流/地址过期，文案留余地；图集也走这里，说「作品」
+        "403" in raw -> "下载地址可能已失效（HTTP 403），可重试一次；仍失败可能是作品已删除、设为私密或访问受限"
+        "404" in raw -> "内容可能不存在（HTTP 404），也可能是地址已失效，可重试一次"
         "timeout" in raw.lowercase() || "timed out" in raw.lowercase() -> "请求超时，检查网络后重试"
         "space" in raw.lowercase() || "ENOSPC" in raw -> "存储空间不足，清理后重试"
         else -> "下载失败，可重试一次"

@@ -3,11 +3,11 @@ package com.knightlsy.douyin.ui.screen
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,10 +16,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -33,23 +31,30 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.ui.components.BgGhostButton
+import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
-// TODO(theme): 破坏性确认钮需要 danger 语义色，BgColors 还没这个 token，
-//  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 
 /**
@@ -65,6 +70,8 @@ fun LogScreen() {
     var lineCount by remember { mutableIntStateOf(LogStore.lineCount()) }
     // 「清空日志」确认弹窗
     var showClearDialog by remember { mutableStateOf(false) }
+    // 搜索词（审查第三档日志页：此前无搜索/导出，预览只画最近 400 条还不注明）
+    var query by rememberSaveable { mutableStateOf("") }
 
     fun refresh() {
         enabled = LogStore.isEnabled()
@@ -91,6 +98,19 @@ fun LogScreen() {
                     .fillMaxWidth()
                     // 和其它页面统一：卡片走玻璃，日志预览框保持实心（等宽小字在玻璃上会糊）
                     .bgGlassSurface(BgRadius.r2)
+                    // 整行可点（审查第三档触控边角：此前只有右侧开关可点，
+                    // 与设置页整行可点不一致）；语义宣布为开关 + 开/关状态
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Switch
+                        toggleableState = ToggleableState(enabled)
+                    }
+                    .pressable(
+                        onClick = {
+                            LogStore.setEnabled(!enabled)
+                            refresh()
+                        },
+                        role = null,
+                    )
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -104,16 +124,14 @@ fun LogScreen() {
                 Text(
                     text = if (enabled) "记录中 · $lineCount 条" else "已关闭",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
+                    fontSize = 11.sp,
                     color = if (enabled) c.success else c.ink3,
                 )
                 Spacer(Modifier.width(8.dp))
                 Switch(
                     checked = enabled,
-                    onCheckedChange = { v ->
-                        LogStore.setEnabled(v)
-                        refresh()
-                    },
+                    // 点击由整行接管，开关本体只做状态指示，避免双聚焦
+                    onCheckedChange = null,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = c.accentInk,
                         checkedTrackColor = c.accent,
@@ -142,6 +160,35 @@ fun LogScreen() {
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(10.dp))
+                // 导出 = 系统分享面板发全部日志（审查第三档：此前只有复制，
+                // 日志长时粘贴到聊天软件会被截断，分享成文本更可靠）
+                BgGhostButton(
+                    text = "导出日志",
+                    onClick = {
+                        val text = LogStore.dump()
+                        if (text.isBlank()) {
+                            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+                        } else {
+                            try {
+                                val send = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "抖音下载器日志")
+                                    putExtra(Intent.EXTRA_TEXT, text)
+                                }
+                                context.startActivity(
+                                    Intent.createChooser(send, "导出日志")
+                                )
+                            } catch (e: Exception) {
+                                Toast.makeText(
+                                    context, "没有可用的分享应用，请改用复制日志",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(10.dp))
                 // 清空是破坏性操作：不再用主行动橙（橙色只留给前进动作），
                 // 也不直接清 —— 和首页/历史页统一，先弹确认再执行。
                 BgGhostButton(
@@ -155,12 +202,78 @@ fun LogScreen() {
 
             BgSectionLabel("日志内容", accent = if (lineCount > 0) "$lineCount 条" else null)
 
+            Spacer(Modifier.height(6.dp))
+
+            // 明示预览范围（审查第三档）：只画最近 400 条此前不注明，
+            // 用户翻不到更早的会以为日志丢了
+            Text(
+                text = if (lineCount > 400) {
+                    "预览最近 400 条（共 $lineCount 条），搜索也在此范围内；复制/导出为全部"
+                } else {
+                    "共 $lineCount 条"
+                },
+                fontFamily = FontFamily.SansSerif,
+                fontSize = 11.sp,
+                color = c.ink3,
+            )
+
             Spacer(Modifier.height(10.dp))
 
-            // 日志预览
+            // 搜索框：过滤最近 400 条预览（大小写不敏感）
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .bgGlassSurface(BgRadius.r2)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "搜索日志关键词",
+                            fontFamily = FontFamily.SansSerif,
+                            fontSize = 13.sp,
+                            color = c.ink3,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            fontFamily = FontFamily.SansSerif,
+                            fontSize = 13.sp,
+                            color = c.ink,
+                        ),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "清除",
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 12.sp,
+                        color = c.accent,
+                        modifier = Modifier
+                            .pressable(onClick = { query = "" })
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
             // 日志预览只画最近 400 条：内存里最多 2000 条，全量塞进一个 Text 会明显卡。
-            // 「复制日志」仍然导出全部。按 tag 过滤/搜索/导出文件是第二批的事。
-            val text = remember(enabled, lineCount) { LogStore.dump(400) }
+            // 「复制/导出日志」仍然是全部。
+            val rawText = remember(enabled, lineCount) { LogStore.dump(400) }
+            val text = remember(rawText, query) {
+                if (query.isBlank()) rawText
+                else rawText.lineSequence()
+                    .filter { it.contains(query.trim(), ignoreCase = true) }
+                    .joinToString("\n")
+            }
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -171,7 +284,11 @@ fun LogScreen() {
             ) {
                 if (text.isBlank()) {
                     Text(
-                        text = "暂无日志。开启开关后，解析与下载的关键步骤会记录在这里，\n用于排查偶发失败。",
+                        text = if (query.isNotBlank()) {
+                            "最近 400 条里没有匹配「$query」的日志。"
+                        } else {
+                            "暂无日志。开启开关后，解析与下载的关键步骤会记录在这里，\n用于排查偶发失败。"
+                        },
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         lineHeight = 18.sp,
@@ -181,7 +298,7 @@ fun LogScreen() {
                     Text(
                         text = text,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         lineHeight = 16.sp,
                         color = c.ink2,
                         modifier = Modifier

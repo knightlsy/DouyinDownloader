@@ -16,7 +16,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
@@ -25,10 +24,6 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.remember
-import com.knightlsy.douyin.ui.theme.BgGlassEphemeralDark
-import com.knightlsy.douyin.ui.theme.BgGlassEphemeralLight
-import com.knightlsy.douyin.ui.theme.BgGlassStructuralDark
-import com.knightlsy.douyin.ui.theme.BgGlassStructuralLight
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 
@@ -75,22 +70,18 @@ enum class BgGlassTier { STRUCTURAL, INTERACTIVE, EPHEMERAL }
 /**
  * 按档位取玻璃底色。
  *
- * 三档 token 由 Color.kt 提供（Agent 1）：structural 浅 56% / 深 14%、
+ * 三档 token 由 Color.kt 提供：structural 浅 56% / 深 14%、
  * ephemeral 浅 32% / 深 5%，interactive 即 c.glass 原配方。
- *
- * TODO(theme-token): BgColors 目前只挂了 interactive 一档（c.glass），
- * 明暗主题靠 paper 明度判别 —— 主题切换动画中途 paper 明度跨 0.5 时档位会跳变，
- * 且壁纸 mood 只覆盖 interactive。theme 层把三档挂进 BgColors（走 anim）后，
- * 改为本函数直接读 c.glassStructural / c.glassEphemeral 即可。
+ * 三档都挂在 BgColors 上走主题补间（animateBgColors），切换中途不跳档；
+ * 壁纸 mood 的升档也在 Theme 层统一处理，本函数只读槽位。
  */
 @Composable
 private fun glassTintFor(tier: BgGlassTier): Color {
     val c = LocalBgColors.current
-    val dark = c.paper.luminance() < 0.5f
     return when (tier) {
         BgGlassTier.INTERACTIVE -> c.glass
-        BgGlassTier.STRUCTURAL -> if (dark) BgGlassStructuralDark else BgGlassStructuralLight
-        BgGlassTier.EPHEMERAL -> if (dark) BgGlassEphemeralDark else BgGlassEphemeralLight
+        BgGlassTier.STRUCTURAL -> c.glassStructural
+        BgGlassTier.EPHEMERAL -> c.glassEphemeral
     }
 }
 

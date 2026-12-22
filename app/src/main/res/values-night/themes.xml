@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色冷启动：父主题与首帧底色都走深色（paper #0C0B0A），
+         消除深色用户每次冷启动的白闪（审查条目 6）。
+         primary/accent 用现行身份色：橙 #FF7A3A / 绿 #6FD3A8。 -->
+    <style name="Theme.DouyinDownloader" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0C0B0A</item>
+        <item name="android:colorPrimary">#FF7A3A</item>
+        <item name="android:colorAccent">#6FD3A8</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

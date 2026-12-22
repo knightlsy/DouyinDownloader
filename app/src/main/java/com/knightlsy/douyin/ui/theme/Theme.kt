@@ -130,6 +130,12 @@ private fun animateColorScheme(target: ColorScheme): ColorScheme {
         onSecondary = anim(target.onSecondary),
         secondaryContainer = anim(target.secondaryContainer),
         onSecondaryContainer = anim(target.onSecondaryContainer),
+        // tertiary/inverse/scrim/surfaceContainerLow(Lowest) 此前漏补间：
+        // 切主题时这些槽位硬跳，玻璃档位/对话框底色中途闪一下（审查第三档）
+        tertiary = anim(target.tertiary),
+        onTertiary = anim(target.onTertiary),
+        tertiaryContainer = anim(target.tertiaryContainer),
+        onTertiaryContainer = anim(target.onTertiaryContainer),
         background = anim(target.background),
         onBackground = anim(target.onBackground),
         surface = anim(target.surface),
@@ -137,6 +143,8 @@ private fun animateColorScheme(target: ColorScheme): ColorScheme {
         surfaceVariant = anim(target.surfaceVariant),
         onSurfaceVariant = anim(target.onSurfaceVariant),
         surfaceContainer = anim(target.surfaceContainer),
+        surfaceContainerLow = anim(target.surfaceContainerLow),
+        surfaceContainerLowest = anim(target.surfaceContainerLowest),
         surfaceContainerHigh = anim(target.surfaceContainerHigh),
         surfaceContainerHighest = anim(target.surfaceContainerHighest),
         outline = anim(target.outline),
@@ -145,6 +153,10 @@ private fun animateColorScheme(target: ColorScheme): ColorScheme {
         onError = anim(target.onError),
         errorContainer = anim(target.errorContainer),
         onErrorContainer = anim(target.onErrorContainer),
+        inverseSurface = anim(target.inverseSurface),
+        inverseOnSurface = anim(target.inverseOnSurface),
+        inversePrimary = anim(target.inversePrimary),
+        scrim = anim(target.scrim),
     )
 }
 
@@ -186,6 +198,8 @@ private fun animateBgColors(target: BgColors): BgColors {
         success = anim(target.success),
         danger = anim(target.danger),
         glass = anim(target.glass),
+        glassStructural = anim(target.glassStructural),
+        glassEphemeral = anim(target.glassEphemeral),
         glassEdge = anim(target.glassEdge),
         glassTop = anim(target.glassTop),
     )
@@ -224,7 +238,11 @@ data class BgColors(
     val success: Color,   // 绿：成功 / 选中 / 进行中，不做装饰
     val danger: Color,    // 红：破坏性操作（清空 / 删除）的警示色，只用在确认动作上
                           // 和 success 一样是「语义色」不是「装饰色」，不做大面积铺色
-    val glass: Color,     // 玻璃底（半透明，alpha 必须低否则变灰膜）
+    val glass: Color,     // 玻璃底·交互档（半透明，alpha 必须低否则变灰膜）
+    val glassStructural: Color, // 玻璃底·结构档（TabBar/分组卡，最实）
+    val glassEphemeral: Color,  // 玻璃底·临时档（chip/网格容器，最轻）
+    // 三档都挂在这里走 animateBgColors 补间：此前 BgGlass 靠 paper 明度
+    // 现场判深浅选档，主题切换中途明度跨 0.5 时档位硬跳（BgGlass 旧 TODO）
     val glassEdge: Color, // 玻璃 1dp 边（模拟边缘反光）
     val glassTop: Color,  // 顶部内高光（光从上方来）
 )
@@ -245,6 +263,8 @@ private val LightTokens = BgColors(
     // 浅底上用压暗的红：StatRed(#F26B5E) 在米白上只有 2.7:1，当文字色不够
     danger = StatusFailedLight,
     glass = BgGlassInteractiveLight,
+    glassStructural = BgGlassStructuralLight,
+    glassEphemeral = BgGlassEphemeralLight,
     glassEdge = GlassEdgeLight,
     glassTop = GlassTopLight,
 )
@@ -265,6 +285,8 @@ private val DarkTokens = BgColors(
     // 深底上用亮红：和 StatRed 同值，对深色 paper 6.6:1
     danger = StatRed,
     glass = BgGlassInteractiveDark,
+    glassStructural = BgGlassStructuralDark,
+    glassEphemeral = BgGlassEphemeralDark,
     glassEdge = GlassEdgeDark,
     glassTop = GlassTopDark,
 )
@@ -325,7 +347,11 @@ fun DouyinDownloaderTheme(
     // 壁纸开启 = busy 背景：玻璃整体升到 Mood 档（§12 heavier materials over
     // busy content），否则壁纸纹理与光斑透过玻璃吃掉其上文字的对比度。
     val moodTokens = if (wallpaperMood && wallpaper.backdrop != null) {
-        rawTokens.copy(glass = if (darkTheme) BgGlassMoodDark else BgGlassMoodLight)
+        // mood 下交互档升结构档、临时档升交互档，结构档本身已最实不升
+        rawTokens.copy(
+            glass = if (darkTheme) BgGlassMoodDark else BgGlassMoodLight,
+            glassEphemeral = rawTokens.glass,
+        )
     } else {
         rawTokens
     }

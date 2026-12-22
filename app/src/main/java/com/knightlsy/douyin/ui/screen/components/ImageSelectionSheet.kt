@@ -89,9 +89,10 @@ private const val MaterializeScaleFrom = 0.96f
  * 选完直接点「下载 N 张」，不需要在长页面里来回滚。
  *
  * ## 交互
- * - 默认全选（图集场景大多是想全要，少点一次）
+ * - 初始勾选由调用方传入（与图集卡片共用同一份状态），浮层内增减实时回写；
+ *   空选择就是空选择，绝不解释成全选（卡片里取消几张，进浮层不能变回全部）
  * - 顶部显示「已选 3/12」，右侧一键全选/取消
- * - 点遮罩或返回键关闭，等于取消；拖拽条 / 标题区下拉也能关闭
+ * - 点遮罩或返回键关闭，勾选已回写卡片保留；拖拽条 / 标题区下拉也能关闭
  *   （1:1 跟手、速度交接、惯性投影吸附，见下方 dragY 的说明）
  * - 确认后把选中的 URL 列表交给调用方，浮层自己不碰下载逻辑
  */
@@ -101,13 +102,18 @@ fun ImageSelectionSheet(
     initialSelection: Set<Int>,
     onDismiss: () -> Unit,
     onConfirm: (List<String>) -> Unit,
+    /** 勾选变化回写调用方：关掉浮层后卡片上的勾选与浮层里一致。 */
+    onSelectionChange: (Set<Int>) -> Unit = {},
 ) {
     val c = LocalBgColors.current
     val total = collection.imageUrls.size
-    // 以图集 id 为 key：同一张卡复用时不要沿用上一次的勾选
+    // 以图集 id 为 key：同一张卡复用时不要沿用上一次的勾选。
+    // 空选择不自动全选 —— 用户在卡片里明确取消了全部，进浮层应看到空选。
     var selected by remember(collection.id) {
-        mutableStateOf(initialSelection.ifEmpty { collection.imageUrls.indices.toSet() })
+        mutableStateOf(initialSelection.filter { it in collection.imageUrls.indices }.toSet())
     }
+    // 实时回写（含初始值，幂等）：状态归属在调用方，浮层只是编辑器
+    LaunchedEffect(selected) { onSelectionChange(selected) }
 
     // ── 下拉关闭 ──
     // 拖拽条原来只是 4dp 的装饰。现在它是真实的把手：手指拖多少面板跟多少
@@ -244,7 +250,14 @@ fun ImageSelectionSheet(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.88f)
+                    // 高度按张数收：3 张图固定占 88% 屏高大半屏是空的
+                    .fillMaxHeight(
+                        when {
+                            total <= 6 -> 0.55f
+                            total <= 12 -> 0.75f
+                            else -> 0.88f
+                        }
+                    )
                     .onSizeChanged { panelHeightPx = it.height.toFloat().coerceAtLeast(1f) }
                     // 形变全走 graphicsLayer（draw 阶段读值，动画期间不重组）：
                     // translationY —— 拖拽全程 1:1 跟手，不触发 measure/layout；
@@ -302,7 +315,7 @@ fun ImageSelectionSheet(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "已选 ${selected.size} / $total" +
+                            text = "已选 ${selected.size}/$total" +
                                 if (collection.animatedUrls.any { it != null }) {
                                     " · 含实况"
                                 } else "",
@@ -332,7 +345,7 @@ fun ImageSelectionSheet(
                         Text(
                             text = if (selected.size == total) "取消全选" else "全选",
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
+                            fontSize = 10.5.sp,
                             letterSpacing = 0.4.sp,
                             color = c.ink,
                         )
@@ -481,7 +494,7 @@ private fun SelectionCell(
             Text(
                 text = "${index + 1}",
                 fontFamily = FontFamily.Monospace,
-                fontSize = 8.sp,
+                fontSize = 10.5.sp,
                 color = Color.White,
             )
         }
@@ -498,7 +511,7 @@ private fun SelectionCell(
             ) {
                 Text(
                     text = "实况",
-                    fontSize = 7.5.sp,
+                    fontSize = 10.5.sp,
                     color = Color.White,
                 )
             }

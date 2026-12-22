@@ -42,9 +42,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -73,8 +76,13 @@ import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 //  先用 Color.kt 里现成的 StatRed 顶上，theme 侧补 token 后三页统一替换。
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.viewmodel.DownloadStats
+import com.knightlsy.douyin.ui.MainError
+import com.knightlsy.douyin.ui.MainErrorKind
+import com.knightlsy.douyin.viewmodel.InterruptedTask
 import com.knightlsy.douyin.viewmodel.MainViewModel
 import com.knightlsy.douyin.data.DownloadStatus
+import coil.compose.SubcomposeAsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -116,6 +124,7 @@ fun MainScreen(
     val stats by viewModel.stats.collectAsStateWithLifecycle()
     // 上次进程被杀时的未完成任务提示（一次性的，null = 不显示）
     val interruptedNotice by viewModel.interruptedNotice.collectAsStateWithLifecycle()
+    val interruptedTasks by viewModel.interruptedTasks.collectAsStateWithLifecycle()
 
     // 播放中的视频地址（null = 没在播）
     var playingUrl by remember { mutableStateOf<String?>(null) }
@@ -133,16 +142,69 @@ fun MainScreen(
      * item，item 被回收（滚动、数据刷新）时内部的一切都会被销毁 ——
      * 全屏 Dialog 寄生在那里会跟着消失。
      */
-    var pickingCollection by remember { mutableStateOf<ContentInfo.ImageCollection?>(null) }
+    var pickingCollection by remember { mutableStateOf(false) }
 
-    // 空状态填充：无解析内容时，首次显示引导、有历史则显示最近解析
+    /**
+     * 图集勾选的唯一状态归属：卡片勾选和选图浮层共用这一份。
+     * null = 还没动过，默认全选；换一个作品（id/快照链接变化）自动重置。
+     * 旧版卡片和浮层各存一份、浮层固定全选，卡片取消几张点「下载 N 张」
+     * 进浮层又变回全部，可能误下。
+     */
+    var collectionSelection by remember(uiState.contentInfo?.id, uiState.parsedUrl) {
+        mutableStateOf<Set<Int>?>(null)
+    }
+
+    // 空状态填充：无解析内容时，首次显示引导、有历史则显示最近解析。
+    // recentLoaded 区分「还没读完」和「真的没有历史」——原来初始空列表
+    // 会先闪一帧「开始使用」引导卡再换成最近解析。
+    // 只走分页取 3 条（getPage），不再 getAll() 全量读完只取 3 条；
+    // 有任务完成时重新取，刚下完的作品立刻出现在最近解析里（不再过期）。
     var recentHistory by remember { mutableStateOf<List<DownloadHistoryItem>>(emptyList()) }
-    LaunchedEffect(Unit) {
-        recentHistory = withContext(Dispatchers.IO) {
-            runCatching { HistoryRepository(context).getAll() }
-                .getOrDefault(emptyList())
-                .sortedByDescending { it.downloadTime }
-                .take(3)
+    var recentLoaded by remember { mutableStateOf(false) }
+    val completedCount = tasks.count { it.status == DownloadStatus.COMPLETED }
+    LaunchedEffect(completedCount) {
+        try {
+            recentHistory = withContext(Dispatchers.IO) {
+                HistoryRepository(context).getPage("", null, 3, 0).items
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            recentHistory = emptyList()
+        }
+        recentLoaded = true
+    }
+
+    // 下载入口与新任务的滚动定位：
+    // 解析成功滚到预览区（图集卡再高，下载按钮也在眼前）；
+    // 新任务置顶后滚到任务区，点完下载立刻看到它开始。
+    val hasInterrupted = interruptedNotice != null
+    val previewIndex = (if (hasInterrupted) 1 else 0) + 1
+    val tasksHeaderIndex = (if (hasInterrupted) 1 else 0) + 2
+    LaunchedEffect(uiState.contentInfo?.id, uiState.parsedUrl) {
+        if (uiState.contentInfo != null) {
+            try {
+                listState.animateScrollToItem(previewIndex)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 列表还没量好时定位失败不影响功能，用户手动滚即可
+            }
+        }
+    }
+    var lastTaskCount by remember { mutableStateOf(0) }
+    val firstTaskId = tasks.firstOrNull()?.id
+    LaunchedEffect(firstTaskId) {
+        val grew = tasks.size > lastTaskCount
+        lastTaskCount = tasks.size
+        if (grew && firstTaskId != null) {
+            try {
+                listState.animateScrollToItem(tasksHeaderIndex)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 同上：定位失败不影响下载本身
+            }
         }
     }
 
@@ -159,19 +221,9 @@ fun MainScreen(
             viewModel.clearSuccessMessage()
         }
     }
-    // 错误提示
-    LaunchedEffect(uiState.error) {
-        uiState.error?.let { raw ->
-            // 错误文本可能是「人话 + 空行 + 诊断信息」。Toast 最多显示几秒，
-            // 塞多行技术细节等于没提示。只取第一段；完整诊断在失败时
-            // 已经自动复制进剪贴板了。
-            val human = raw.substringBefore("\n\n").ifBlank { raw }
-            Toast.makeText(context, human, Toast.LENGTH_LONG).show()
-            // 不再 clearError：Toast 几秒就没了，用户一低头就错过全部信息，
-            // 回头看是个「什么都没发生过」的界面，不知道该重试还是换链接。
-            // 错误现在常驻在输入框下方的错误条里，由用户主动关闭。
-        }
-    }
+    // 错误只走常驻错误条，不再同时 Toast：同一错误弹两遍，
+    // Toast 几秒消失、错误条还在，用户不知道该看哪个。
+    // 常驻条带类型分发的重试和「复制诊断」，由用户主动关闭。
 
     // 根容器改用 Box：顶栏要从「内容源」里挪出来做玻璃，
     // 玻璃不能是源的子节点，否则采样的就是它自己（会糊成灰块）。
@@ -222,6 +274,8 @@ fun MainScreen(
                 item {
                     InterruptedNoticeBanner(
                         message = notice,
+                        tasks = interruptedTasks,
+                        onReparse = { viewModel.reparseInterrupted(it) },
                         onDismiss = { viewModel.clearInterruptedNotice() },
                     )
                     Spacer(Modifier.height(12.dp))
@@ -245,12 +299,20 @@ fun MainScreen(
                 )
                 // 常驻错误条：失败是主流程高频分支（链接失效、断网），
                 // 只靠 Toast 用户根本来不及看。
-                uiState.error?.let { raw ->
+                uiState.error?.let { error ->
                     Spacer(Modifier.height(10.dp))
                     ErrorBanner(
-                        message = raw.substringBefore("\n\n").ifBlank { raw },
-                        onRetry = viewModel::parseAndPreview,
+                        error = error,
+                        onRetry = viewModel::retryError,
                         onDismiss = viewModel::clearError,
+                    )
+                }
+                // 剪贴板新链接候选：用户编辑中不自动覆盖，给「使用/忽略」自己决定
+                uiState.clipboardCandidate?.let {
+                    Spacer(Modifier.height(10.dp))
+                    ClipboardCandidateBanner(
+                        onUse = viewModel::applyClipboardCandidate,
+                        onDismiss = viewModel::dismissClipboardCandidate,
                     )
                 }
             }
@@ -305,11 +367,11 @@ fun MainScreen(
 
                             is ContentInfo.ImageCollection -> CollectionPreviewCard(
                                 collection = info,
-                                onDownloadSelected = { urls ->
-                                    viewModel.startDownloadSelected(urls)
-                                },
+                                selected = collectionSelection
+                                    ?: info.imageUrls.indices.toSet(),
+                                onSelectedChange = { collectionSelection = it },
                                 onImageClick = { idx -> viewer = info.imageUrls to idx },
-                                onRequestPick = { pickingCollection = it },
+                                onRequestPick = { pickingCollection = true },
                             )
 
                             else -> Unit
@@ -319,7 +381,7 @@ fun MainScreen(
             }
 
             // 空状态填充：首次引导 / 最近解析
-            if (uiState.contentInfo == null && tasks.isEmpty()) {
+            if (uiState.contentInfo == null && tasks.isEmpty() && recentLoaded) {
                 item {
                     Spacer(Modifier.height(20.dp))
                     if (recentHistory.isEmpty()) {
@@ -432,23 +494,29 @@ fun MainScreen(
             urls = urls,
             initialIndex = idx,
             onDismiss = { viewer = null },
+            onDownloadCurrent = { url ->
+                viewer = null
+                viewModel.startDownloadSelected(listOf(url))
+            },
         )
     }
 
     // 图集选图浮层。和上面的看图 Dialog 一样放在函数末尾 ——
     // 只有在这一层，列表滚动和数据刷新才不会把它连带销毁。
-    pickingCollection?.let { target ->
-        androidx.compose.runtime.LaunchedEffect(target.id) {
-            android.util.Log.i("ImagePicker", "渲染选图浮层：${target.imageUrls.size} 张")
-        }
+    val pickingTarget = uiState.contentInfo as? ContentInfo.ImageCollection
+    if (pickingCollection && pickingTarget != null) {
         ImageSelectionSheet(
-            collection = target,
-            initialSelection = target.imageUrls.indices.toSet(),
-            onDismiss = { pickingCollection = null },
+            collection = pickingTarget,
+            // 卡片当前勾选原样传入（空选就是空选，不重置成全选）
+            initialSelection = collectionSelection
+                ?: pickingTarget.imageUrls.indices.toSet(),
+            onDismiss = { pickingCollection = false },
             onConfirm = { urls ->
-                pickingCollection = null
+                pickingCollection = false
                 viewModel.startDownloadSelected(urls)
             },
+            // 浮层里增减实时回写卡片状态，关掉浮层两边一致
+            onSelectionChange = { collectionSelection = it },
         )
     }
 
@@ -505,9 +573,9 @@ private fun SubduedStats(stats: DownloadStats, modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .padding(horizontal = BgSpace.gutter)
     ) {
-        // 标签原本写「今日」，但 stats 只在内存里、重启即归零，
-        // 叫「本次」才不骗人。
-        SubduedStatCell("本次", stats.totalDownloads.toString(), Modifier.weight(1f))
+        // 标签原本写「今日」，但 stats 只在内存里、重启即归零；
+        // 「本次」单独看不懂指什么，写全「本次任务」。
+        SubduedStatCell("本次任务", stats.totalDownloads.toString(), Modifier.weight(1f))
         SubduedStatCell("成功", stats.successDownloads.toString(), Modifier.weight(1f))
         SubduedStatCell("失败", stats.failedDownloads.toString(), Modifier.weight(1f))
     }
@@ -564,7 +632,7 @@ private fun OnboardingGuideCard() {
         ) {
             GuideStep("01", "复制抖音分享链接", "在抖音里点分享 → 复制链接")
             Spacer(Modifier.height(12.dp))
-            GuideStep("02", "切回本 App", "链接会自动识别，无需手动粘贴")
+            GuideStep("02", "切回本 App", "新链接会自动填入，点解析即可")
             Spacer(Modifier.height(12.dp))
             GuideStep("03", "点「解析」下载", "视频、图集、实况图都能保存")
         }
@@ -578,7 +646,7 @@ private fun GuideStep(index: String, title: String, desc: String) {
         Text(
             text = index,
             fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
+            fontSize = 10.5.sp,
             color = c.accent,
             letterSpacing = 0.5.sp,
         )
@@ -604,7 +672,8 @@ private fun GuideStep(index: String, title: String, desc: String) {
 
 /**
  * 最近解析卡：有历史但当前无解析内容时显示最近 3 条，
- * 点击直接重新解析那条链接。
+ * 点击直接重新解析那条链接。没有原链接的记录标「仅记录」，
+ * 点击给明确提示而不是拿空链接去解析报「无法识别」。
  */
 @Composable
 private fun RecentParsesCard(
@@ -612,6 +681,7 @@ private fun RecentParsesCard(
     onReparse: (DownloadHistoryItem) -> Unit,
 ) {
     val c = LocalBgColors.current
+    val context = LocalContext.current
     val fmt = remember { java.text.SimpleDateFormat("MM-dd", java.util.Locale.getDefault()) }
     Column {
         BgSectionLabel(
@@ -627,48 +697,92 @@ private fun RecentParsesCard(
                 .bgGlassSurface(BgRadius.r2)
         ) {
             items.forEachIndexed { i, item ->
+                val hasUrl = item.originalUrl.isNotBlank()
                 Row(
                     Modifier
                         .fillMaxWidth()
                         // 整行可点（重新解析）：按下缩放用 0.985 —— 大面积卡片
                         // 缩太狠会晃，苹果规范 §1 的反馈要轻、要即时。
                         .pressable(
-                            onClick = { onReparse(item) },
+                            onClick = {
+                                if (hasUrl) onReparse(item)
+                                else Toast.makeText(
+                                    context,
+                                    "这条记录没有原链接，无法重新解析",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            },
                             pressedScale = 0.985f,
                         )
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // 行内封面（原来只有文字，认不出是哪条）；失败回退类型字
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(BgRadius.r1))
+                            .background(c.raise)
+                    ) {
+                        SubcomposeAsyncImage(
+                            model = item.coverUrl,
+                            contentDescription = null,
+                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                            error = {
+                                Box(
+                                    Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (item.contentType == ContentType.VIDEO) "视频" else "图集",
+                                        fontSize = 10.5.sp,
+                                        color = c.ink3,
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    Spacer(Modifier.width(11.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            text = item.title.ifBlank { "(无标题)" },
+                            text = item.title.ifBlank { "无标题" },
                             fontFamily = FontFamily.SansSerif,
                             fontSize = 13.sp,
                             color = c.ink,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = if (item.contentType == ContentType.VIDEO) "视频" else "图集",
+                            text = buildString {
+                                append("@${item.author.ifBlank { "未知作者" }} · ")
+                                append(if (item.contentType == ContentType.VIDEO) "视频" else "图集")
+                                if (!hasUrl) append(" · 仅记录")
+                            },
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 9.5.sp,
+                            fontSize = 10.5.sp,
                             letterSpacing = 0.5.sp,
                             color = c.ink3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Text(
                         text = fmt.format(java.util.Date(item.downloadTime)),
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
+                        fontSize = 10.5.sp,
                         color = c.ink3,
                     )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "›",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        color = c.ink3,
-                    )
+                    if (hasUrl) {
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "›",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            color = c.ink3,
+                        )
+                    }
                 }
                 if (i < items.lastIndex) {
                     Box(
@@ -687,16 +801,19 @@ private fun RecentParsesCard(
 /**
  * 上次中断提示条：进程被杀导致有下载未完成时，重启后显示一次。
  *
- * 样式对齐 [ErrorBanner]（raise 底 + hair 边 + 12sp 正文），但语义是「知会」
- * 而非「出错」，所以操作按钮只有「知道了」，点掉即清空、下次启动不再出现。
+ * 与错误条分开配色（raise 底 + hair 边 + accent 按钮）：语义是「知会 + 恢复」，
+ * 不是出错。有原链接的条目逐条给「重新解析」恢复入口，
+ * 不再只有「知道了」把人晾在原地。
  */
 @Composable
 private fun InterruptedNoticeBanner(
     message: String,
+    tasks: List<InterruptedTask>,
+    onReparse: (InterruptedTask) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val c = LocalBgColors.current
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = BgSpace.gutter)
@@ -704,32 +821,44 @@ private fun InterruptedNoticeBanner(
             .background(c.raise)
             .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
             .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = message,
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
-            color = c.ink2,
-            modifier = Modifier.weight(1f),
-        )
-        TextButton(onClick = onDismiss) {
-            Text("知道了", fontSize = 12.sp, color = c.accent)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = message,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = c.ink2,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onDismiss) {
+                Text("知道了", fontSize = 12.sp, color = c.ink3)
+            }
+        }
+        tasks.filter { it.originalUrl.isNotBlank() }.forEach { task ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = task.title.ifBlank { "无标题" },
+                    fontSize = 12.sp,
+                    color = c.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { onReparse(task) }) {
+                    Text("重新解析", fontSize = 12.sp, color = c.accent)
+                }
+            }
         }
     }
 }
 
 /**
- * 常驻错误条：解析失败时留在输入框下方，直到用户主动关闭或重新解析成功。
- *
- * 和 Toast 的分工：Toast 负责「立刻知道出事了」，错误条负责「事后还能查」。
- * 失败原因原来只走 Toast，几秒就消失，用户回头看界面一片平静，
- * 既不知道错在哪，也不知道该重试还是换链接。
+ * 剪贴板新链接候选条：用户正在编辑输入框时自动识别不覆盖，
+ * 把新链接挂在这里由用户决定「使用」还是「忽略」。
  */
 @Composable
-private fun ErrorBanner(
-    message: String,
-    onRetry: () -> Unit,
+private fun ClipboardCandidateBanner(
+    onUse: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val c = LocalBgColors.current
@@ -737,23 +866,89 @@ private fun ErrorBanner(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(BgRadius.r2))
-            .background(c.raise)
-            .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
+            .background(c.accent.copy(alpha = 0.10f))
+            .border(1.dp, c.accent.copy(alpha = 0.35f), RoundedCornerShape(BgRadius.r2))
             .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = message,
+            text = "剪贴板里有新链接",
             fontSize = 12.sp,
             lineHeight = 17.sp,
             color = c.ink2,
             modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = onRetry) {
-            Text("重试", fontSize = 12.sp, color = c.accent)
+        TextButton(onClick = onUse) {
+            Text("使用", fontSize = 12.sp, color = c.accent)
         }
         TextButton(onClick = onDismiss) {
-            Text("关闭", fontSize = 12.sp, color = c.ink3)
+            Text("忽略", fontSize = 12.sp, color = c.ink3)
+        }
+    }
+}
+
+/**
+ * 常驻错误条：失败留在输入框下方，直到用户主动关闭或重试成功。
+ * 与中断提示条分开配色（danger 淡底 + danger 边），一眼分清「出错」和「知会」。
+ *
+ * 「重试」按错误类型分发（见 MainViewModel.retryError），文案也随类型变：
+ * 解析类「重试」、粘贴没链接「重新粘贴」、分享没链接/没权限/链接无效不给重试。
+ * 有诊断原文时给「复制诊断」——原来注释承诺了这个按钮但全仓不存在，
+ * 诊断段被截掉用户永远拿不到。
+ */
+@Composable
+private fun ErrorBanner(
+    error: MainError,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = LocalBgColors.current
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val retryLabel = when (error.kind) {
+        MainErrorKind.PARSE_FAILED, MainErrorKind.NO_NETWORK -> "重试"
+        MainErrorKind.PASTE_NO_LINK -> "重新粘贴"
+        MainErrorKind.INVALID_LINK,
+        MainErrorKind.SHARE_NO_LINK,
+        MainErrorKind.PERMISSION -> null
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(BgRadius.r2))
+            .background(c.danger.copy(alpha = 0.08f))
+            .border(1.dp, c.danger.copy(alpha = 0.35f), RoundedCornerShape(BgRadius.r2))
+            .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+    ) {
+        Text(
+            text = error.message,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = c.ink2,
+        )
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!error.diagnostic.isNullOrBlank()) {
+                TextButton(onClick = {
+                    clipboard.setText(
+                        AnnotatedString("${error.message}\n\n${error.diagnostic}")
+                    )
+                    Toast.makeText(context, "诊断信息已复制", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("复制诊断", fontSize = 12.sp, color = c.ink3)
+                }
+            }
+            if (retryLabel != null) {
+                TextButton(onClick = onRetry) {
+                    Text(retryLabel, fontSize = 12.sp, color = c.accent)
+                }
+            }
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontSize = 12.sp, color = c.ink3)
+            }
         }
     }
 }

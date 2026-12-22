@@ -562,5 +562,13 @@ data class UpdateResult(
     /** 三条线路全失败/超时。区别于「已是最新」，界面不能把失败显示成最新。 */
     val checkFailed: Boolean = false,
     /** 竞速总耗时（毫秒），界面显示采纳线路时带上。 */
-    val checkElapsedMs: Long = 0L
+    val checkElapsedMs: Long = 0L,
+    /**
+     * 是否用户在关于页手动检查后主动点「应用内下载更新」触发的。
+     *
+     * 手动路径允许关闭/取消更新弹窗；冷启动自动检查（默认 false）是
+     * 强制更新，不开放关闭入口。竞速逻辑不读这个字段，只由
+     * AboutScreen publish 时置 true、ForceUpdateFlow 消费。
+     */
+    val manual: Boolean = false
 )

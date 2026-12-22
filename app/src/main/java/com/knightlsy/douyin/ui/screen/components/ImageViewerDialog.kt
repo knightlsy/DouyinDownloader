@@ -66,6 +66,8 @@ fun ImageViewerDialog(
     urls: List<String>,
     initialIndex: Int = 0,
     onDismiss: () -> Unit,
+    /** 下载当前张（远程图集用；本地历史文件已在本地，不传则不显示按钮）。 */
+    onDownloadCurrent: ((String) -> Unit)? = null,
 ) {
     if (urls.isEmpty()) return
 
@@ -91,11 +93,23 @@ fun ImageViewerDialog(
                 // 每页独立的缩放/平移状态：翻页即复位，不把放大状态带去下一张
                 val zoom = remember(page) { Animatable(1f) }
                 var pan by remember(page) { mutableStateOf(Offset.Zero) }
+                var boxSize by remember(page) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+                // 平移钳制：放大后最多拖出 (zoom-1)/2 个屏宽/高，图片不飞出屏幕找不回
+                fun clampPan(offset: Offset, scale: Float): Offset {
+                    if (scale <= 1f || boxSize.width == 0) return Offset.Zero
+                    val maxX = boxSize.width * (scale - 1f) / 2f
+                    val maxY = boxSize.height * (scale - 1f) / 2f
+                    return Offset(offset.x.coerceIn(-maxX, maxX), offset.y.coerceIn(-maxY, maxY))
+                }
                 val scope = rememberCoroutineScope()
                 // zoom.value 是快照状态：缩放一变就重组，这里读的是当前帧的值
                 val zoomed = zoom.value > 1f
 
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.fillMaxSize()
+                        .androidx.compose.ui.layout.onSizeChanged { boxSize = it },
+                    contentAlignment = Alignment.Center,
+                ) {
                     AsyncImage(
                         model = urls[page],
                         contentDescription = "第 ${page + 1} 张",
@@ -133,7 +147,7 @@ fun ImageViewerDialog(
                                             scope.launch {
                                                 // 1:1 跟手：snapTo 逐帧跟随，不在手势中途 animateTo
                                                 zoom.snapTo((zoom.value * gestureZoom).coerceIn(1f, 5f))
-                                                pan = if (zoom.value > 1f) pan + drag else Offset.Zero
+                                                pan = clampPan(pan + drag, zoom.value)
                                             }
                                         }
                                     }
@@ -191,6 +205,25 @@ fun ImageViewerDialog(
                 )
             }
 
+            // 下载当前张（仅远程图集传入回调时显示）
+            if (onDownloadCurrent != null) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 52.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color.White.copy(alpha = 0.16f))
+                        .pressable(onClick = { onDownloadCurrent(urls[pagerState.currentPage]) })
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text(
+                        text = "下载当前张",
+                        fontSize = 13.sp,
+                        color = Color.White,
+                    )
+                }
+            }
+
             // 底部：页码点（超过 1 张才显示）
             if (urls.size > 1) {
                 Row(
@@ -199,7 +232,12 @@ fun ImageViewerDialog(
                         .padding(bottom = 26.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    repeat(urls.size) { i ->
+                    // 页码点上限 9 个：多图时以当前页为中心开窗，不挤满整行
+                    val dotWindow = 9
+                    val dotStart = (pagerState.currentPage - dotWindow / 2)
+                        .coerceIn(0, maxOf(0, urls.size - dotWindow))
+                    repeat(minOf(dotWindow, urls.size)) { offset ->
+                        val i = dotStart + offset
                         val on = i == pagerState.currentPage
                         // 宽度用 spring 从当前值续接，不再 5dp↔16dp 瞬间跳变
                         val dotWidth by animateDpAsState(

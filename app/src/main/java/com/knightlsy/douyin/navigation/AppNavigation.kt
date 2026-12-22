@@ -13,6 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -41,11 +42,14 @@ import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.theme.BgRadius
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
@@ -68,7 +72,9 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
 import com.knightlsy.douyin.viewmodel.MainViewModel
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.animation.core.animateFloatAsState
@@ -178,7 +184,18 @@ fun AppNavigation(mainViewModel: MainViewModel) {
         currentScreen = parentOf(currentScreen)
     }
 
-    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+    // insets 闭环（审查 34）：safeDrawing = systemBars + displayCutout，
+    // 横屏/挖孔机内容不进刘海区；imePadding 让键盘顶起内容区而不是盖住
+    // 输入框（edge-to-edge 下 adjustResize 不保证避键盘）。
+    // 不锁竖屏（会伤视频预览），改 maxWidth 居中：横屏/平板卡片不再全宽拉伸。
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    Column(
+        Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .imePadding()
+    ) {
         // 标题区：所有页面共用，位置和高度恒定，Tab 栏永远贴在它正下方。
         AppHeader(screen = currentScreen, onBack = goBack)
 
@@ -302,7 +319,8 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                     onReparse = { url ->
                         pendingReparseUrl = url
                         currentScreen = "main"
-                    }
+                    },
+                    onGoParse = { currentScreen = "main" }
                 )
                 "about" -> AboutScreen()
                 "spark" -> SparkScreen()
@@ -310,6 +328,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
             }
         }
       }
+    }
     }
 }
 
@@ -351,8 +370,9 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (hasBack) {
-            // 触摸区 44dp（原 38dp 低于触控目标底线），视觉仍是 ← 字符。
-            // semantics 让 TalkBack 读「返回」而不是字符「←」。
+            // 触摸区 44dp（原 38dp 低于触控目标底线）。
+            // 向量箭头而非「←」字符（审查第三档图标混用）：字符粗细随字体走。
+            // semantics 让 TalkBack 读「返回」。
             Box(
                 Modifier
                     .size(44.dp)
@@ -361,7 +381,32 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
                     .pressable(onClick = onBack),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text = "←", fontSize = 17.sp, color = c.ink2)
+                val arrowColor = c.ink2
+                Canvas(Modifier.size(20.dp)) {
+                    val stroke = 2.dp.toPx()
+                    // 横杆 + 箭头两翼，一笔折线
+                    drawLine(
+                        color = arrowColor,
+                        start = Offset(size.width * 0.85f, size.height * 0.5f),
+                        end = Offset(size.width * 0.15f, size.height * 0.5f),
+                        strokeWidth = stroke,
+                        cap = StrokeCap.Round,
+                    )
+                    drawLine(
+                        color = arrowColor,
+                        start = Offset(size.width * 0.15f, size.height * 0.5f),
+                        end = Offset(size.width * 0.45f, size.height * 0.2f),
+                        strokeWidth = stroke,
+                        cap = StrokeCap.Round,
+                    )
+                    drawLine(
+                        color = arrowColor,
+                        start = Offset(size.width * 0.15f, size.height * 0.5f),
+                        end = Offset(size.width * 0.45f, size.height * 0.8f),
+                        strokeWidth = stroke,
+                        cap = StrokeCap.Round,
+                    )
+                }
             }
             Spacer(Modifier.width(4.dp))
         }
@@ -375,6 +420,7 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
                 letterSpacing = (-0.2).sp,
                 color = c.ink,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(1.dp))
             Text(
@@ -385,6 +431,7 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
                 letterSpacing = 0.sp,
                 color = c.ink3,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -473,7 +520,8 @@ internal fun TabBar(
             // 左边缘对不齐 —— 一眼就能看出来的栅格破坏。
             .padding(start = BgSpace.gutter, end = BgSpace.gutter)
             .fillMaxWidth()
-            .height(56.dp)
+            // heightIn（审查 33）：大字体时 Tab 栏能长高不裁字
+            .heightIn(min = 56.dp)
             // 不再采 Haze：Tab 栏现在固定在内容动画之外，背后是各页面的标题栏
             // 而不是滚动的列表，采样意义不大；半透明 + 细边就够，也省掉一层模糊开销。
             // 注意去掉 shadow：clip=false 的阴影边缘处最深，浅色底上看着就是一圈灰线
@@ -549,7 +597,8 @@ private fun TabItem(
                 role = Role.Tab
                 this.selected = selected
             }
-            .pressable(onClick = onClick),
+            // role 已由上面声明，pressable 不再叠 Button（审查 32）
+            .pressable(onClick = onClick, role = null),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -569,6 +618,8 @@ private fun TabItem(
             fontWeight = FontWeight(600),
             letterSpacing = 0.sp,
             color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
