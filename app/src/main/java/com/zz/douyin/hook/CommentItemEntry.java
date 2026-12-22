@@ -112,6 +112,12 @@ final class CommentItemEntry {
     private static final String TAG_IMAGES = "zz_douyin_comment_images";
     private static final String TAG_AUDIO = "zz_douyin_comment_audio";
 
+    /** 宿主面板项的已知标题：克隆后字段/方法里出现这些值，说明读的是模板标题，要换成我们的。 */
+    private static final String[] HOST_TITLES = {
+            "举报", "识别图片", "收藏", "复制该评论", "复制", "转发评论到日常",
+            "搜索", "删除", "保存图片", "下载图片", "语音转文字",
+    };
+
     /** 挑模板用：标题命中这些词的图标天然适合「下载」。 */
     private static final String[] HINTS_DOWNLOAD = {"下载", "保存", "相册"};
     /** 挑模板用：次一档。 */
@@ -595,6 +601,7 @@ final class CommentItemEntry {
         if (ours == null) {
             return false;
         }
+        rewriteTitleFields(ours, images);
         remember(ours, template, images);
         installHooks(template);
         try {
@@ -679,6 +686,46 @@ final class CommentItemEntry {
         return copied;
     }
 
+    /**
+     * 把克隆体里等于宿主标题的 String 字段改成我们的标题。
+     *
+     * 2026-12-22 真机：注入项显示「举报」而不是「下载图片」——
+     * 宿主新版 bind 时可能直接读字段（或标题方法改了名），
+     * getTitle 拦截没生效。字段层面先改掉，方法层面再兜底。
+     */
+    private static void rewriteTitleFields(Object ours, boolean images) {
+        String oursTitle = images ? TITLE_IMAGES : TITLE_AUDIO;
+        for (Class<?> type = ours.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.getType() != String.class) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(ours);
+                    if (value instanceof String && isHostTitle((String) value)
+                            && !oursTitle.equals(value)) {
+                        field.set(ours, oursTitle);
+                        HostMenuInjector.log("评论面板标题字段已改：「" + value
+                                + "」→「" + oursTitle + "」字段=" + field.getName());
+                    }
+                } catch (Throwable ignored) {
+                    // final 字段改不了，靠方法拦截兜底
+                }
+            }
+        }
+    }
+
+    private static boolean isHostTitle(String value) {
+        for (String title : HOST_TITLES) {
+            if (title.equals(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 在对象里找一个类型完全一致的实例字段的值。 */
     private static Object fieldValueOfType(Object owner, Class<?> wanted) {
         for (Class<?> type = owner.getClass(); type != null && type != Object.class;
@@ -758,7 +805,8 @@ final class CommentItemEntry {
                         }
                         try {
                             logMethodOnce(method);
-                            Object value = ourValue(method, self);
+                            Object value = ourValue(method, self,
+                                    templateOf(self, template), chain.getArgs());
                             if (value != NOT_HANDLED) {
                                 return value;
                             }
@@ -781,8 +829,34 @@ final class CommentItemEntry {
     }
 
     /** 我们自己定的返回值；不归我们管的方法返回 {@link #NOT_HANDLED}。 */
-    private static Object ourValue(Method method, Object self) {
+    private static Object ourValue(
+            Method method, Object self, Object template, List<Object> args) {
         Class<?> returnType = method.getReturnType();
+        // 点击动作按签名认，不只认名字：2026-12-22 真机日志显示宿主调的是
+        // ReportActionItem#LJJ(int)，旧名 LJJI 已被混淆改名，名字拦截失效，
+        // 点击就落回模板的举报逻辑。void + 单 int 参数就是点击。
+        if (returnType == void.class && method.getParameterCount() == 1
+                && method.getParameterTypes()[0] == int.class) {
+            onClick(self);
+            return null;
+        }
+        // 标题按返回值认：无参返回 String/CharSequence 且值等于宿主标题，
+        // 说明宿主在读模板标题（方法可能已改名），换成我们的。
+        if (method.getParameterCount() == 0
+                && CharSequence.class.isAssignableFrom(returnType)
+                && !"getTag".equals(method.getName())) {
+            Object delegated = delegate(method, template, args);
+            if (delegated instanceof CharSequence
+                    && isHostTitle(delegated.toString())
+                    && !titleOf(self).equals(delegated.toString())) {
+                HostMenuInjector.log("评论面板标题方法已接管：" + method.getName()
+                        + "「" + delegated + "」→「" + titleOf(self) + "」");
+                return titleOf(self);
+            }
+            if (delegated != null) {
+                return delegated;
+            }
+        }
         switch (method.getName()) {
             case "getTitle":
                 // 标题：presenter.onBind 里 textView.setText(model.getTitle())
