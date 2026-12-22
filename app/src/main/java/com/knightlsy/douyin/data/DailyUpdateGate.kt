@@ -12,14 +12,14 @@ import java.util.Locale
 /**
  * 更新检查的时机控制 + 结果传递。
  *
- * 原来是在 App 启动那一刻就查（ForceUpdateFlow 里的 LaunchedEffect(Unit)），
- * 每次冷启动都发一个请求。用户希望改成**每天第一次解析时**才查：
+ * 2026-12-22 起：每次启动自动查（MainViewModel.init），解析时不再查；
+ * 手动检查（AboutScreen）点应用内下载也经这里递结果。
  *
- * - 检查失败 / 拿不到更新信息 → 直接继续解析，不拦人
- * - 已是最新 → 直接继续解析
+ * - 检查失败 / 拿不到更新信息 → 不打扰用户
+ * - 已是最新 → 不打扰用户
  * - 有新版本 → 弹强制更新（由 ForceUpdateFlow 负责，这里只把结果递过去）
  *
- * 两边的连接点就是这个 object：MainViewModel 在解析前查完把结果 publish 出来，
+ * 两边的连接点就是这个 object：MainViewModel 启动查完把结果 publish 出来，
  * ForceUpdateFlow 订阅 pending 决定要不要弹。用单例而不是给 ViewModel 加字段，
  * 是因为 ForceUpdateFlow 挂在 Activity 的 Compose 树里、拿不到 ViewModel 的状态流。
  */

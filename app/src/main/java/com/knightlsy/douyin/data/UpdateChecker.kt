@@ -46,6 +46,10 @@ class UpdateChecker(private val context: Context) {
          * api.github.com（2026-12 验证 200）；ghproxy.net 同路径 403，不用。
          */
         const val MIRROR_RELEASES_API = "https://gh-proxy.com/$GITHUB_RELEASES_API"
+
+        /** 手动检查三条线路的探测地址（测速按钮用，和实际检查走同一地址）。 */
+        const val SERVER_CHECK_URL = "$API_URL/api/check-update"
+        const val GITHUB_CHECK_URL = GITHUB_RELEASES_API
         /** 整次检查的总超时（毫秒）。超过就当作「没有更新」，不阻塞界面。 */
         private const val CHECK_TIMEOUT_MS = 12_000L
         /**
@@ -490,6 +494,27 @@ class UpdateChecker(private val context: Context) {
                 "tested=${results.size})"
         )
         chosen
+    }
+
+    /**
+     * 测一条检查线路的延迟（毫秒）：发请求到收到响应头为止。
+     * 失败 / 超时返回 null。给手动检查的测速按钮用，
+     * 让用户选线路前先看到哪条通、哪条快。
+     */
+    suspend fun probeLatencyMs(url: String): Long? = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder().url(url)
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            val t0 = System.nanoTime()
+            probeClient.newCall(req).execute().use { resp ->
+                val ms = (System.nanoTime() - t0) / 1_000_000
+                if (resp.isSuccessful) ms else null
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "latency probe fail: ${e.message?.take(40)} | ${url.take(60)}")
+            null
+        }
     }
 
     /** 从代理地址里还原出 GitHub 直链；不是代理地址就原样返回。 */
