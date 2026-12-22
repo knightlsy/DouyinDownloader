@@ -11,8 +11,8 @@ import com.zz.douyin.FilterPreferences;
 /**
  * 长按面板下载的下载链路落点。
  *
- * <p>分享面板里的「下载」项已经下线：长按面板（{@link FeedLongPressPanelEntry}）的
- * 入口已经覆盖同样的能力，两处并存只会在分享面板上多一个重复按钮。
+ * <p>分享面板里的「下载」项 2026-12-22 恢复：有些视频没法长按，
+ * 只靠长按入口会够不着，分享面板再加一项（{@link ShareFunctionEntry}）。
  *
  * <p>这个类保留下来，是因为长按面板的点击最终走
  * {@link #startDownloadWithAweme(Context, Object)}，它要用这里缓存的 preferences
@@ -31,7 +31,13 @@ final class SharePanelInjector {
      */
     static void install(DouyinModule module, ClassLoader loader, SharedPreferences prefs) {
         preferences = prefs;
-        HostMenuInjector.log("长按面板下载链路已就绪（分享面板注入已下线）");
+        ShareFunctionEntry.install(module, loader);
+        HostMenuInjector.log("分享面板下载入口已装载，长按面板下载链路已就绪");
+    }
+
+    /** 分享面板「下载」项被点到：按当前占屏作品走下载链路。 */
+    static void startDownload(Context context) {
+        startDownloadWithAweme(context, null);
     }
 
     /**
