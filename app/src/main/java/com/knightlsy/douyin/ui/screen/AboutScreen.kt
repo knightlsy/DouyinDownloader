@@ -34,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -48,8 +47,6 @@ import com.knightlsy.douyin.ui.components.BgGhostButton
 import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.BgSectionLabel
 import com.knightlsy.douyin.ui.theme.BgRadius
-import com.knightlsy.douyin.ui.theme.BgAboutCyan
-import com.knightlsy.douyin.ui.theme.BgAboutPurple
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import kotlinx.coroutines.launch
@@ -196,20 +193,6 @@ fun AboutScreen() {
                     )
                 }
             }
-
-            // 青紫细线：全 App 只此一处，与后台看板呼应，不改配色身份
-            Spacer(Modifier.height(14.dp))
-            Box(
-                Modifier
-                    .width(48.dp)
-                    .height(2.dp)
-                    .clip(RoundedCornerShape(1.dp))
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(BgAboutCyan, BgAboutPurple)
-                        )
-                    )
-            )
 
             Spacer(Modifier.height(26.dp))
             BgSectionLabel("软件信息")

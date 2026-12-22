@@ -53,10 +53,6 @@ val BgAccentMid = Color(0xFFE8642A)
 /** 柔和版，仅用于渐变内层。 */
 val BgAccentSoft = Color(0xFFFFB98F)
 
-/** 关于页一处青紫点缀（与后台看板家族感），不做语义色、不进主题槽位。 */
-val BgAboutCyan = Color(0xFF22D3EE)
-val BgAboutPurple = Color(0xFFA78BFA)
-
 /** 成功 / 选中 / 进行中（深色主题用）。薄荷绿。 */
 val BgSuccess = Color(0xFF6FD3A8)
 
