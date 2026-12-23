@@ -1,8 +1,6 @@
 package com.knightlsy.douyin.ui.theme
 
 import android.content.ContextWrapper
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -40,7 +38,7 @@ import kotlin.math.sin
  *  - 浅色粉彩：蜜桃橙 / 雾蓝 / 薄荷（高明度低饱和），Multiply 叠加；
  *  - 深色深邃：熔橙 / 钴蓝 / 翡翠（低明度高饱和），Screen 发光。
  * 一眼是同一套光效的昼夜两面，不是换配色。
- * 切换时用 420ms 的 mix 因子在两套参数间插值，与主题补间同步，不闪。
+ * 切换时读主题的单一进度 mix 在两套参数间插值，混合模式双遍交叉淡化，不闪。
  *
  * 流动：位置是多频正弦组合（主频周期 7.5–9s，位移跨大半屏，
  * 肉眼明确看出实时流动；叠加慢频漂移与色相 A→B 缓变，轨迹不机械往复）。
@@ -87,12 +85,12 @@ private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 /**
  * 光晕背景层。铺满父容器，绘制在底色之上、内容之下。
  *
- * @param darkTheme 当前是否深色（驱动两套参数插值）
- * @param paper 已补间的页面底色，用作玻璃层颜色
+ * @param mix 主题过渡进度（0 浅 / 1 深），与全界面颜色同一 spring
+ * @param paper 已插值的页面底色，用作玻璃层颜色
  */
 @Composable
 fun AuroraBackground(
-    darkTheme: Boolean,
+    mix: Float,
     paper: Color,
     modifier: Modifier = Modifier,
     config: AuroraConfig = AuroraConfig(),
@@ -146,22 +144,25 @@ fun AuroraBackground(
         }
     }
 
-    // 深浅参数插值因子，与主题 420ms 补间同步
-    val mix by animateFloatAsState(
-        targetValue = if (darkTheme) 1f else 0f,
-        animationSpec = tween(durationMillis = 420),
-        label = "auroraMix",
-    )
-
     Box(
         modifier
             .fillMaxSize()
             .drawBehind {
                 // 只在 draw 阶段读时间：重绘不重组，滚动不卡
                 val t = timeSec.floatValue
-                val blend = if (mix < 0.5f) BlendMode.Multiply else BlendMode.Screen
                 val count = maxOf(config.lightColors.size, config.darkColors.size)
                     .coerceIn(1, 4)
+                // 混合模式不能插值：过渡中双遍交叉淡化（Multiply 权重 1-mix、
+                // Screen 权重 mix），静止时只画一遍，功耗不变；不再中途硬跳。
+                val passes = when {
+                    mix <= 0f -> listOf(BlendMode.Multiply to 1f)
+                    mix >= 1f -> listOf(BlendMode.Screen to 1f)
+                    else -> listOf(
+                        BlendMode.Multiply to (1f - mix),
+                        BlendMode.Screen to mix,
+                    )
+                }
+                for ((blend, weight) in passes) {
                 for (i in 0 until count) {
                     val b = Blobs[i]
                     val wx = (2.0 * PI / b.periodX).toFloat()
@@ -181,7 +182,7 @@ fun AuroraBackground(
                     val light = config.lightColors[i % config.lightColors.size]
                     val dark = config.darkColors[i % config.darkColors.size]
                     val color = lerp(light, dark, mix)
-                    val alpha = lerpF(LightAlphas[i], DarkAlphas[i], mix) *
+                    val alpha = lerpF(LightAlphas[i], DarkAlphas[i], mix) * weight *
                         (0.88f + 0.12f * sin(t * 0.45f + b.phase * 3.0f))
                     drawCircle(
                         brush = Brush.radialGradient(
@@ -197,6 +198,7 @@ fun AuroraBackground(
                         center = center,
                         blendMode = blend,
                     )
+                }
                 }
                 // 玻璃层：半透明 paper 把光晕压进雾里，保文字对比度
                 drawRect(
