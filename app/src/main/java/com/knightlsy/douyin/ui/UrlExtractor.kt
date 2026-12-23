@@ -6,8 +6,8 @@ package com.knightlsy.douyin.ui
  * 纯函数、顶层独立文件，理由同旧版：单测零依赖可覆盖。
  *
  * 覆盖面（审查 30）：旧白名单只认 v.douyin.com、www.douyin.com/video|note、
- * iesdouyin/share、vm.tiktok.com，漏了 m.douyin.com/share/*、无 www 的
- * douyin.com/video/*、www.douyin.com/share/*、tiktok.com/@user/video/* 等；
+ * iesdouyin/share、vm.tiktok.com，漏了 m.douyin.com/share/…、无 www 的
+ * douyin.com/video/…、www.douyin.com/share/…、tiktok.com/@user/video/… 等；
  * 且 fallback 泛 URL 会把其他站点的链接误吞进来，解析失败时还报「作品已删除」。
  * 现在按「已知域名（含任意子域名）」一刀切：域名对了才算链接，路径形态
  * 交给 VideoRepository.extractVideoId 判断；非抖音链接直接识别不出，

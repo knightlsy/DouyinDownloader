@@ -210,7 +210,7 @@ fun VideoPreviewCard(
                                 if (selected) c.accent else c.hair,
                                 RoundedCornerShape(BgRadius.r2),
                             )
-                            .pressable(pressedScale = 0.96f) { onQualityChange(index) }
+                            .pressable(pressedScale = 0.96f, onClick = { onQualityChange(index) })
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {

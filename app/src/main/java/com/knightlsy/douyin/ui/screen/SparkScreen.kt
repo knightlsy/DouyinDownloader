@@ -38,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
@@ -1101,7 +1102,7 @@ private fun SimpleTextInput(
         textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = c.ink),
         modifier = Modifier
             .fillMaxWidth()
-            .androidx.compose.ui.focus.onFocusChanged { state ->
+            .onFocusChanged { state ->
                 if (!state.isFocused) onFocusLost?.invoke()
             },
         shape = RoundedCornerShape(BgRadius.r1),
