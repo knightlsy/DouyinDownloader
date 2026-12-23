@@ -77,10 +77,18 @@ final class FeedLongPressPanelEntry {
      * 身份键记录「这个面板已经处理过」；WeakHashMap 不憋住宿主对象。
      * 时间窗兜底：params 被宿主复用到下一次打开时，过了窗口仍能再注入；
      * 同一面板的分组构建在同一帧内，1.5 秒足够覆盖。
+     *
+     * <p>E3：身份键拿不到时<b>不再退回全局时间窗</b>。旧实现 key 为 null
+     * 就看「全局最近 1.5 秒注入过没有」——用户快速长按下一个作品时，
+     * 上一个面板的注入会把这个面板的入口误抑制掉。现在身份键按
+     * params → presenter → link → 面板作品对象（Aweme）逐级找；
+     * 全都拿不到就只靠「当前 List 里已有我们的 id」这一层去重，
+     * 宁可极端情况下同面板多一份（标题相同、点击都走同一下载链路），
+     * 也不误杀别的面板。跨分组记账不变：同一面板各分组共享
+     * params/Aweme，任一键命中即跳过后续分组。
      */
     private static final long PANEL_DEDUP_WINDOW_MS = 1500L;
     private static final Map<Object, Long> HANDLED_PANELS = new WeakHashMap<>();
-    private static volatile long lastHandledAtMs;
 
     private FeedLongPressPanelEntry() {
     }
@@ -252,12 +260,13 @@ final class FeedLongPressPanelEntry {
         if (list.isEmpty()) {
             return;
         }
-        if (!ImmersiveUi.isModuleEnabled()) {
+        // 总开关现读（S3）：关了就不再往新面板注入，已注入的靠点击检查拦截
+        if (!CommentHook.masterEnabledNow()) {
             return;
         }
         // 跨分组去重：同一面板的后续分组直接跳过（见 HANDLED_PANELS 说明）。
         // 只查当前 List 是不够的 —— 每组是不同的 List，查不到上一组的注入。
-        Object panelKey = panelKeyOf(group);
+        Object panelKey = panelKeyOf(group, list);
         if (panelRecentlyHandled(panelKey)) {
             return;
         }
@@ -293,8 +302,13 @@ final class FeedLongPressPanelEntry {
         HostMenuInjector.log("长按面板注入「下载」项成功");
     }
 
-    /** 面板身份键：各分组共享的 params 对象；拿不到就退 presenter/link，再不行返回 null 走纯时间窗。 */
-    private static Object panelKeyOf(Object group) {
+    /**
+     * 面板身份键：各分组共享的 params 对象；拿不到依次退 presenter、link，
+     * 再不行从同组宿主项的 params 里取作品对象（Aweme）记账（E3）。
+     * 全都拿不到返回 null —— 调用方只靠当前 List 的 id 检查去重，
+     * 绝不用全局时间窗误抑制别的面板。
+     */
+    private static Object panelKeyOf(Object group, List<Object> list) {
         Object params = callNoArg(group, "LJIILJJIL");
         if (params == null) {
             params = callNoArg(group, "LJIIZILJ");
@@ -303,27 +317,48 @@ final class FeedLongPressPanelEntry {
             return params;
         }
         Object presenter = callNoArg(group, "LJIIJJI");
-        return presenter != null ? presenter : callNoArg(group, "LJIILIIL");
+        if (presenter != null) {
+            return presenter;
+        }
+        Object link = callNoArg(group, "LJIILIIL");
+        if (link != null) {
+            return link;
+        }
+        // 宿主项字段 e 是 params（41.6.0 接线实查，见 buildItem），
+        // params.a 是作品对象：同面板各分组的作品是同一个，
+        // 跨分组记账成立；换作品长按是另一个 Aweme，不会被误抑制。
+        for (Object item : list) {
+            if (item == null) {
+                continue;
+            }
+            Object itemParams = readField(item, "e");
+            Object aweme = itemParams == null ? null : readField(itemParams, "a");
+            if (aweme != null) {
+                return aweme;
+            }
+        }
+        return null;
     }
 
     private static boolean panelRecentlyHandled(Object panelKey) {
+        if (panelKey == null) {
+            // 无身份键就不记账、不抑制（E3）：同面板重复注入只靠
+            // appendOurs 里当前 List 的 OUR_ID 检查兜底
+            return false;
+        }
         long now = System.currentTimeMillis();
         synchronized (HANDLED_PANELS) {
-            if (panelKey != null) {
-                Long at = HANDLED_PANELS.get(panelKey);
-                return at != null && now - at < PANEL_DEDUP_WINDOW_MS;
-            }
-            return now - lastHandledAtMs < PANEL_DEDUP_WINDOW_MS;
+            Long at = HANDLED_PANELS.get(panelKey);
+            return at != null && now - at < PANEL_DEDUP_WINDOW_MS;
         }
     }
 
     private static void markPanelHandled(Object panelKey) {
-        long now = System.currentTimeMillis();
+        if (panelKey == null) {
+            return;
+        }
         synchronized (HANDLED_PANELS) {
-            lastHandledAtMs = now;
-            if (panelKey != null) {
-                HANDLED_PANELS.put(panelKey, now);
-            }
+            HANDLED_PANELS.put(panelKey, System.currentTimeMillis());
         }
     }
 
@@ -451,6 +486,13 @@ final class FeedLongPressPanelEntry {
             return true;
         }
         closePanel(self);
+        // S3 运行时急停：入口已注入宿主 Module 树撤不回来，点击时现读
+        // 总开关，关着就提示并吃掉点击（不交回宿主下载动作）。
+        // 此前这里一路静默：chooseDownload 查的是缓存标志且不提示，
+        // 用户关了开关点入口毫无反应、以为入口坏了。
+        if (CommentHook.masterSwitchBlocks(context)) {
+            return true;
+        }
         // 只认面板自带的作品对象；读不到就拒绝，不退回「当前占屏作品」防下错（条目 2）。
         SharePanelInjector.startDownloadWithAweme(context, aweme);
         return true;

@@ -36,7 +36,10 @@ import java.util.concurrent.TimeUnit;
  * - **限流**：每 1 秒窗口最多转发 {@link #MAX_PER_WINDOW} 条。其中 I/D 最多占
  *   {@link #LOW_PRIORITY_BUDGET} 条，剩下的名额只有 W/E 能用 —— 出错时不会被
  *   一堆「正常」日志挤掉。超出的一律丢弃，并在下一个窗口开头补一条
- *   「限流丢弃 N 条」的汇总（W 级，绕过限流，保证这条一定送到）。
+ *   「限流丢弃 N 条」的汇总（W 级，拆分 I/D 与 W/E 构成；丢过 W/E 时
+ *   汇总走 wMust 保底且不占窗口名额）。
+ * - **开关关时**：I/D 在限流记账之前就短路，不占限流预算、不计入丢弃——
+ *   否则关着开关刷的 I/D 会把 W/E 的名额和丢弃汇总一起污染。
  * - **截断**：单条消息最多 {@link #MAX_MSG_CHARS} 字符，tag 最多
  *   {@link #MAX_TAG_CHARS} 字符。
  * - **有界队列**：队列满直接丢（并计入汇总），绝不阻塞调用方。
@@ -100,7 +103,18 @@ public final class HookLog {
     private static long windowStart = 0L;
     private static int forwarded = 0;
     private static int lowForwarded = 0;
-    private static int dropped = 0;
+    /** 限流/队列丢弃按级别拆分：丢 W/E 是分诊事故，丢 I/D 只是噪音被裁。 */
+    private static int droppedLow = 0;
+    private static int droppedHigh = 0;
+
+    /** 调用方须已持有 LOCK。 */
+    private static void countDropped(char level) {
+        if (level == 'W' || level == 'E') {
+            droppedHigh++;
+        } else {
+            droppedLow++;
+        }
+    }
 
     private HookLog() {
     }
@@ -175,7 +189,13 @@ public final class HookLog {
             PENDING.clear();
         }
         for (Entry entry : stash) {
-            QUEUE.offer(entry);
+            // 灌队列失败也要计数：暂存区有 100 条、队列只有 64，
+            // 启动日志溢出的部分以前无声消失，连丢弃汇总都看不到。
+            if (!QUEUE.offer(entry)) {
+                synchronized (LOCK) {
+                    countDropped(entry.level);
+                }
+            }
         }
     }
 
@@ -242,6 +262,10 @@ public final class HookLog {
         // 此前只在 setPrefs/init 读一次，改开关后详细日志一直不转发。
         refreshSwitch(false);
         boolean high = level == 'W' || level == 'E';
+        // 开关关时 I/D 不转发（见 enqueue），那就更不该占限流预算：
+        // 在记账前短路。窗口汇总仍要照常发出，所以短路只跳过本条记账，
+        // 不跳过下面的窗口滚动与汇总生成。
+        boolean suppressedLow = !forwardEnabled && !high && !must;
         Entry entry = null;
         Entry summary = null;
         synchronized (LOCK) {
@@ -250,17 +274,24 @@ public final class HookLog {
                 windowStart = now;
                 forwarded = 0;
                 lowForwarded = 0;
-                if (dropped > 0) {
-                    // 汇总自己必须送到，所以它绕过限流，只占一个名额
+                if (droppedLow + droppedHigh > 0) {
+                    // 汇总拆分构成：只丢 I/D 是噪音被裁，丢过 W/E 是分诊
+                    // 事故——后者汇总走 wMust 保底（不占窗口名额），
+                    // 前者占一个名额即可。
                     summary = new Entry('W', "hooklog",
-                            "限流丢弃 " + dropped + " 条（每秒上限 " + MAX_PER_WINDOW
+                            "限流丢弃 " + (droppedLow + droppedHigh) + " 条（I/D "
+                                    + droppedLow + "，W/E " + droppedHigh
+                                    + "；每秒上限 " + MAX_PER_WINDOW
                                     + " 条，I/D 最多 " + LOW_PRIORITY_BUDGET + " 条）",
                             now);
-                    dropped = 0;
-                    forwarded = 1;
+                    forwarded = droppedHigh > 0 ? 0 : 1;
+                    droppedLow = 0;
+                    droppedHigh = 0;
                 }
             }
-            if (must || (forwarded < MAX_PER_WINDOW
+            if (suppressedLow) {
+                // 不占预算、不计丢弃：开关关着时这条本来就不转发。
+            } else if (must || (forwarded < MAX_PER_WINDOW
                     && (high || lowForwarded < LOW_PRIORITY_BUDGET))) {
                 forwarded++;
                 if (!high) {
@@ -269,7 +300,7 @@ public final class HookLog {
                 entry = new Entry(level, clip(tag, MAX_TAG_CHARS),
                         clip(msg, MAX_MSG_CHARS), now);
             } else {
-                dropped++;
+                countDropped(level);
             }
         }
 
@@ -297,8 +328,10 @@ public final class HookLog {
         if (appContext == null) {
             synchronized (LOCK) {
                 if (PENDING.size() >= PENDING_CAPACITY) {
-                    PENDING.pollFirst();
-                    dropped++;
+                    Entry evicted = PENDING.pollFirst();
+                    if (evicted != null) {
+                        countDropped(evicted.level);
+                    }
                 }
                 PENDING.addLast(entry);
             }
@@ -307,7 +340,7 @@ public final class HookLog {
         startWorker();
         if (!QUEUE.offer(entry)) {
             synchronized (LOCK) {
-                dropped++;
+                countDropped(entry.level);
             }
         }
     }
@@ -363,7 +396,10 @@ public final class HookLog {
             synchronized (LOCK) {
                 for (Entry entry : batch) {
                     if (PENDING.size() >= PENDING_CAPACITY) {
-                        PENDING.pollFirst();
+                        Entry evicted = PENDING.pollFirst();
+                        if (evicted != null) {
+                            countDropped(evicted.level);
+                        }
                     }
                     PENDING.addLast(entry);
                 }

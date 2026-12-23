@@ -3,6 +3,7 @@ package com.knightlsy.douyin.ui.update
 import com.knightlsy.douyin.ui.components.AppToast
 
 import android.content.Context
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -20,6 +21,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.knightlsy.douyin.BuildConfig
 import com.knightlsy.douyin.data.ApkUpdater
 import com.knightlsy.douyin.data.DailyUpdateGate
+import com.knightlsy.douyin.data.ReleaseNotes
 import com.knightlsy.douyin.data.UpdateChecker
 import com.knightlsy.douyin.data.UpdateResult
 import com.knightlsy.douyin.ui.dialog.ForceUpdateDialog
@@ -36,6 +38,15 @@ import kotlinx.coroutines.withContext
 /** 系统下载器多久没有任何进展就判定它在这台机器上不工作。 */
 private const val STALL_LIMIT_MS = 30_000L
 
+/** 已校验安装包的复检键：路径+期望SHA+期望size+实际length/mtime 全对才跳过复检。 */
+private data class VerifiedKey(
+    val path: String,
+    val sha256: String,
+    val size: Long,
+    val length: Long,
+    val lastModified: Long,
+)
+
 /**
  * 强制更新整条链路：检测 → 测速 → 下载 → 校验 → 安装 → 弹窗。
  *
@@ -44,7 +55,7 @@ private const val STALL_LIMIT_MS = 30_000L
  * 流程并不是 Activity 的职责。
  *
  * 安装三件套（startInstall / verifyThenInstall / fail）没有拆成独立类：
- * 它们闭包捕获 compose 状态（stage / pendingInstall / verifiedFile）和
+ * 它们闭包捕获 compose 状态（stage / pendingInstall / verifiedKey）和
  * rememberLauncherForActivityResult 的授权回跳，拆类必须改调用方式，
  * 那是重构而不是搬家，交给 CI 之外的专门改动更稳妥。
  *
@@ -63,7 +74,7 @@ fun ForceUpdateFlow(context: Context) {
     var failedEndpoints by remember { mutableStateOf<Set<String>>(emptySet()) }
     // 测速选线 / 现成包校验的协程句柄，取消下载时要能停掉它。
     var updateJob by remember { mutableStateOf<Job?>(null) }
-    // 更新页下载线路行：三条线路测速结果 + 手动选中的线路（null = 自动）。
+    // 更新页下载线路行：全部候选线路测速结果（与自动竞速同一集合）+ 手动选中（null = 自动）。
     var lineProbes by remember { mutableStateOf<List<UpdateChecker.LineProbe>>(emptyList()) }
     var probingLines by remember { mutableStateOf(false) }
     var selectedLineUrl by remember { mutableStateOf<String?>(null) }
@@ -106,8 +117,19 @@ fun ForceUpdateFlow(context: Context) {
     }
 
     // 已经校验通过的包。从授权页回来会再走一遍安装流程，
-    // SHA256 要读几十兆，没必要重算。
-    var verifiedFile by remember { mutableStateOf<File?>(null) }
+    // SHA256 要读几十兆，没必要重算。但跳过复检的键必须是
+    // 路径 + 期望 SHA + 期望 size + 文件实际 length/mtime 全对：
+    // 只认路径时，重新检查换了版本/元数据、或同路径文件被新下载
+    // 覆盖，都会拿旧校验结论去装新文件。
+    var verifiedKey by remember { mutableStateOf<VerifiedKey?>(null) }
+
+    fun verifiedKeyOf(file: File, sha: String, size: Long) = VerifiedKey(
+        path = file.absolutePath,
+        sha256 = sha.lowercase(),
+        size = size,
+        length = file.length(),
+        lastModified = file.lastModified(),
+    )
 
     /** 线路失败：记入排除集、线路行标不可用、手动选中失效时回自动。 */
     fun markLineFailed(url: String?) {
@@ -119,7 +141,7 @@ fun ForceUpdateFlow(context: Context) {
         if (selectedLineUrl == url) selectedLineUrl = null
     }
 
-    /** 打开更新页即测速三条线路，延迟直接显示在线路行上。 */
+    /** 打开更新页即测速全部线路，延迟直接显示在线路行上。 */
     fun startLineProbe(result: UpdateResult) {
         lineProbeJob?.cancel()
         lineProbeGen += 1
@@ -276,30 +298,76 @@ fun ForceUpdateFlow(context: Context) {
     }
 
     /**
-     * 校验 + 安装。返回 true 表示已进入安装流程（含"等用户授权"）。
-     * 同一个文件只校验一次，避免授权返回后重算 SHA256（要读几十兆）。
+     * 无 SHA 降级校验的收紧：解析安装包清单，包名必须与本应用一致，
+     * 且版本不得降级（versionCode 必须大于当前），版本名与目标版本
+     * 一致或 versionCode 已超过当前才放行。SHA 与 size 都缺失时
+     * ApkUpdater.verify 只剩 PK 魔数一道关，镜像给错包/旧包也能过，
+     * 这里补上身份与版本核对。解析失败一律拒绝。
      */
-    suspend fun verifyThenInstall(file: File, sha: String, size: Long): Boolean {
-        if (verifiedFile?.absolutePath == file.absolutePath) {
+    fun archiveIdentityOk(file: File, targetVersion: String): Boolean {
+        @Suppress("DEPRECATION")
+        val info = runCatching {
+            context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        }.getOrNull() ?: return false
+        if (info.packageName != context.packageName) return false
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+        if (code <= BuildConfig.VERSION_CODE.toLong()) return false
+        val name = ReleaseNotes.normalizeVersion(info.versionName ?: "")
+        val target = ReleaseNotes.normalizeVersion(targetVersion)
+        // 版本名不得低于目标版本（数值比较，缺段按 0）；高于目标
+        // 说明服务端数据滞后、包更新，同样可装。
+        return target.isBlank() ||
+            (name.isNotBlank() && ReleaseNotes.compareVersions(name, target) >= 0)
+    }
+
+    /**
+     * 校验 + 安装。返回 true 表示已进入安装流程（含"等用户授权"）。
+     * 同一文件同一组期望元数据只校验一次（键见 verifiedKey），
+     * 避免授权返回后重算 SHA256（要读几十兆）。
+     */
+    suspend fun verifyThenInstall(
+        file: File,
+        sha: String,
+        size: Long,
+        targetVersion: String,
+    ): Boolean {
+        if (verifiedKey == verifiedKeyOf(file, sha, size)) {
             startInstall(file)
             return true
         }
         stage = UpdateStage.Verifying
         return when (val v = withContext(Dispatchers.IO) { apkUpdater.verify(file, sha, size) }) {
             is ApkUpdater.VerifyResult.Verified -> {
-                verifiedFile = file
+                verifiedKey = verifiedKeyOf(file, sha, size)
                 startInstall(file)
                 true
             }
             is ApkUpdater.VerifyResult.Degraded -> {
-                AppToast.show(v.reason, long = true)
-                verifiedFile = file
-                startInstall(file)
-                true
+                // 服务端没给 SHA：再核包名/版本，核不过按校验失败丢弃，
+                // 不把身份不明的包交给安装器。SHA 与 size 双缺时这是
+                // PK 魔数之外唯一的一道关。
+                val identityOk = withContext(Dispatchers.IO) {
+                    archiveIdentityOk(file, targetVersion)
+                }
+                if (!identityOk) {
+                    withContext(Dispatchers.IO) { file.delete() }
+                    verifiedKey = null
+                    stage = UpdateStage.Failed("安装包校验未通过，已丢弃")
+                    false
+                } else {
+                    AppToast.show(v.reason, long = true)
+                    verifiedKey = verifiedKeyOf(file, sha, size)
+                    startInstall(file)
+                    true
+                }
             }
             is ApkUpdater.VerifyResult.Rejected -> {
                 withContext(Dispatchers.IO) { file.delete() }
-                verifiedFile = null
+                verifiedKey = null
                 stage = UpdateStage.Failed(v.reason)
                 false
             }
@@ -390,7 +458,7 @@ fun ForceUpdateFlow(context: Context) {
                 }
 
                 is ApkUpdater.State.Ready -> {
-                    val ok = verifyThenInstall(st.file, expectedSha, expectedSize)
+                    val ok = verifyThenInstall(st.file, expectedSha, expectedSize, version)
                     if (!ok) {
                         // 这条线路给的包校验不过：排除它，下次换一条
                         markLineFailed(selectedUrl)
@@ -424,12 +492,13 @@ fun ForceUpdateFlow(context: Context) {
                         ?: apkUpdater.findExisting(result.version)
                     if (existing != null && existing.exists()) {
                         updateJob = scope.launch {
-                            verifyThenInstall(existing, result.sha256, result.size)
+                            verifyThenInstall(existing, result.sha256, result.size, result.version)
                         }
                     } else {
                         // ② 没有现成的包 → 选线下载。
-                        // 手动选了线路就用那条；自动且已测速就用最快的；
-                        // 没测通/还没测完才走原线路竞速（含第四条兜底线）。
+                        // 手动选了线路就用那条；自动且已测速就用最快的
+                        // （展示与竞速是同一候选集，含 ghproxy.net 兜底线）；
+                        // 没测通/还没测完才走原线路竞速。
                         val chosen = lineProbes.firstOrNull {
                             it.available && it.url == selectedLineUrl
                         } ?: if (selectedLineUrl == null) {
@@ -488,6 +557,14 @@ fun ForceUpdateFlow(context: Context) {
             onSelectLine = { selectedLineUrl = it },
             onProbeLines = { startLineProbe(result) },
             onAuthorize = { authorizeInstall() },
+            onOpenBrowser = {
+                // 反复失败的浏览器兜底：用原始下载地址（不用已失败的镜像线），
+                // 明说无完整性校验；页面不关，回来还能继续应用内下载/重新检查。
+                if (result.downloadUrl.isNotBlank()) {
+                    apkUpdater.openInBrowser(result.downloadUrl)
+                    AppToast.show("已用浏览器打开下载，本次未做完整性校验", long = true)
+                }
+            },
             onContinueInstall = { continueInstall() },
             onRetry = {
                 // 只重新检查，不跳过：检查到更新仍然停在这个界面。
@@ -499,6 +576,12 @@ fun ForceUpdateFlow(context: Context) {
                     try {
                         val again = updateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
                         when {
+                            // 已知有新版但下载地址暂不可用：留在本页重试，
+                            // 不能误报已是最新关弹窗，也不能换成无包可下的结果。
+                            again.undownloadable -> AppToast.show(
+                                "发现新版本 v${again.version}，但下载地址暂不可用，请稍后重新检查",
+                                long = true,
+                            )
                             again.checkFailed -> AppToast.show("检查失败，请检查网络后重试")
                             again.hasUpdate -> {
                                 val refreshed = again
@@ -506,6 +589,9 @@ fun ForceUpdateFlow(context: Context) {
                                 stage = UpdateStage.Idle
                                 downloadId = null
                                 selectedLine = null
+                                // 新一轮结果：旧失败线路排除集作废，重新测速选线
+                                failedEndpoints = emptySet()
+                                verifiedKey = null
                                 lineProbes = emptyList()
                                 selectedLineUrl = null
                                 startLineProbe(refreshed)

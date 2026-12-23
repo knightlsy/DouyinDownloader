@@ -61,8 +61,10 @@ object BackupTransfer {
     }
 
     /**
-     * 导入历史。模块记录（xposed- 前缀）导入后落 Room，id 改写为 imported-
-     * 前缀——否则删除时会被当成 JSONL 记录分流，Room 里这条永远删不掉。
+     * 导入历史。全部落 Room，id 改写为 `imported-<source>-<contentId>-<kind>`
+     * ——保留 xposed- 前缀的话删除时会被当成 JSONL 记录分流，Room 行
+     * 永远删不掉；source/kind 编码进 id 是因为 Room 没这两列，
+     * 读回时按 id 还原（见 HistoryRepository.enrichStoredItem）。
      * 同 id 覆盖（重复导入不堆重复条目）。
      */
     fun importHistory(context: Context, json: String): ImportResult {
@@ -90,8 +92,33 @@ object BackupTransfer {
         val contentType = runCatching {
             ContentType.valueOf(obj.optString("contentType"))
         }.getOrNull() ?: return null
-        val kind = obj.optString("kind").lowercase()
-            .takeIf { it in setOf("video", "image", "audio", "live") } ?: ""
+        val rawId = obj.optString("id").trim().substringBefore("#")
+        // kind 保留导出值（含 App 独有的 cover）；旧文件没有 kind 时
+        // 先按 id 后缀推（app-<cid>-audio 的 contentType 还是 VIDEO，
+        // 按类型推会把音频/封面误记成视频），再按 contentType 兜底。
+        val kind = normalizeHistoryKind(obj.optString("kind")).ifEmpty {
+            normalizeHistoryKind(rawId.substringAfterLast("-", ""))
+        }.ifEmpty {
+            when (contentType) {
+                ContentType.VIDEO -> "video"
+                ContentType.IMAGE_COLLECTION -> "image"
+                ContentType.AUDIO -> "audio"
+                ContentType.LIVE -> "live"
+            }
+        }
+        // source 保留导出值（白名单 app/xposed）；旧文件缺失时按 id 前缀推。
+        // 以前这里写死 SOURCE_APP，导入的模块记录丢了「模块」角标，
+        // 且与 App 同作品记录在合并去重时互斥（审查 H4）。
+        val source = obj.optString("source").trim().lowercase()
+            .takeIf {
+                it == ModuleHistoryReader.SOURCE_APP ||
+                    it == ModuleHistoryReader.SOURCE_XPOSED
+            }
+            ?: if (rawId.startsWith("xposed-")) {
+                ModuleHistoryReader.SOURCE_XPOSED
+            } else {
+                ModuleHistoryReader.SOURCE_APP
+            }
         val filesArray = obj.optJSONArray("downloadedFiles")
         val files = buildList {
             if (filesArray != null) {
@@ -101,13 +128,11 @@ object BackupTransfer {
                 }
             }
         }
-        val rawId = obj.optString("id").trim().substringBefore("#")
-        val id = when {
-            rawId.isEmpty() -> "imported-$contentId-${contentType.name.lowercase()}"
-            rawId.startsWith("xposed-") -> "imported-" + rawId.removePrefix("xposed-")
-            rawId.length <= 128 -> rawId
-            else -> "imported-$contentId-${contentType.name.lowercase()}"
-        }
+        // id 编码 source+kind 落 Room（表里没这两列，读回时
+        // HistoryRepository.enrichStoredItem 按 id 还原）。
+        // 不能保留 xposed- 前缀：删除时会被分流到 JSONL，Room 行删不掉。
+        // 同 (contentId, source, kind) 重复导入同 id 覆盖，不堆重复行。
+        val id = "imported-$source-$contentId-$kind"
         return DownloadHistoryItem(
             id = id,
             contentId = contentId,
@@ -118,7 +143,7 @@ object BackupTransfer {
             originalUrl = obj.optString("originalUrl").take(MAX_TEXT),
             downloadTime = obj.optLong("downloadTime", 0L).coerceAtLeast(0L),
             downloadedFiles = files,
-            source = ModuleHistoryReader.SOURCE_APP,
+            source = source,
             kind = kind,
         )
     }
@@ -137,6 +162,10 @@ object BackupTransfer {
         FilterPreferences.KEY_DOUBLE_TAP_COMMENTS,
         FilterPreferences.KEY_HIDE_FLUX_COMPONENTS,
         FilterPreferences.KEY_COMMENT_DOWNLOAD,
+        // 播完自动下一条 / 出错自动跳过（审查 S5：设置页有开关、
+        // 备份白名单漏了，导出再导入这两项会悄悄回默认）
+        FilterPreferences.KEY_AUTO_NEXT_ON_COMPLETE,
+        FilterPreferences.KEY_AUTO_SKIP_ON_ERROR,
     )
     private val filterStringKeys = listOf(
         FilterPreferences.KEY_VIDEO_KEYWORDS,
@@ -185,7 +214,9 @@ object BackupTransfer {
                     .put("concurrency", download.concurrency())
                     .put("mobilePolicy", download.mobilePolicy().name)
                     .put("autoParseClipboard", download.autoParseClipboard())
-                    .put("shareAutoDownload", download.shareAutoDownload()),
+                    .put("shareAutoDownload", download.shareAutoDownload())
+                    // 保存画质（审查 S5：与首页/设置页共用键，备份漏了）
+                    .put("saveQuality", download.saveQuality().key),
             )
             .put(
                 "appearance",
@@ -237,6 +268,7 @@ object BackupTransfer {
             mobilePolicy = download.mobilePolicy(),
             autoParse = download.autoParseClipboard(),
             shareAuto = download.shareAutoDownload(),
+            saveQuality = download.saveQuality(),
             accent = theme.accentFromWallpaper(),
             wallpaperMood = theme.wallpaperMood(),
         )
@@ -269,6 +301,15 @@ object BackupTransfer {
                 if (obj.has("shareAutoDownload")) {
                     download.setShareAutoDownload(obj.optBoolean("shareAutoDownload")); applied++
                 }
+                if (obj.has("saveQuality")) {
+                    // fromKey 对非法值回默认，导入校验不能靠它：
+                    // 先确认键在枚举内，非法值跳过计数不静默改画质
+                    val raw = obj.optString("saveQuality")
+                    val value = SaveQuality.entries.firstOrNull { it.key == raw }
+                    if (value != null) {
+                        download.setSaveQuality(value); applied++
+                    } else skipped++
+                }
             }
             root.optJSONObject("appearance")?.let { obj ->
                 obj.optString("themeMode").takeIf { it.isNotEmpty() }?.let { raw ->
@@ -290,6 +331,7 @@ object BackupTransfer {
             download.setMobilePolicy(snapshot.mobilePolicy)
             download.setAutoParseClipboard(snapshot.autoParse)
             download.setShareAutoDownload(snapshot.shareAuto)
+            download.setSaveQuality(snapshot.saveQuality)
             theme.setAccentFromWallpaper(snapshot.accent)
             theme.setWallpaperMood(snapshot.wallpaperMood)
             throw e
@@ -343,6 +385,7 @@ object BackupTransfer {
         val mobilePolicy: MobilePolicy,
         val autoParse: Boolean,
         val shareAuto: Boolean,
+        val saveQuality: SaveQuality,
         val accent: Boolean,
         val wallpaperMood: Boolean,
     )

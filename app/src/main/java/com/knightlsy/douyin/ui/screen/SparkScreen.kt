@@ -66,7 +66,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -207,6 +209,55 @@ fun SparkScreen() {
         return false
     }
 
+    /* 消息模板草稿上提到页面层。
+     *
+     * 以前草稿只存在 RulesCard 里、失焦才保存：改完模板直接点「立即续一次」
+     * （点按钮不一定让输入框失焦），hook 用的还是旧模板。现在三条保存路径：
+     * 编辑后防抖 800ms 自动落盘、失焦保存、运行前强制保存 ——
+     * 任何一条路径都不会让草稿只活在内存里。
+     */
+    var templateDraft by remember { mutableStateOf(TextFieldValue("")) }
+    var templateError by remember { mutableStateOf<String?>(null) }
+    // 草稿上次与已保存模板对齐的值；用来区分「外部改了模板」和「用户正在编辑」
+    var templateSyncedWith by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(config?.template) {
+        val saved = config?.template ?: return@LaunchedEffect
+        // 草稿已等于保存值（刚防抖落盘）时绝不重置草稿，否则光标跳到末尾打断输入
+        if (templateDraft.text != saved &&
+            (templateDraft.text == templateSyncedWith ||
+                (templateSyncedWith == null && templateDraft.text.isEmpty()))
+        ) {
+            templateDraft = TextFieldValue(saved, TextRange(saved.length))
+        }
+        templateSyncedWith = saved
+    }
+
+    /** 把模板草稿落盘。空白恢复旧值并报错；保存失败返回 false，调用方不得继续发送。 */
+    fun flushTemplate(text: String = templateDraft.text): Boolean {
+        val current = config ?: return true
+        if (text.isBlank()) {
+            templateDraft = TextFieldValue(current.template, TextRange(current.template.length))
+            templateError = "模板不能为空，已恢复"
+            return false
+        }
+        if (text == current.template) return true
+        val ok = persist(current.copy(template = text))
+        if (ok) templateSyncedWith = text
+        return ok
+    }
+    // 编辑即时保存（防抖）：打字停顿 800ms 就落盘，进程被杀也不丢草稿；
+    // 空白不保存也不恢复，用户可能正清空重写
+    LaunchedEffect(templateDraft.text) {
+        if (templateDraft.text.isBlank()) return@LaunchedEffect
+        delay(800L)
+        flushTemplate()
+    }
+    // 离开页面前把未落盘的草稿补上
+    val flushOnDispose by rememberUpdatedState { flushTemplate() }
+    DisposableEffect(Unit) {
+        onDispose { flushOnDispose() }
+    }
+
     val cfg = config
     val pending = sessions.count { it.needsRenew }
     val doneToday = sessions.count { it.kind == SparkRepository.SparkKind.LIT }
@@ -222,6 +273,12 @@ fun SparkScreen() {
     val skipIds = cfg?.forcedSkip.orEmpty().splitIds()
 
     fun runRenew(selectedOnly: Boolean) {
+        // 运行前强制保存模板草稿：点按钮不一定让输入框失焦，
+        // 不先落盘 hook 就会用旧模板发。保存失败就停下，不静默用旧模板
+        if (!flushTemplate()) {
+            statusMessage = "模板没保存成功，先处理模板（见下方规则），再续。"
+            return
+        }
         val picked = pickedIds
         LogStore.i(
             "spark",
@@ -382,17 +439,22 @@ fun SparkScreen() {
                         onClick = { runRenew(selectedOnly = false) },
                     )
                     Spacer(Modifier.height(10.dp))
+                    // 总开关关时一切不发，手选也一样（hook 执行层同样把关）
                     BgGhostButton(
                         text = "续选中的 ${pickedIds.size} 个",
                         onClick = { runRenew(selectedOnly = true) },
-                        enabled = available && pickedIds.isNotEmpty(),
+                        enabled = runEnabled && pickedIds.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (!runEnabled && pickedIds.isEmpty()) {
+                    if (!runEnabled) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            if (!available) "模块未连接，先连接再续。"
-                            else "自动续火花未开启。打开下方规则，或勾选要续的会话。",
+                            when {
+                                !available -> "模块未连接，先连接再续。"
+                                pickedIds.isNotEmpty() ->
+                                    "续火花未开启。打开下方总开关后，才能续选中的会话。"
+                                else -> "续火花未开启。打开下方总开关，再续或勾选要续的会话。"
+                            },
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
                             color = scheme.onSurfaceVariant,
@@ -500,6 +562,8 @@ fun SparkScreen() {
             val conf = cfg
             Box(
                 Modifier
+                    // 会话增删/排序变化平滑过渡（与主页、历史页同一套 spring）
+                    .animateItem(placementSpec = BgMotion.liquidSpring())
                     .fillMaxWidth()
                     .bgGlassSurface(20.dp, BgGlassTier.STRUCTURAL)
                     .padding(horizontal = 14.dp, vertical = 2.dp)
@@ -557,7 +621,31 @@ fun SparkScreen() {
             Column {
             GroupLabel("规则")
             if (cfg != null) {
-                RulesCard(cfg, enabled = available) { persist(it) }
+                RulesCard(
+                    cfg = cfg,
+                    enabled = available,
+                    templateDraft = templateDraft,
+                    templateError = templateError,
+                    onTemplateChange = {
+                        templateDraft = it
+                        templateError = null
+                    },
+                    onTemplateFocusLost = { flushTemplate() },
+                    onInsertPlaceholder = { placeholder ->
+                        // 插入光标处（有选区则替换选区），光标落到占位符之后，
+                        // 并立即落盘，不等防抖
+                        val selection = templateDraft.selection
+                        val newText = templateDraft.text.replaceRange(
+                            selection.start, selection.end, placeholder,
+                        )
+                        templateDraft = TextFieldValue(
+                            newText,
+                            TextRange(selection.start + placeholder.length),
+                        )
+                        templateError = null
+                        flushTemplate(newText)
+                    },
+                ) { persist(it) }
             } else {
                 SparkCard {
                     Text(
@@ -732,11 +820,22 @@ private fun SessionRow(
 private fun RulesCard(
     cfg: SparkConfigStore.Config,
     enabled: Boolean,
+    templateDraft: TextFieldValue,
+    templateError: String?,
+    onTemplateChange: (TextFieldValue) -> Unit,
+    onTemplateFocusLost: () -> Unit,
+    onInsertPlaceholder: (String) -> Unit,
     onChange: (SparkConfigStore.Config) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     SparkCard {
-        ToggleRow("自动续火花", cfg.enabled, enabled) {
+        // 总开关：关时自动与手动都不发（手选也一样），标签如实写明
+        ToggleRow(
+            label = "续火花",
+            checked = cfg.enabled,
+            enabled = enabled,
+            description = "总开关。关时自动与手动都不发",
+        ) {
             onChange(cfg.copy(enabled = it))
         }
         ExpandGroup(visible = cfg.enabled) {
@@ -747,7 +846,14 @@ private fun RulesCard(
                         onChange(cfg.copy(autoRun = it))
                     }
                     RowDivider()
-                    ToggleRow("群聊不续", cfg.skipGroups, enabled, nested = true) {
+                    ToggleRow(
+                        label = "群聊不续",
+                        checked = cfg.skipGroups,
+                        enabled = enabled,
+                        nested = true,
+                        // 手选/必续是逐个明确指定，不受此限，文案如实标注
+                        description = "自动与按规则续时不续群聊；手动勾选与必续仍会发",
+                    ) {
                         onChange(cfg.copy(skipGroups = it))
                     }
                 }
@@ -763,7 +869,7 @@ private fun RulesCard(
         }
         RowDivider()
 
-        // 消息模板 + 占位符 chips（点按插入到末尾）
+        // 消息模板 + 占位符 chips（点按插入光标处；编辑防抖落盘，见页面层）
         Column(Modifier.padding(vertical = 14.dp)) {
             Text(
                 "消息模板",
@@ -772,8 +878,6 @@ private fun RulesCard(
                 color = scheme.onSurface,
             )
             Spacer(Modifier.height(10.dp))
-            var templateDraft by remember(cfg.template) { mutableStateOf(cfg.template) }
-            var templateError by remember { mutableStateOf<String?>(null) }
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -781,7 +885,7 @@ private fun RulesCard(
                     .background(scheme.surfaceVariant.copy(alpha = 0.55f))
                     .padding(horizontal = 12.dp, vertical = 11.dp)
             ) {
-                if (templateDraft.isEmpty()) {
+                if (templateDraft.text.isEmpty()) {
                     Text(
                         "续火花啦",
                         fontSize = 13.5.sp,
@@ -790,26 +894,14 @@ private fun RulesCard(
                 }
                 BasicTextField(
                     value = templateDraft,
-                    onValueChange = {
-                        templateDraft = it
-                        templateError = null
-                    },
+                    onValueChange = onTemplateChange,
                     enabled = enabled,
                     singleLine = true,
                     textStyle = TextStyle(fontSize = 13.5.sp, color = scheme.onSurface),
                     modifier = Modifier
                         .fillMaxWidth()
                         .onFocusChanged { state ->
-                            if (!state.isFocused) {
-                                when {
-                                    templateDraft.isBlank() -> {
-                                        templateDraft = cfg.template
-                                        templateError = "模板不能为空，已恢复"
-                                    }
-                                    templateDraft != cfg.template ->
-                                        onChange(cfg.copy(template = templateDraft))
-                                }
-                            }
+                            if (!state.isFocused) onTemplateFocusLost()
                         },
                 )
             }
@@ -829,10 +921,7 @@ private fun RulesCard(
                                 .alpha(if (enabled) 1f else 0.5f)
                                 .pressable(
                                     enabled = enabled,
-                                    onClick = {
-                                        templateDraft += placeholder
-                                        templateError = null
-                                    },
+                                    onClick = { onInsertPlaceholder(placeholder) },
                                 )
                                 .padding(horizontal = 12.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center,
@@ -850,7 +939,7 @@ private fun RulesCard(
                 if (templateError != null) {
                     Column {
                         Spacer(Modifier.height(6.dp))
-                        Text(templateError!!, fontSize = 12.sp, color = scheme.error)
+                        Text(templateError, fontSize = 12.sp, color = scheme.error)
                     }
                 }
             }
@@ -950,6 +1039,17 @@ private fun RulesCard(
             suffix = " 次",
             enabled = enabled,
         ) { onChange(cfg.copy(maxFailures = it)) }
+        RowDivider()
+        // 发送超时此前只有持久化没有控件，用户改不了也看不见，现补上
+        StepperRow(
+            label = "发送超时",
+            description = "等一条发送结果的最长秒数，超时按失败计",
+            value = cfg.sendTimeoutSec,
+            step = 1,
+            range = 3..120,
+            suffix = " 秒",
+            enabled = enabled,
+        ) { onChange(cfg.copy(sendTimeoutSec = it)) }
     }
 }
 
@@ -1064,6 +1164,7 @@ private fun ToggleRow(
     enabled: Boolean = true,
     nested: Boolean = false,
     valueText: String? = null,
+    description: String? = null,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1081,13 +1182,23 @@ private fun ToggleRow(
             .padding(start = if (nested) 13.dp else 0.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            label,
-            fontSize = if (nested) 13.5.sp else 14.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = if (nested) scheme.onSurfaceVariant else scheme.onSurface,
-            modifier = Modifier.weight(1f),
-        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                label,
+                fontSize = if (nested) 13.5.sp else 14.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (nested) scheme.onSurfaceVariant else scheme.onSurface,
+            )
+            if (description != null) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    description,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        }
         if (valueText != null) {
             Text(valueText, fontSize = 13.sp, color = scheme.onSurfaceVariant)
             Spacer(Modifier.width(12.dp))

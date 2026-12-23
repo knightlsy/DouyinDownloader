@@ -1,7 +1,5 @@
 package com.zz.douyin.hook;
 
-import android.util.Log;
-
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
@@ -49,6 +47,8 @@ final class HookFailure {
     /** 键总数上限：防止字段大批漂移时把日志挤爆。 */
     private static final int MAX_KEYS = 200;
     private static final Set<String> SEEN = Collections.synchronizedSet(new HashSet<>());
+    /** 键上限溢出只报一次（wMust 保底），之后新键静默丢弃。 */
+    private static boolean overflowLogged;
 
     private HookFailure() {
     }
@@ -57,8 +57,8 @@ final class HookFailure {
         if (recordOnce(category, key)) {
             String message = "[" + category + "] " + key
                     + (error == null ? "" : " ← " + brief(error));
+            // HookLog.w 本身已写 logcat，这里再 Log.w 一遍是同一条打两遍。
             HookLog.w(DouyinModule.TAG, message);
-            Log.w(DouyinModule.TAG, message);
         }
     }
 
@@ -70,12 +70,22 @@ final class HookFailure {
     /** @return true 表示这是这个键第一次被记录。 */
     private static boolean recordOnce(String category, String key) {
         String tag = category + ':' + key;
+        boolean overflow = false;
         synchronized (SEEN) {
             if (SEEN.size() >= MAX_KEYS && !SEEN.contains(tag)) {
-                return false;
+                // 溢出后新失败全部静默消失，必须留一条保底痕迹说明
+                // 「日志不全是因为键满了」，否则分诊会误判成没失败。
+                overflow = !overflowLogged;
+                overflowLogged = true;
+            } else {
+                return SEEN.add(tag);
             }
-            return SEEN.add(tag);
         }
+        if (overflow) {
+            HookLog.wMust(DouyinModule.TAG,
+                    "HookFailure 键已达上限 " + MAX_KEYS + "，后续新失败不再记录");
+        }
+        return false;
     }
 
     /** 异常只留「类名 + 首条 message」，完整栈进 logcat 就够，别塞爆统一日志。 */

@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -54,6 +55,86 @@ class WebViewParser(private val context: Context) {
                 url.contains("/aweme/v1/web/aweme/detail") ||
                 url.contains("/aweme/v1/web/seo/entity/") ||
                 url.contains("aweme/v1/web/item_list")
+
+        /**
+         * 响应是否真的带可用数据（审查 D6）：旧版只看长度 >500，
+         * 风控回的长错误 JSON（status_code 非 0 / item_list 被挖空）
+         * 也算「命中」并立刻 finish，真正的响应再来也没机会了。
+         * 现在要求：能解析为 JSON 对象/数组、顶层 status_code
+         * 缺失或为 0、且树里确有带 aweme_id + video/images 的
+         * item（item_list/aweme_details/aweme_detail/videoInfoRes
+         * 等任意嵌套层级都算，递归找）。不命中就继续等下一路。
+         */
+        private fun isUsableAwemeJson(body: String): Boolean {
+            if (body.length <= MIN_JSON_LENGTH) return false
+            val trimmed = body.trim()
+            return try {
+                when {
+                    trimmed.startsWith("{") -> {
+                        val root = org.json.JSONObject(trimmed)
+                        val status = root.opt("status_code")
+                        if (status is Number && status.toInt() != 0) {
+                            false
+                        } else {
+                            containsAwemeItem(root, 0, intArrayOf(0))
+                        }
+                    }
+                    trimmed.startsWith("[") ->
+                        containsAwemeItem(org.json.JSONArray(trimmed), 0, intArrayOf(0))
+                    else -> false
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /** 递归找 item 对象；深度与节点数双上限，防超大 JSON 把校验拖成卡顿。 */
+        private fun containsAwemeItem(value: Any?, depth: Int, budget: IntArray): Boolean {
+            if (depth > 12 || ++budget[0] > 10_000) return false
+            return when (value) {
+                is org.json.JSONObject -> {
+                    if (isAwemeItemObject(value)) return true
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        if (containsAwemeItem(value.opt(keys.next()), depth + 1, budget)) return true
+                    }
+                    false
+                }
+                is org.json.JSONArray -> {
+                    for (i in 0 until value.length()) {
+                        if (containsAwemeItem(value.opt(i), depth + 1, budget)) return true
+                    }
+                    false
+                }
+                else -> false
+            }
+        }
+
+        /** item 的判据：有 aweme_id，且带 video 或非空 images（只有 id 的是被剥空的壳）。 */
+        private fun isAwemeItemObject(obj: org.json.JSONObject): Boolean {
+            if (obj.optString("aweme_id").isEmpty()) return false
+            if (obj.optJSONObject("video") != null) return true
+            val images = obj.optJSONArray("images")
+            return images != null && images.length() > 0
+        }
+    }
+
+    /**
+     * JS hook 回传通道：页面里 fetch/XHR 的原始请求（带 POST body）
+     * 照常执行，响应文本经这里回传。只收字符串、只做校验与 finish，
+     * 不暴露任何可被页面利用的能力；destroy 时移除。
+     */
+    private inner class ParseBridge(private val onJson: (String) -> Unit) {
+        @JavascriptInterface
+        fun onAwemeJson(json: String?) {
+            if (json.isNullOrEmpty() || json.length > MAX_BODY_BYTES) return
+            if (isUsableAwemeJson(json)) {
+                Log.d(TAG, "JS hook captured aweme JSON len=${json.length}")
+                onJson(json)
+            } else {
+                Log.d(TAG, "JS hook JSON not usable (风控/挖空?), len=${json.length}")
+            }
+        }
     }
 
     /** 超时/协程取消后置位，避免迟到的回调再次 resume */
@@ -122,6 +203,11 @@ class WebViewParser(private val context: Context) {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
+        // JS hook 回传桥（审查 D6）：shouldInterceptRequest 拿不到 POST body，
+        // 空 body 重放 POST 只会换回错误响应。改法是让页面原始请求带 body
+        // 照常执行，hook 住 fetch/XHR 把响应文本回传到这里。
+        webView.addJavascriptInterface(ParseBridge { json -> finish(json) }, "DouyinParseBridge")
+
         webView.webViewClient = object : WebViewClient() {
             // shouldInterceptRequest 在 WebView 的 IO 线程回调，这里抓 XHR 响应体
             override fun shouldInterceptRequest(
@@ -129,6 +215,16 @@ class WebViewParser(private val context: Context) {
             ): WebResourceResponse? {
                 val url = request.url.toString()
                 if (!isAwemeJson(url)) return null
+                // POST 等带 body 的请求不重放（审查 D6）：WebResourceRequest
+                // 不暴露 body，旧版用空 body 重发只会拿到风控错误 JSON，
+                // 还可能被长度判定误报命中。返回 null 让 WebView 执行
+                // 原始请求（body 完整），响应由 JS hook 捕获回传。
+                if (!request.method.equals("GET", true) &&
+                    !request.method.equals("HEAD", true)
+                ) {
+                    Log.d(TAG, "Skip replay ${request.method} ${url.take(80)}, JS hook captures")
+                    return null
+                }
                 try {
                     // 用裸 HttpURLConnection 读响应体，不复用业务 OkHttpClient，避免 Cookie/连接串扰
                     val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
@@ -165,8 +261,12 @@ class WebViewParser(private val context: Context) {
                         }
                         val body = bytes.toString(Charsets.UTF_8)
                         Log.d(TAG, "Intercepted ${url.take(120)} len=${body.length}")
-                        if (body.length > MIN_JSON_LENGTH) {
+                        // 命中判定校验 JSON 结构（审查 D6）：风控错误 JSON
+                        // 长度够也不算命中，继续等 JS hook / 其它接口响应
+                        if (isUsableAwemeJson(body)) {
                             finish(body)
+                        } else {
+                            Log.d(TAG, "Intercepted JSON not usable, keep waiting")
                         }
                         // 直接把已读到的响应还给 WebView（审查 42）：
                         // 旧版返回 null 让 WebView 把同一接口再请求一遍，
@@ -194,13 +294,84 @@ class WebViewParser(private val context: Context) {
                 return null
             }
 
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                // 尽早装 hook：分享页的详情接口常在 onPageFinished 前就发出，
+                // 等页面加载完再装会错过那次（可能带 POST body 的）请求
+                injectHook(view)
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 injectJs(view)
             }
 
+            /**
+             * 装 fetch/XHR hook（审查 D6）：原始请求（含 POST body）由页面
+             * 自己执行，hook 只克隆响应文本回传桥接层，不改请求、不吞响应。
+             * __ddHooked 防重复包装；任何异常都静默，绝不弄坏页面本身。
+             */
+            private fun injectHook(view: WebView) {
+                val js = """
+                    (function() {
+                        if (window.__ddHooked) return;
+                        window.__ddHooked = true;
+                        function isAweme(u) {
+                            return !!u && (u.indexOf('/web/api/v2/aweme/iteminfo/') >= 0 ||
+                                u.indexOf('/web/api/v2/aweme/slidesinfo/') >= 0 ||
+                                u.indexOf('/aweme/v1/web/aweme/detail') >= 0 ||
+                                u.indexOf('/aweme/v1/web/seo/entity/') >= 0 ||
+                                u.indexOf('aweme/v1/web/item_list') >= 0);
+                        }
+                        function report(t) {
+                            try {
+                                if (t && t.length > 500 && window.DouyinParseBridge) {
+                                    DouyinParseBridge.onAwemeJson(t);
+                                }
+                            } catch (e) {}
+                        }
+                        var origFetch = window.fetch;
+                        if (origFetch) {
+                            window.fetch = function(input, init) {
+                                var url = '';
+                                try { url = (typeof input === 'string') ? input : ((input && input.url) || ''); } catch (e) {}
+                                var p = origFetch.apply(this, arguments);
+                                if (isAweme(url)) {
+                                    p.then(function(resp) {
+                                        try { resp.clone().text().then(report).catch(function() {}); } catch (e) {}
+                                    }).catch(function() {});
+                                }
+                                return p;
+                            };
+                        }
+                        var XHR = window.XMLHttpRequest;
+                        if (XHR && XHR.prototype) {
+                            var origOpen = XHR.prototype.open;
+                            var origSend = XHR.prototype.send;
+                            XHR.prototype.open = function(method, url) {
+                                this.__ddUrl = url;
+                                this.__ddMethod = method;
+                                return origOpen.apply(this, arguments);
+                            };
+                            XHR.prototype.send = function(body) {
+                                this.__ddBody = body;
+                                if (isAweme(this.__ddUrl)) {
+                                    var self = this;
+                                    this.addEventListener('load', function() {
+                                        try { report(self.responseText); } catch (e) {}
+                                    });
+                                }
+                                return origSend.apply(this, arguments);
+                            };
+                        }
+                    })();
+                """.trimIndent()
+                view.evaluateJavascript(js, null)
+            }
+
             /** 页面加载完后兜底读一次全局静态数据，弱网下可能比 XHR 更早可用 */
             private fun injectJs(view: WebView) {
+                injectHook(view)
                 val js = """
                     (function() {
                         try {
@@ -215,7 +386,9 @@ class WebViewParser(private val context: Context) {
                     // evaluateJavascript 返回的是 JSON 编码后的字符串字面量，先解码再判断
                     val text = decodeJsValue(value)
                     Log.d(TAG, "JS injected data len=${text.length}")
-                    if (text.length > MIN_JSON_LENGTH) finish(text)
+                    // 同样校验结构：_ROUTER_DATA 里 item_list 被挖空时不算命中，
+                    // 留给 XHR/hook 通道继续等（审查 D6）
+                    if (isUsableAwemeJson(text)) finish(text)
                 }
             }
 
@@ -263,6 +436,7 @@ class WebViewParser(private val context: Context) {
             runCatching {
                 CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
             }
+            runCatching { webView.removeJavascriptInterface("DouyinParseBridge") }
             webView.stopLoading()
             webView.loadUrl("about:blank")
             webView.clearHistory()

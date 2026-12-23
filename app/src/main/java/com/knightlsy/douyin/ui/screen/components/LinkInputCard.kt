@@ -122,8 +122,8 @@ fun LinkInputCard(
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .padding(start = 12.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+                .heightIn(min = 56.dp)
+                .padding(start = 12.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // 链接图标（无 Link 图标依赖，Canvas 画两环一线；灰色不抢输入）
@@ -181,20 +181,28 @@ fun LinkInputCard(
                 exit = shrinkHorizontally(BgMotion.liquidSpring()) +
                     fadeOut(tween(BgMotion.EXIT_MS)),
             ) {
+                // 触控区 44dp，视觉圆仍 36dp（内层画圆，外层接点击）
                 Box(
                     Modifier
-                        .size(36.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
-                        .background(c.ink.copy(alpha = 0.08f))
                         .pressable(onClick = { onUrlChange("") }, pressedScale = 0.92f),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = "清空",
-                        tint = c.ink2,
-                        modifier = Modifier.size(15.dp),
-                    )
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(c.ink.copy(alpha = 0.08f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "清空",
+                            tint = c.ink2,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
 
@@ -203,7 +211,7 @@ fun LinkInputCard(
             // 粘贴胶囊常驻（解析中禁用，取消在下行）
             Box(
                 Modifier
-                    .heightIn(min = 36.dp)
+                    .heightIn(min = 44.dp)
                     .clip(CircleShape)
                     .background(c.ink.copy(alpha = 0.08f))
                     .pressable(

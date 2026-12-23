@@ -72,6 +72,10 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     private val _hasMore = MutableStateFlow(false)
     val hasMore: StateFlow<Boolean> = _hasMore.asStateFlow()
 
+    /** 下一页加载中（列表尾部 loading 指示用，区别于首屏 [isLoading]）。 */
+    private val _isLoadingMore = MutableStateFlow(false)
+    val isLoadingMore: StateFlow<Boolean> = _isLoadingMore.asStateFlow()
+
     /** 当前搜索词（页面输入框的初始值从这里取，切 Tab 回来不丢）。 */
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
@@ -123,6 +127,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         _error.value = null
         loadJob?.cancel()
         loadingMore = false
+        _isLoadingMore.value = false
         val query = _query.value
         val type = _typeFilter.value
         val showLoading = !hasLoadedOnce
@@ -178,6 +183,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         _totalFiltered.value = null
         loadJob?.cancel()
         loadingMore = false
+        _isLoadingMore.value = false
         loadJob = viewModelScope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
@@ -207,6 +213,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         if (loadingMore || !_hasMore.value || _isLoading.value) return
         _error.value = null
         loadingMore = true
+        _isLoadingMore.value = true
         val offset = nextOffset
         val query = _query.value
         val type = _typeFilter.value
@@ -234,6 +241,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 _message.value = "加载更多失败，稍后再试"
             } finally {
                 loadingMore = false
+        _isLoadingMore.value = false
             }
         }
     }

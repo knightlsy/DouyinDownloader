@@ -100,6 +100,9 @@ public final class SparkPreferences {
      *
      * 用户勾了谁就发谁：无视状态门槛、无视群聊限制、也无视 forced_skip ——
      * 他已经在列表上明确点了这个人，那就是他的意图。
+     * 唯一例外是总开关（{@link #KEY_ENABLED}）：关时一切不发，手选也一样，
+     * 这和 App 里总开关的标签语义一致。群聊/不续的绕过会在 UI 文案与
+     * hook 日志里如实标注，不装作规则对一切生效。
      *
      * 注意：hook 侧远程偏好只读，**消费不掉**这份名单。hook 靠「请求时间戳 +
      * 内存里已处理的标记」去重，见 {@link #readSelectedIds}。
@@ -151,8 +154,11 @@ public final class SparkPreferences {
             skipGroups = bool(p, KEY_SKIP_GROUPS, true);
             windowStartMin = clamp(num(p, KEY_WINDOW_START_MIN, 0), 0, 1439);
             windowEndMin = clamp(num(p, KEY_WINDOW_END_MIN, 0), 0, 1439);
-            int gapMin = clamp(num(p, KEY_GAP_MIN_SEC, 0), 0, 600);
-            int gapMax = clamp(num(p, KEY_GAP_MAX_SEC, 0), 0, 600);
+            // 间隔默认值必须与 App 侧 SparkConfigStore 一致（20–60 秒）：
+            // 以前 hook 侧默认 0/0，用户没打开过设置页时两条连发无间隔，
+            // 和 App 显示的「20–60 秒」完全对不上，还容易触发风控。
+            int gapMin = clamp(num(p, KEY_GAP_MIN_SEC, 20), 0, 600);
+            int gapMax = clamp(num(p, KEY_GAP_MAX_SEC, 60), 0, 600);
             if (gapMax < gapMin) {
                 gapMax = gapMin;
             }

@@ -92,10 +92,10 @@ private enum class LogLevelFilter(val label: String) {
  * 日志（三级页，新 UI 样机）：返回设置、大标题 + 条数、搜索胶囊、分级筛选、
  * 记录/详细开关、脱敏/原文导出、清空、条目列表（点击复制）。
  *
- * 开关接线说明：LogStore 只有一个开关（关 = 清空已有、警告/错误仍记录），
- * 正好是样机「记录日志」的语义，直接接它。「详细日志」在数据层没有对应
- * 配置（不新增配置 key），这里只做列表显示过滤：关时隐藏 DEBUG 与
- * 抖音进程（HOOK）条目，不影响实际记录与导出。
+ * 开关接线说明：「记录日志」接 LogStore 总开关（关 = 清空已有、
+ * 警告/错误仍记录）；「详细日志」接 LogStore 详细开关（审查 S1：
+ * 以前只过滤列表显示、关了照样记录，是假开关；现在关 = 不记录
+ * DEBUG 与抖音进程条目，警告/错误恒记，已有条目不隐藏不清）。
  *
  * @param onBack 返回设置；null = 不画返回行（导航未接线时靠外层标题栏返回）。
  */
@@ -115,11 +115,12 @@ fun LogScreen(
     var levelFilterName by rememberSaveable { mutableStateOf(LogLevelFilter.ALL.name) }
     val levelFilter = LogLevelFilter.values().firstOrNull { it.name == levelFilterName }
         ?: LogLevelFilter.ALL
-    // 详细日志显示过滤（见类注释）：默认开，列表不藏条目
-    var showDetail by rememberSaveable { mutableStateOf(true) }
+    // 详细日志真开关（见类注释）：状态以 LogStore 为准
+    var showDetail by remember { mutableStateOf(LogStore.isDetailEnabled()) }
 
     fun refresh() {
         enabled = LogStore.isEnabled()
+        showDetail = LogStore.isDetailEnabled()
         entries = LogStore.entries()
         lineCount = LogStore.lineCount()
     }
@@ -150,8 +151,8 @@ fun LogScreen(
         }
     }
 
-    // 最近 400 条、新到旧；再叠分级/详细/搜索过滤
-    val visible = remember(entries, levelFilter, showDetail, query) {
+    // 最近 400 条、新到旧；再叠分级/搜索过滤
+    val visible = remember(entries, levelFilter, query) {
         val q = query.trim()
         entries.takeLast(PREVIEW_LIMIT).asReversed().filter { entry ->
             val levelOk = when (levelFilter) {
@@ -162,13 +163,10 @@ fun LogScreen(
                 LogLevelFilter.WARN -> entry.level == LogStore.Level.WARN
                 LogLevelFilter.ERROR -> entry.level == LogStore.Level.ERROR
             }
-            val detailOk = showDetail ||
-                (entry.level != LogStore.Level.DEBUG &&
-                    entry.source != LogStore.Source.HOOK)
             val queryOk = q.isEmpty() ||
                 entry.msg.contains(q, ignoreCase = true) ||
                 entry.tag.contains(q, ignoreCase = true)
-            levelOk && detailOk && queryOk
+            levelOk && queryOk
         }
     }
 
@@ -322,9 +320,12 @@ fun LogScreen(
                         BgHair(color = scheme.outlineVariant.copy(alpha = 0.55f))
                         LogSwitchRow(
                             title = "详细日志",
-                            subtitle = "包含抖音进程日志",
+                            subtitle = "关闭后不记录调试与抖音进程日志，警告和错误仍记录",
                             checked = showDetail,
-                            onToggle = { showDetail = !showDetail },
+                            onToggle = {
+                                LogStore.setDetailEnabled(!showDetail)
+                                refresh()
+                            },
                         )
                     }
                 }
@@ -337,12 +338,16 @@ fun LogScreen(
                 ) {
                     LogPillButton("脱敏导出", Modifier.weight(1f)) { export(true) }
                     LogPillButton("原文导出", Modifier.weight(1f)) { export(false) }
+                    // 复制默认脱敏（审查 L1）：复制多半是为了发给别人
+                    // 排查，与「脱敏导出」同口径；要原文走「原文导出」
+                    // 这个显式入口，不让标题/昵称/路径随手就贴出去。
                     LogPillButton("复制日志", Modifier.weight(1f)) {
-                        val text = LogStore.dump()
+                        val text = LogStore.dumpRedacted()
                         if (text.isBlank()) {
                             AppToast.show("暂无日志")
                         } else {
-                            copyText(text, "已复制 $lineCount 条日志")
+                            val count = text.count { it == '\n' } + 1
+                            copyText(text, "已复制 $count 条日志（已脱敏）")
                         }
                     }
                 }
@@ -386,7 +391,6 @@ fun LogScreen(
                             LogPillButton(text = "清除筛选") {
                                 query = ""
                                 levelFilterName = LogLevelFilter.ALL.name
-                                showDetail = true
                             }
                         }
                     }
@@ -400,7 +404,7 @@ fun LogScreen(
                     LogEntryRow(
                         entry = entry,
                         showDivider = index != visible.lastIndex,
-                        onClick = { copyText(entry.format(), "已复制这一条") },
+                        onClick = { copyText(LogStore.redact(entry.format()), "已复制这一条（已脱敏）") },
                     )
                 }
             }

@@ -115,7 +115,14 @@ final class CommentHook {
     private static volatile boolean available;
     private static volatile String unavailableReason;
 
-    /** App 侧/其它模块查询：评论媒体下载在当前宿主版本上是否可用。 */
+    /**
+     * App 侧/其它模块查询：<b>RecyclerView 悬浮按钮</b>子系统是否可用。
+     *
+     * <p>注意这只是两条入口里的一条（E1）：评论长按面板注入
+     * （{@link CommentItemEntry}）不依赖 RecyclerView，探测/下载链路也不读
+     * 这个标志 —— 它为 false 时注入入口照样能点通，不能拿它当
+     * 「评论下载整体可用性」去门控面板链路。
+     */
     static boolean isAvailable() {
         return available;
     }
@@ -579,7 +586,7 @@ final class CommentHook {
         MAIN.postDelayed(() -> {
             /* 双入口去重（审查条目 36）：本次长按的面板里注入项已成功出现时
              * 不再显示悬浮圆按钮；注入没挂上/失败时悬浮按钮照常兜底。 */
-            if (CommentItemEntry.injectedSince(captureAt)) {
+            if (CommentItemEntry.injectedFor(media.commentId, captureAt)) {
                 Log.i(TAG, "comment entry injected; floating button suppressed");
                 return;
             }
@@ -766,6 +773,44 @@ final class CommentHook {
         }
     }
 
+    /**
+     * 总开关的<b>现读</b>值（S3 运行时急停）。
+     *
+     * <p>{@link ImmersiveUi#isModuleEnabled()} 是监听器刷新的缓存标志，
+     * 跨进程偏好变更通知偶尔会丢；点击是低频动作，每次现读偏好没有成本，
+     * 保证「在 App 里关了总开关，抖音里已注入的入口立刻停」。
+     * 偏好桥读不到时退回缓存标志，不因读失败误杀。
+     */
+    static boolean masterEnabledNow() {
+        try {
+            SharedPreferences prefs = preferences != null
+                    ? preferences : com.zz.douyin.HookLog.prefs();
+            if (prefs != null) {
+                return com.zz.douyin.FilterPreferences.readModuleEnabled(prefs);
+            }
+        } catch (RuntimeException ignored) {
+            // 往下退回缓存标志
+        }
+        return ImmersiveUi.isModuleEnabled();
+    }
+
+    /**
+     * 已注入入口的点击急停检查（S3）：总开关关着就拦下并提示，返回 true。
+     *
+     * <p>取舍：入口已经注入宿主自己的数据结构（面板项/Module），运行时
+     * 撤不回来，只能点击时拦截。选「提示」而不是「静默不响应」——
+     * 静默会让用户以为入口坏了；提示里说明入口残留的原因和消失条件
+     * （重启抖音），重新打开开关则立刻恢复可用、无需重启。
+     */
+    static boolean masterSwitchBlocks(Context context) {
+        if (masterEnabledNow()) {
+            return false;
+        }
+        toast(context, "无水印下载已关闭（总开关）：重新打开开关即可使用；"
+                + "已注入的入口将在重启抖音后消失");
+        return true;
+    }
+
     // ---------------------------------------------------------------- 面板判定
 
     /**
@@ -949,10 +994,10 @@ final class CommentHook {
     }
 
     private static void showChooser(Activity activity) {
-        if (!available) {
-            // 不可用时不能静默：按钮能弹出来就说明入口在，但媒体链路没装上
-            toast(activity, unavailableReason == null
-                    ? "评论媒体下载不可用" : "评论媒体下载不可用：" + unavailableReason);
+        // 不查 RecyclerView 子系统的 available（E1）：能走到这里说明媒体
+        // 已经抓到，探测/下载链路不依赖那个子系统；拿它门控只会把
+        // 「注入了却点不通」做成静默失败。总开关倒是要现查（S3）。
+        if (masterSwitchBlocks(activity)) {
             return;
         }
         Media media = refreshMedia();
@@ -1040,9 +1085,13 @@ final class CommentHook {
     }
 
     private static void startDownload(Activity activity, Media media, boolean images) {
-        if (!available) {
-            toast(activity, unavailableReason == null
-                    ? "评论媒体下载不可用" : "评论媒体下载不可用：" + unavailableReason);
+        // E1：面板注入链路与悬浮按钮在这里汇合，但只有悬浮按钮依赖
+        // RecyclerView 子系统（available）。媒体已由调用方探测好、
+        // CommentMediaDownloader 也不碰 RecyclerView，所以这里绝不能
+        // 用 available 门控 —— 否则宿主没有 RecyclerView 时面板里
+        // 注入了入口、点了却只弹「不可用」。
+        // S3：总开关点击时现读，关了就拦下提示（入口撤不回来）。
+        if (masterSwitchBlocks(activity)) {
             return;
         }
         Context context = activity.getApplicationContext();

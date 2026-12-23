@@ -27,7 +27,7 @@ import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.data.ParseDiag
 import com.knightlsy.douyin.data.LogStore
-import com.knightlsy.douyin.data.ParseRecord
+import com.knightlsy.douyin.data.ModuleReporter
 import com.knightlsy.douyin.data.PendingTaskEntity
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.data.ThemePreferences
@@ -65,6 +65,7 @@ import java.util.concurrent.ConcurrentHashMap
 import com.knightlsy.douyin.data.DailyUpdateGate
 import com.knightlsy.douyin.data.UpdateChecker
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import com.knightlsy.douyin.BuildConfig
 
 class MainViewModel @JvmOverloads constructor(
@@ -73,6 +74,9 @@ class MainViewModel @JvmOverloads constructor(
     private val historyRepository: HistoryRepository = HistoryRepository(application),
     private val themePreferences: ThemePreferences = ThemePreferences(application),
     private val notificationHelper: DownloadNotificationHelper = DownloadNotificationHelper(application),
+    // 上报已改走 ModuleReporter outbox（见 reportParseSuccess），
+    // 此注入保留作构造兼容，不再直连发送。
+    @Suppress("unused")
     private val cloudSyncRepository: CloudSyncRepository = CloudSyncRepository(application),
 ) : AndroidViewModel(application) {
     private val activeJobs = ConcurrentHashMap<String, Job>()
@@ -520,6 +524,15 @@ class MainViewModel @JvmOverloads constructor(
             userEditedInput = false
             _uiState.update { it.copy(inputUrl = text, error = null, clipboardCandidate = null) }
             parseAndPreview()
+            // 多链接与「分享即下载」开关一致（审查 S2）：开 = 不再弹
+            // 批量确认，直接全部入队下载；关 = 弹确认由用户选。
+            // 以前多链接分享无视开关永远弹确认，开关开了也不「即下载」。
+            if (downloadSettings.shareAutoDownload() &&
+                _uiState.value.multiLinkPrompt != null
+            ) {
+                LogStore.i("parse", "分享即下载已开启，多链接直接批量下载")
+                confirmBatchDownload()
+            }
             return
         }
         val url = extractUrl(text)
@@ -530,6 +543,7 @@ class MainViewModel @JvmOverloads constructor(
             _uiState.update { it.copy(inputUrl = url, error = null, clipboardCandidate = null) }
             parseAndPreview()
         } else {
+            pendingShareAutoDownload = false
             _uiState.update {
                 it.copy(error = MainError(MainErrorKind.SHARE_NO_LINK, "分享内容里没有识别到抖音链接"))
             }
@@ -694,6 +708,7 @@ class MainViewModel @JvmOverloads constructor(
     fun parseAndPreview() {
         val rawInput = _uiState.value.inputUrl.trim()
         if (rawInput.isEmpty()) {
+            pendingShareAutoDownload = false
             _uiState.update {
                 it.copy(error = MainError(MainErrorKind.INVALID_LINK, "请先粘贴抖音链接"))
             }
@@ -708,6 +723,7 @@ class MainViewModel @JvmOverloads constructor(
         // 非抖音链接明确报错（审查 30）：旧 fallback 会误吞其他站点链接，
         // 最后报「作品可能已删除」，用户无从判断是链接贴错了。
         val url = allUrls.firstOrNull() ?: run {
+            pendingShareAutoDownload = false
             _uiState.update {
                 it.copy(
                     error = MainError(
@@ -722,6 +738,7 @@ class MainViewModel @JvmOverloads constructor(
         }
         // 没网时直接说清楚，别让用户对着"解析中"干等 25 秒才发现是断网了
         if (!hasNetwork()) {
+            pendingShareAutoDownload = false
             LogStore.w("parse", "解析未开始：当前没有网络连接")
             _uiState.update {
                 it.copy(
@@ -875,33 +892,34 @@ class MainViewModel @JvmOverloads constructor(
     }
 
 
-    /** 解析成功后的云端同步记录（单条/批量共用，行为与旧版一致）。 */
+    /**
+     * 解析成功后的上报记录（单条/批量共用）。
+     *
+     * 入 ModuleReporter 的本地 outbox（审查 C3）：以前直连
+     * cloudSyncRepository.saveRecord，失败只打日志就丢了，
+     * 断网/进程被杀时这条统计无声消失。现在组装与模块广播
+     * 同形态的 JSON 走 report() —— 先同步落盘 outbox 再异步
+     * drain，失败留待下次补发，与模块下载同一条可靠通道。
+     * source/entry 保持 share/app_parse，统计口径不变。
+     */
     private fun reportParseSuccess(url: String, contentInfo: ContentInfo, contentType: ContentType) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                cloudSyncRepository.saveRecord(
-                    ParseRecord(
-                        deviceId = cloudSyncRepository.getDeviceId(),
-                        deviceModel = cloudSyncRepository.getDeviceModel(),
-                        deviceModelCode = cloudSyncRepository.getDeviceModelCode(),
-                        originalUrl = url,
-                        contentId = contentInfo.id,
-                        contentType = contentType.name,
-                        title = contentInfo.title,
-                        author = contentInfo.author,
-                        coverUrl = contentInfo.coverUrl,
-                        appVersion = cloudSyncRepository.getAppVersion(),
-                        appVersionCode = cloudSyncRepository.getAppVersionCode(),
-                        androidVersion = cloudSyncRepository.getAndroidVersion(),
-                        // App 分享解析入口，与模块下载（xposed/*）分开统计
-                        source = "share",
-                        entry = "app_parse"
-                    )
-                )
+                val json = JSONObject()
+                    .put("contentId", contentInfo.id)
+                    .put("contentType", contentType.name)
+                    .put("title", contentInfo.title)
+                    .put("author", contentInfo.author)
+                    .put("coverUrl", contentInfo.coverUrl)
+                    .put("originalUrl", url)
+                    .put("source", "share")
+                    .put("entry", "app_parse")
+                    .put("result", "success")
+                ModuleReporter.report(getApplication<Application>(), json.toString())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w("MainVM", "Cloud sync failed: ${e.message}")
+                Log.w("MainVM", "Report parse record failed: ${e.message}")
             }
         }
     }
@@ -925,6 +943,7 @@ class MainViewModel @JvmOverloads constructor(
 
     /** 多链接确认：全部逐条解析入队下载（审查 22），单条失败不影响其余。 */
     fun confirmBatchDownload() {
+        pendingShareAutoDownload = false
         val urls = _uiState.value.multiLinkPrompt ?: return
         _uiState.update { it.copy(multiLinkPrompt = null, inputUrl = "", error = null) }
         consumedUrl = urls.firstOrNull()
@@ -989,6 +1008,7 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     fun dismissMultiLinkPrompt() {
+        pendingShareAutoDownload = false
         _uiState.update { it.copy(multiLinkPrompt = null) }
     }
 
@@ -1053,6 +1073,9 @@ class MainViewModel @JvmOverloads constructor(
      * 唯一出口，不能因为"job 看起来已经结束"就什么都不做，那样界面会一直卡在解析中。
      */
     fun cancelParse() {
+        // 分享即下载标记随取消清掉（审查 S2）：不清的话下一次手动
+        // 解析成功会被误触发自动下载，用户没点下载就开始下。
+        pendingShareAutoDownload = false
         val wasActive = parseJob?.isActive == true
         // 代次递增：被取消的 job 后到时不许再写 UI 状态
         parseGeneration++
@@ -1352,11 +1375,20 @@ class MainViewModel @JvmOverloads constructor(
                                 DownloadKind.CONTENT ->
                                     if (contentType == ContentType.IMAGE_COLLECTION) "image" else "video"
                             }
+                            // contentType 按 kind 落：音频记 AUDIO、封面记
+                            // IMAGE_COLLECTION，以前都记整作品类型，历史页
+                            // 类型标签/筛选对不上（音频混在「视频」里）。
+                            val historyContentType = when (kind) {
+                                DownloadKind.AUDIO -> ContentType.AUDIO
+                                DownloadKind.COVER -> ContentType.IMAGE_COLLECTION
+                                DownloadKind.CONTENT -> contentType
+                            }
                             historyRepository.add(DownloadHistoryItem(
                                 id = "app-${contentInfo.id}-$historyKind", contentId = contentInfo.id, title = contentInfo.title,
                                 author = contentInfo.author, coverUrl = contentInfo.coverUrl,
-                                contentType = contentType, originalUrl = originalUrl.ifEmpty { contentInfo.id },
-                                downloadTime = System.currentTimeMillis(), downloadedFiles = result.filePaths
+                                contentType = historyContentType, originalUrl = originalUrl.ifEmpty { contentInfo.id },
+                                downloadTime = System.currentTimeMillis(), downloadedFiles = result.filePaths,
+                                source = "app", kind = historyKind,
                             ))
                         } catch (e: CancellationException) {
                             throw e

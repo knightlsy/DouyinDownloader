@@ -153,12 +153,13 @@ internal fun stripWatermarkParam(url: String): String {
  * 从同图的多个候选 URL 中挑最合适的。
  *
  * 抖音 images[i].url_list 里的条目是**同一张图的不同编码/尺寸**, 顺序不固定:
- * 典型为 [webp, webp, jpeg]。旧版无条件 jpeg 优先 —— 审查 31 指出这会
- * 选到低清 jpeg 而放过高清 webp/png。现在先按 URL 里能解析出的像素数
- * （`2160x2880`、`w=2160&h=2880`、`~tplv-...:q75` 质量分）比大小，
- * 像素明显更高者胜；像素相同/都解析不出时才回到格式偏好：
- * jpeg（码率更高、且 Motion Photo 合成只接受 jpg 主图）> png（无损）
- * > webp > heic/avif（相册兼容性最差，只作兜底）。
+ * 典型为 [webp, webp, jpeg]。排序是**格式优先于像素**（审查 D5）：
+ * jpeg（码率更高、且 Motion Photo 合成只接受 jpg 主图，选了 webp 实况
+ * 直接退化成静图）> png（无损）> 无扩展名直链 > webp > heic/avif
+ * （相册兼容性最差，只作兜底）；**同格式**再按 URL 里能解析出的像素数
+ * （`2160x2880`、`w=2160&h=2880`、`~tplv-...:q75` 质量分）比大小。
+ * 代价是低清 jpeg 会压过高清 webp —— 这是刻意的：实况合成需要 jpeg，
+ * 且同图候选的尺寸档通常一致，像素差多半只是编码模板标记不同。
  */
 internal fun pickBestImageUrl(urls: List<String>?): String? {
     // urls 本身和元素都可能被 Gson 塞成 null（显式 null 绕过非空声明）
@@ -190,7 +191,9 @@ internal fun pickBestImageUrl(urls: List<String>?): String? {
         val q = Regex(""":q(\d{1,3})(?:\b|[^0-9])""").find(lower)?.groupValues?.get(1)?.toLongOrNull()
         return if (q != null) q * 1_000L else 0L
     }
+    // 格式先行、同格式比像素（审查 D5）：jpeg 哪怕像素标记更低也压过 webp，
+    // 否则实况图主图选成 webp，Motion Photo 合成被跳过、退化成静图。
     return usable.maxWithOrNull(
-        compareBy<String> { pixelScore(it) }.thenBy { formatRank(it) }
+        compareBy<String> { formatRank(it) }.thenBy { pixelScore(it) }
     )
 }
