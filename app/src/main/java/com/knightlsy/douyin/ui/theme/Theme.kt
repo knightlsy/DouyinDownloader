@@ -26,8 +26,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import com.knightlsy.douyin.data.WallpaperTint
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
 /**
  * 主题。
@@ -372,13 +370,7 @@ fun DouyinDownloaderTheme(
         }
     }
 
-    // 背景采样源：光晕/壁纸层单独记录，Dock 折射时与内容层合并采样，
-    // 底下光晕才会真实扭曲，而不是只透出一层静态色。
-    val auroraBackdrop = rememberLayerBackdrop()
-    CompositionLocalProvider(
-        LocalBgColors provides tokens,
-        LocalAuroraBackdrop provides auroraBackdrop,
-    ) {
+    CompositionLocalProvider(LocalBgColors provides tokens) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,
@@ -391,7 +383,6 @@ fun DouyinDownloaderTheme(
                 // 背景层：自定义背景图开启时以它为准（光晕关闭，避免双重背景
                 // 互相污染）；否则流动光晕 + 玻璃层（AuroraBackground）。
                 val art = wallpaper.backdrop
-                Box(Modifier.fillMaxSize().layerBackdrop(auroraBackdrop)) {
                 if (wallpaperMood && art != null) {
                     // 壁纸层：48×48 拉伸铺满，等效重度模糊。
                     //
@@ -412,7 +403,6 @@ fun DouyinDownloaderTheme(
                     )
                 } else {
                     AuroraBackground(darkTheme = darkTheme, paper = tokens.paper)
-                }
                 }
                 content()
             }

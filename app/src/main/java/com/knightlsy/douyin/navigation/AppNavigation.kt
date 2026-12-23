@@ -55,14 +55,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -78,23 +77,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.graphics.luminance
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knightlsy.douyin.data.DownloadStatus
+import com.knightlsy.douyin.ui.components.bgHazeGlass
 import com.knightlsy.douyin.ui.components.rememberBgHaze
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
-import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.lens
-import com.kyant.backdrop.effects.vibrancy
-import com.kyant.backdrop.highlight.Highlight
-import com.kyant.backdrop.shadow.InnerShadow
-import com.kyant.backdrop.shadow.Shadow
-import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -109,7 +96,6 @@ import com.knightlsy.douyin.ui.screen.SparkScreen
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.CjkTabLabel
-import com.knightlsy.douyin.ui.theme.LocalAuroraBackdrop
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
@@ -215,15 +201,6 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     // 不再用底部 padding 把滚动内容硬切在 Dock 上方（截图里那圈
     // 实色底带就是 84dp 让位区）。最后一行靠各页滚动内边距滚出。
     val haze = rememberBgHaze()
-    // Dock 采样源 = 光晕层（Theme）+ 内容层（此处）合并，
-    // 折射时两者一起扭曲；内容层与 Dock 是兄弟节点，不采到自己。
-    val contentBackdrop = rememberLayerBackdrop()
-    val auroraBackdrop = LocalAuroraBackdrop.current
-    val dockBackdrop: Backdrop = if (auroraBackdrop != null) {
-        rememberCombinedBackdrop(auroraBackdrop, contentBackdrop)
-    } else {
-        contentBackdrop
-    }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
@@ -231,7 +208,6 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                 .widthIn(max = 640.dp)
                 .fillMaxSize()
                 .hazeSource(haze)
-                .layerBackdrop(contentBackdrop)
                 .safeDrawingPadding(),
         ) {
             // 三级页返回行：日志页自带返回行（onBack 接线），
@@ -348,7 +324,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
             },
         ) {
             DockBar(
-                backdrop = dockBackdrop,
+                haze = haze,
                 currentRoute = tabRouteOf(currentScreen, sparkFrom),
                 onSelect = { route ->
                     if (route != currentScreen) currentScreen = route
@@ -406,35 +382,30 @@ private fun ChildBackRow(label: String, onBack: () -> Unit) {
 }
 
 /**
- * 浮动 Dock + 液态玻璃水滴（Liu 2026-12-23 渲染确认版）。
+ * 浮动 Dock（毛玻璃 + 跟手指示器，Liu 2026-12-23 确认版）。
  *
- * 材质分工：
- * - Dock 本体：Kyant0 Backdrop 采样「光晕层 + 内容层」合并源，
- *   vibrancy + blur 毛玻璃，滚动内容与光晕真实透出。
+ * - Dock 本体：Haze 毛玻璃采样内容层，滚动内容与光晕虚化透出；
+ *   内容全高铺到 Dock 背后，最后一行靠各页滚动底部内边距滚出，
+ *   不再有实色底带挡字。
  * - 指示器静止：圆角矩形（圆角 19dp，宽 cell-16dp、高 Dock-16dp），
- *   同 Dock 毛玻璃但深两档（浅灰蓝 alpha .27 / 深白 .26），透光晕、
+ *   同 Dock 毛玻璃但深两档（浅灰蓝 alpha .27 / 深白 .26），
  *   显现按钮感；完全静止，零动画开销。
- * - 按住（>110ms 或拖动）：胀大超出 Dock（宽 cell*1.18、高 Dock+8dp），
- *   圆角随之变大，变透明并启用真 AGSL lens 折射（depthEffect +
- *   色散），底下光晕与滚动文字真实扭曲放大；1:1 跟手，松手吸附。
- * - 点按：不浮起，拉长变扁像一滴水流动过去（速度驱动形变，
- *   前端圆角隆起、后端收细），停稳恢复饱满。
+ * - 按钮跟手：按住拖动指示器 1:1 跟手指移动，松手吸附最近格；
+ *   点按平滑滑动过去，带轻微拉长流动感（前端圆角隆起、后端收细）。
+ *   不做液态玻璃折射，指示器不胀大超出 Dock。
  * - Dock 激活：按下微亮一档 + 外框单线胀大（同一条框线外移，
  *   旧位置不留双线），不抖动。
- * - 文字只画一层，颜色/缩放按水滴距离平滑过渡，近者放大变绿。
+ * - 文字只画一层，颜色/缩放按指示器距离平滑过渡，近者放大变绿。
  *
- * 降级：lens 需 API 33+、blur 需 API 31+（库内自动跳过），
- * 更低版本只剩半透明深两档面；省电模式关色散并减弱折射；
- * 减少动态时无流动形变直接吸附。采样区域限 Dock 与指示器，
+ * 减少动态时无流动形变直接吸附。采样区域限 Dock，
  * 静止无帧循环，退后台系统停绘。
  *
  * 固定高 58dp：内部 fillMaxSize 链，heightIn(min=) 会撑满父容器
- * （2026-12-23 Tab 事故），绝不能改。指示器溢出靠 offset 负值，
- * 父容器不 clip。
+ * （2026-12-23 Tab 事故），绝不能改。
  */
 @Composable
 private fun DockBar(
-    backdrop: Backdrop,
+    haze: dev.chrisbanes.haze.HazeState,
     currentRoute: String,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -444,12 +415,6 @@ private fun DockBar(
     val reducedMotion = rememberReducedMotion()
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    val powerSave = remember(context) {
-        val pm = context.getSystemService(android.content.Context.POWER_SERVICE)
-            as? android.os.PowerManager
-        pm?.isPowerSaveMode == true
-    }
     val selectedIndex = MainTabs
         .indexOfFirst { it.first == currentRoute }
         .coerceAtLeast(0)
@@ -463,9 +428,9 @@ private fun DockBar(
             val density = LocalDensity.current
             val tabWidthPx = with(density) { (maxWidth / MainTabs.size).toPx() }
             val dockHeightPx = with(density) { maxHeight.toPx() }
-            // 水滴中心 x（px）。点按流动、拖动跟随、吸附回弹共用。
+            // 指示器中心 x（px）。点按流动、拖动跟随、吸附回弹共用。
             val pillCenter = remember { Animatable(0f) }
-            val lift = remember { Animatable(0f) }       // 0 静止 / 1 按住浮起
+            val lift = remember { Animatable(0f) }       // 0 静止 / 1 按住跟手
             val active = remember { Animatable(0f) }     // Dock 激活微亮胀框
             val stretch = remember { Animatable(0f) }    // -1..1 流动形变方向/量
             var dragging by remember { mutableStateOf(false) }
@@ -473,7 +438,7 @@ private fun DockBar(
 
             fun centerOf(index: Int) = tabWidthPx * (index + 0.5f)
 
-            // 点按/外部切换：水滴弹簧流向目标格（欠阻尼，回弹感），不浮起
+            // 点按/外部切换：指示器弹簧流向目标格（欠阻尼，回弹感），不跟手
             LaunchedEffect(selectedIndex, tabWidthPx) {
                 if (dragging || tabWidthPx <= 0f) return@LaunchedEffect
                 val target = centerOf(selectedIndex)
@@ -510,34 +475,14 @@ private fun DockBar(
                         shape = RoundedCornerShape(29.dp)
                         clip = false
                     }
-                    .drawBackdrop(
-                        backdrop = backdrop,
-                        shape = { RoundedCornerShape(29.dp) },
-                        effects = {
-                            vibrancy()
-                            blur(20.dp.toPx())
-                        },
-                        highlight = {
-                            Highlight(
-                                width = 1.dp,
-                                blurRadius = 0.5.dp,
-                                alpha = 0.55f + 0.45f * activeV,
-                            )
-                        },
-                        shadow = {
-                            Shadow(
-                                radius = 24.dp,
-                                offset = DpOffset(0.dp, 8.dp),
-                                color = Color.Black.copy(alpha = 0.12f),
-                            )
-                        },
-                        onDrawSurface = {
-                            val base = if (dark) {
-                                Color.White.copy(alpha = 0.09f + 0.05f * activeV)
-                            } else {
-                                Color.White.copy(alpha = 0.42f + 0.14f * activeV)
-                            }
-                            drawRect(base)
+                    .bgHazeGlass(
+                        haze = haze,
+                        radius = 29.dp,
+                        blurRadius = 20.dp,
+                        backgroundAlpha = if (dark) {
+                            0.30f + 0.10f * activeV
+                        } else {
+                            0.42f + 0.14f * activeV
                         },
                     )
                     .border(
@@ -551,16 +496,15 @@ private fun DockBar(
                     ),
             )
 
-            // ── 液态玻璃水滴指示器 ──
+            // ── 跟手指示器 ──
             val restW = tabWidthPx - with(density) { 16.dp.toPx() }
             val restH = dockHeightPx - with(density) { 16.dp.toPx() }
-            val pressW = tabWidthPx * 1.18f
-            val pressH = dockHeightPx + with(density) { 8.dp.toPx() }
-            val pillW = (restW + (pressW - restW) * liftV) *
-                (1f + 0.22f * abs(stretchV))
-            val pillH = (restH + (pressH - restH) * liftV) *
-                (1f - 0.10f * abs(stretchV))
-            val corner = 19f + 8f * liftV
+            // 按住只微放大（不超出 Dock），流动时轻微拉长变扁
+            val pillW = restW * (1f + 0.04f * liftV) *
+                (1f + 0.18f * abs(stretchV))
+            val pillH = restH * (1f + 0.03f * liftV) *
+                (1f - 0.08f * abs(stretchV))
+            val corner = 19f + 2f * liftV
             // 前端隆起后端收细：流动方向侧圆角更大、尾侧更小
             val lead = (corner + 6f * abs(stretchV)).dp
             val trail = (corner - 5f * abs(stretchV)).coerceAtLeast(8f).dp
@@ -586,53 +530,39 @@ private fun DockBar(
                     }
                     .width(with(density) { pillW.toDp() })
                     .height(with(density) { pillH.toDp() })
-                    .drawBackdrop(
-                        backdrop = backdrop,
-                        shape = { pillShape },
-                        effects = {
-                            vibrancy()
-                            blur((2f + 1f * liftV).dp.toPx())
-                            // 真折射：静止弱、按住强；省电减半关色散。
-                            // 透的效果逼真靠这里：折射高度/量按液态玻璃调，
-                            // depthEffect 让边缘弯曲带纵深，色散给玻璃色边。
-                            val strength = if (powerSave) 0.5f else 1f
-                            lens(
-                                refractionHeight = (10f + 8f * liftV).dp.toPx(),
-                                refractionAmount = (14f + 22f * liftV).dp.toPx() * strength,
-                                depthEffect = true,
-                                chromaticAberration = !powerSave && liftV > 0.05f,
-                            )
-                        },
-                        highlight = {
-                            Highlight(
-                                width = 1.2.dp,
-                                blurRadius = 0.6.dp,
-                                alpha = 0.35f + 0.65f * liftV,
-                            )
-                        },
-                        shadow = {
-                            Shadow(
-                                radius = (6f + 16f * liftV).dp,
-                                offset = DpOffset(0.dp, (2f + 6f * liftV).dp),
-                                color = Color.Black.copy(alpha = 0.05f + 0.10f * liftV),
-                            )
-                        },
-                        innerShadow = {
-                            InnerShadow(
-                                radius = (10f + 14f * liftV).dp,
-                                offset = DpOffset(0.dp, (6f + 10f * liftV).dp),
-                                color = Color.White.copy(alpha = 0.18f + 0.30f * liftV),
-                            )
-                        },
-                        onDrawSurface = {
-                            // 静止深两档、按住变透明：渲染确认 alpha
-                            val tint = if (dark) {
-                                Color.White.copy(alpha = 0.26f - 0.04f * liftV)
+                    .graphicsLayer {
+                        shadowElevation = with(density) {
+                            (4f + 8f * liftV).dp.toPx()
+                        }
+                        shape = pillShape
+                        clip = false
+                    }
+                    .clip(pillShape)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = if (dark) {
+                                listOf(
+                                    Color.White.copy(alpha = 0.30f),
+                                    Color.White.copy(alpha = 0.22f),
+                                )
                             } else {
-                                Color(0xFF697687).copy(alpha = 0.27f - 0.13f * liftV)
-                            }
-                            drawRect(tint)
-                        },
+                                listOf(
+                                    Color(0xFF697687).copy(alpha = 0.30f),
+                                    Color(0xFF697687).copy(alpha = 0.24f),
+                                )
+                            },
+                        ),
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = Color.White.copy(
+                            alpha = if (dark) {
+                                0.34f + 0.30f * liftV
+                            } else {
+                                0.65f + 0.30f * liftV
+                            },
+                        ),
+                        shape = pillShape,
                     ),
             )
 
@@ -654,7 +584,7 @@ private fun DockBar(
                 }
             }
 
-            // ── 手势层：点按流动 / 按住浮起跟手 / 松手吸附 ──
+            // ── 手势层：点按流动 / 按住跟手 / 松手吸附 ──
             Box(
                 Modifier
                     .fillMaxSize()
@@ -674,8 +604,8 @@ private fun DockBar(
                                 var upX = downX
                                 var lastX = downX
                                 var lastTime = downTime
-                                // 激活 Dock（微亮胀框）立即；浮起延迟 110ms，
-                                // 快速点按不浮起，只流动。
+                                // 激活 Dock（微亮胀框）立即；跟手延迟 110ms，
+                                // 快速点按不微放大，只流动。
                                 scope.launch {
                                     active.animateTo(1f, spring(dampingRatio = 0.7f, stiffness = 500f))
                                 }
