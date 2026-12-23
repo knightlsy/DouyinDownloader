@@ -12,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Immutable
@@ -300,7 +301,12 @@ fun DouyinDownloaderTheme(
     LaunchedEffect(darkTheme) {
         mixAnim.animateTo(if (darkTheme) 1f else 0f, ThemeSpring)
     }
-    val mix = mixAnim.value.coerceIn(0f, 1f)
+    // 组合阶段只读量化后的 mix（24 步）：过渡约 500ms 内整树重组从
+    // 每帧降到约 24 次，防卡顿；光晕在 draw 阶段读原始值保持顺滑。
+    val mixState = remember {
+        derivedStateOf { (mixAnim.value.coerceIn(0f, 1f) * 24f).let { kotlin.math.round(it) / 24f } }
+    }
+    val mix = mixState.value
     val colorScheme = lerpColorScheme(LightColorScheme, DarkColorScheme, mix)
     val tokens = lerpBgColors(LightTokens, DarkTokens, mix)
 
@@ -331,7 +337,7 @@ fun DouyinDownloaderTheme(
             ) {
                 // 背景层：流动光晕 + 玻璃层，颜色/速度读 AuroraStore（设置页实时预览）
                 val aurora by AuroraStore.config.collectAsState()
-                AuroraBackground(mix = mix, paper = tokens.paper, config = aurora)
+                AuroraBackground(mixProvider = { mixAnim.value }, config = aurora)
                 content()
             }
         }

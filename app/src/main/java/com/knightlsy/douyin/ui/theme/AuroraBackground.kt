@@ -15,7 +15,6 @@ import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
@@ -38,7 +37,8 @@ import kotlin.math.sin
  *  - 浅色粉彩：蜜桃橙 / 雾蓝 / 薄荷（高明度低饱和），Multiply 叠加；
  *  - 深色深邃：熔橙 / 钴蓝 / 翡翠（低明度高饱和），Screen 发光。
  * 一眼是同一套光效的昼夜两面，不是换配色。
- * 切换时读主题的单一进度 mix 在两套参数间插值，混合模式双遍交叉淡化，不闪。
+ * 切换时读主题的单一进度 mix 在两套参数间插值，单遍 Normal 绘制、
+ * 颜色/透明度直接插值——双遍 Multiply/Screen 交叉淡化会画出硬边大圆，已弃用。
  *
  * 流动：位置是多频正弦组合（主频周期 7.5–9s，位移跨大半屏，
  * 肉眼明确看出实时流动；叠加慢频漂移与色相 A→B 缓变，轨迹不机械往复）。
@@ -70,8 +70,9 @@ private val Blobs = listOf(
     AuroraBlob(0.82f, 0.90f, 0.26f, 0.22f, 7.5f, 8.5f, 1.2f, 0.80f, 6f),
 )
 
-private val LightAlphas = listOf(0.70f, 0.65f, 0.60f, 0.58f)
-private val DarkAlphas = listOf(0.45f, 0.48f, 0.40f, 0.42f)
+// Normal 混合（非 Multiply/Screen）：透明度按直接叠加调低，避免色块感
+private val LightAlphas = listOf(0.52f, 0.48f, 0.44f, 0.42f)
+private val DarkAlphas = listOf(0.38f, 0.40f, 0.34f, 0.36f)
 
 /** 玻璃层不透明度：浅色压雾更重保对比度，深色轻压保发光感。 */
 private const val VEIL_ALPHA_LIGHT = 0.44f
@@ -85,13 +86,12 @@ private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 /**
  * 光晕背景层。铺满父容器，绘制在底色之上、内容之下。
  *
- * @param mix 主题过渡进度（0 浅 / 1 深），与全界面颜色同一 spring
- * @param paper 已插值的页面底色，用作玻璃层颜色
+ * @param mixProvider 主题过渡进度（0 浅 / 1 深），只在 draw 阶段读，
+ *   过渡每帧不触发重组；与全界面颜色同一 spring
  */
 @Composable
 fun AuroraBackground(
-    mix: Float,
-    paper: Color,
+    mixProvider: () -> Float,
     modifier: Modifier = Modifier,
     config: AuroraConfig = AuroraConfig(),
 ) {
@@ -135,7 +135,11 @@ fun AuroraBackground(
                 if (last >= 0L && frameMs - last >= FRAME_MS) {
                     // dt 钳制：卡顿/回前台后不跳变
                     val dt = ((frameMs - last).coerceAtMost(100L)) / 1000f
-                    timeSec.floatValue += dt * config.speed
+                    // 主题过渡期间暂停漂移：少一层每帧变化，防卡顿
+                    val m = mixProvider()
+                    if (m <= 0.001f || m >= 0.999f) {
+                        timeSec.floatValue += dt * config.speed
+                    }
                     last = frameMs
                 } else if (last < 0L) {
                     last = frameMs
@@ -148,21 +152,13 @@ fun AuroraBackground(
         modifier
             .fillMaxSize()
             .drawBehind {
-                // 只在 draw 阶段读时间：重绘不重组，滚动不卡
+                // 只在 draw 阶段读时间与 mix：重绘不重组，滚动不卡
                 val t = timeSec.floatValue
+                val mix = mixProvider().coerceIn(0f, 1f)
                 val count = maxOf(config.lightColors.size, config.darkColors.size)
                     .coerceIn(1, 4)
-                // 混合模式不能插值：过渡中双遍交叉淡化（Multiply 权重 1-mix、
-                // Screen 权重 mix），静止时只画一遍，功耗不变；不再中途硬跳。
-                val passes = when {
-                    mix <= 0f -> listOf(BlendMode.Multiply to 1f)
-                    mix >= 1f -> listOf(BlendMode.Screen to 1f)
-                    else -> listOf(
-                        BlendMode.Multiply to (1f - mix),
-                        BlendMode.Screen to mix,
-                    )
-                }
-                for ((blend, weight) in passes) {
+                // 单遍 Normal 绘制：颜色/透明度随 mix 直接插值。
+                // 禁止 Multiply/Screen 双遍交叉淡化——会画出硬边大圆。
                 for (i in 0 until count) {
                     val b = Blobs[i]
                     val wx = (2.0 * PI / b.periodX).toFloat()
@@ -182,13 +178,16 @@ fun AuroraBackground(
                     val light = config.lightColors[i % config.lightColors.size]
                     val dark = config.darkColors[i % config.darkColors.size]
                     val color = lerp(light, dark, mix)
-                    val alpha = lerpF(LightAlphas[i], DarkAlphas[i], mix) * weight *
+                    val alpha = lerpF(LightAlphas[i], DarkAlphas[i], mix) *
                         (0.88f + 0.12f * sin(t * 0.45f + b.phase * 3.0f))
                     drawCircle(
                         brush = Brush.radialGradient(
+                            // 多段柔边：85% 处已近乎透明，几何边缘无硬边
                             colorStops = arrayOf(
                                 0f to color.copy(alpha = alpha),
-                                0.55f to color.copy(alpha = alpha * 0.45f),
+                                0.35f to color.copy(alpha = alpha * 0.55f),
+                                0.65f to color.copy(alpha = alpha * 0.18f),
+                                0.85f to color.copy(alpha = alpha * 0.04f),
                                 1f to Color.Transparent,
                             ),
                             center = center,
@@ -196,13 +195,11 @@ fun AuroraBackground(
                         ),
                         radius = radius,
                         center = center,
-                        blendMode = blend,
                     )
-                }
                 }
                 // 玻璃层：半透明 paper 把光晕压进雾里，保文字对比度
                 drawRect(
-                    color = paper.copy(
+                    color = lerp(BackgroundLight, BackgroundDark, mix).copy(
                         alpha = lerpF(VEIL_ALPHA_LIGHT, VEIL_ALPHA_DARK, mix)
                     )
                 )
