@@ -287,7 +287,7 @@ final class VideoDownloader {
         }
 
         Context context = activity.getApplicationContext();
-        String baseName = buildBaseName(snapshot.aid);
+        String baseName = buildBaseName(snapshot);
         // 去重键只用作品+类型：带上首选 URL 的话，地址一刷新同一作品就能并发下两次，
         // 两个线程还会同写一个续传 temp
         String key = snapshot.aid + ':' + kind;
@@ -344,9 +344,10 @@ final class VideoDownloader {
             }
 
             DownloadResult finalResult = result;
-            if (finalResult.completed || finalResult.queued) {
-                publishHistory(context, snapshot, kind, finalResult);
-            }
+            // 成功进历史+上报；失败/取消也发一条带 result 的记录只供后台统计
+            // 成功率（HistoryReceiver 分流，不进用户历史）。此前只有成功才发，
+            // 后台看不到失败量（审查条目 39）。
+            publishHistory(context, snapshot, kind, finalResult);
             // 终态通知：唯一 ID 不互相覆盖；成功时点击打开落盘文件
             String title;
             String message;
@@ -401,13 +402,33 @@ final class VideoDownloader {
         try {
             org.json.JSONObject record = new org.json.JSONObject();
             // id 不带时间戳：同一作品重复下载不该在历史里堆成好几条。
-            // 加上 kind 区分「视频」和「图集」两次不同形态的下载。
-            record.put("id", "xposed-" + snapshot.aid + "-" + (kind == Kind.IMAGE ? "img" : "vid"));
+            // 后缀按 kind 区分四种形态：以前只有 img/vid 两档，音频/实况
+            // 被误记为视频，还会覆盖同作品之前的视频记录（审查条目 7）。
+            // 旧记录的 -vid 后缀不变，兼容已落盘的 JSONL。
+            String kindName = switch (kind) {
+                case VIDEO -> "video";
+                case IMAGE -> "image";
+                case AUDIO -> "audio";
+                case LIVE -> "live";
+            };
+            String idSuffix = switch (kind) {
+                case VIDEO -> "vid";
+                case IMAGE -> "img";
+                case AUDIO -> "aud";
+                case LIVE -> "live";
+            };
+            record.put("id", "xposed-" + snapshot.aid + "-" + idSuffix);
             record.put("contentId", snapshot.aid);
             record.put("title", firstNonBlankText(snapshot.title, snapshot.description));
             record.put("author", snapshot.author);
             record.put("coverUrl", snapshot.coverUrl);
-            record.put("contentType", kind == Kind.IMAGE ? "IMAGE_COLLECTION" : "VIDEO");
+            record.put("kind", kindName);
+            record.put("contentType", switch (kind) {
+                case VIDEO -> "VIDEO";
+                case IMAGE -> "IMAGE_COLLECTION";
+                case AUDIO -> "AUDIO";
+                case LIVE -> "LIVE";
+            });
             // 模块侧拿不到用户当时复制的分享串，但作品 id 是稳定的，
             // 用它拼标准链接 —— App 里「重新解析」能直接吃这个格式。
             record.put("originalUrl", "https://www.douyin.com/video/" + snapshot.aid);
@@ -418,10 +439,23 @@ final class VideoDownloader {
                     for (String name : result.files) {
                         if (name != null && !name.isEmpty()) {
                             files.put(name);
+                            // 文件是抖音进程建的：给本应用发读授权，
+                            // App 侧无需宽泛媒体权限就能打开历史文件（条目 7/18）。
+                            if (name.startsWith("content://")) {
+                                try {
+                                    context.grantUriPermission(
+                                            com.knightlsy.douyin.BuildConfig.APPLICATION_ID,
+                                            Uri.parse(name),
+                                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                } catch (Throwable ignored) {
+                                    // 授权失败不影响历史落盘；App 侧打不开会如实提示
+                                }
+                            }
                         }
                     }
                 }
-                // 兜底：单文件下载（视频）时 files 没填，用 fileName 顶上
+                // 兜底：单文件下载没填 files 时用 fileName 顶上（裸文件名，
+                // App 侧会按名在 MediaStore 里兼容查找）
                 if (files.length() == 0 && result.fileName != null
                         && !result.fileName.isEmpty()) {
                     files.put(result.fileName);
@@ -429,12 +463,16 @@ final class VideoDownloader {
             }
             record.put("downloadedFiles", files);
             record.put("source", "xposed");
+            record.put("result", result != null && (result.completed || result.queued)
+                    ? "success"
+                    : (result != null && result.cancelled ? "cancelled" : "failed"));
 
             Intent intent = new Intent("com.knightlsy.douyin.SHARED_HISTORY");
             // 用实际 applicationId 而不是写死 "com.zz.douyin"：
             // debug 变体的包名是 com.zz.douyin.debug，写死的话广播发到一个
             // 不存在的包，接收端静默收不到，历史一条都到不了。
             intent.setPackage(com.knightlsy.douyin.BuildConfig.APPLICATION_ID);
+            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             intent.putExtra("json", record.toString());
             // API 34+ 必须显式开启身份共享，接收端的 getSentFromPackage()
             // 才会返回真实发送方包名 —— 不开的话它永远返回 null，
@@ -575,7 +613,7 @@ final class VideoDownloader {
         }
 
         int saved = 0;
-        // 在主任务里按原下标汇总：文件名与失败顺序稳定，两个集合无需跨线程写。
+        // 在主任务里按原下标汇总：落盘 Uri 与失败顺序稳定，两个集合无需跨线程写。
         List<String> savedFiles = new ArrayList<>();
         List<String> failures = new ArrayList<>();
         for (int index = 0; index < results.size(); index++) {
@@ -603,7 +641,7 @@ final class VideoDownloader {
             if (saved > 0) {
                 // 已落盘的不回滚，如实报数并记历史
                 return DownloadResult.message(
-                        "下载已取消，已保存 " + saved + "/" + total + " 张图片到 Download")
+                        "下载已取消，已保存 " + saved + "/" + total + " 张图片到相册")
                         .withFiles(savedFiles);
             }
             return DownloadResult.cancelled();
@@ -614,10 +652,10 @@ final class VideoDownloader {
                     : failures.get(0));
         }
         if (saved < total) {
-            return DownloadResult.message("已保存 " + saved + "/" + total + " 张图片到 Download")
+            return DownloadResult.message("已保存 " + saved + "/" + total + " 张图片到相册")
                     .withFiles(savedFiles);
         }
-        return DownloadResult.message("已保存 " + total + " 张无水印图片到 Download")
+        return DownloadResult.message("已保存 " + total + " 张无水印图片到相册")
                     .withFiles(savedFiles);
     }
 
@@ -679,7 +717,7 @@ final class VideoDownloader {
                         String liveName = total == 1
                                 ? baseName + "_live.jpg"
                                 : baseName + '_' + position + "_live.jpg";
-                        publishFile(context, liveFile, liveName, "image/jpeg");
+                        String liveUri = publishFile(context, liveFile, liveName, "image/jpeg");
                         // 先取大小再删 —— 反过来日志里永远是 bytes=0
                         long liveSize = liveFile.length();
                         if (!liveFile.delete()) {
@@ -689,7 +727,7 @@ final class VideoDownloader {
                                 "live photo saved: index=" + position + "/" + total
                                         + " bytes=" + liveSize
                                         + " file=" + liveName);
-                        return ImageItemResult.success(liveName);
+                        return ImageItemResult.success(liveUri);
                     } catch (Exception | OutOfMemoryError liveError) {
                         // 必须连 OutOfMemoryError 一起接：全内存合成时大实况视频会撑爆堆，
                         // 那是个 Error 不是 Exception。漏掉它的话不会退回静态图，
@@ -699,7 +737,7 @@ final class VideoDownloader {
                                 "实况合成失败，退回静态图 index=" + position, liveError);
                     }
                 }
-                publishFile(context, prepared, fileName, normalized.mime);
+                String imageUri = publishFile(context, prepared, fileName, normalized.mime);
                 Log.i(DouyinModule.TAG,
                         "image saved: index=" + position + "/" + total
                                 + " host=" + hostOf(url)
@@ -707,7 +745,7 @@ final class VideoDownloader {
                                 + " sourceMime=" + mime
                                 + " mime=" + normalized.mime
                                 + " file=" + fileName);
-                return ImageItemResult.success(fileName);
+                return ImageItemResult.success(imageUri);
             } catch (IOException | RuntimeException | OutOfMemoryError error) {
                 if (isCurrentTaskCancelled()) {
                     return ImageItemResult.failure("已取消");
@@ -732,6 +770,7 @@ final class VideoDownloader {
     }
 
     private static final class ImageItemResult {
+        /** 落盘定位：MediaStore Uri（API 29+）或绝对路径（旧系统）。历史记录存这个。 */
         final String fileName;
         final String error;
 
@@ -807,13 +846,14 @@ final class VideoDownloader {
                     ensureEnabled();
                     live = buildLivePhoto(context, coverJpeg, candidate.url, snapshot.aid);
                     long size = live.length();
-                    publishFile(context, live, fileName, "image/jpeg");
+                    String liveUri = publishFile(context, live, fileName, "image/jpeg");
                     Log.i(DouyinModule.TAG,
                             "live photo saved: aid=" + snapshot.aid
                                     + " source=" + candidate.source
                                     + " bytes=" + size
                                     + " file=" + fileName);
-                    return DownloadResult.completed(fileName);
+                    return DownloadResult.completed(fileName)
+                            .withFiles(java.util.Collections.singletonList(liveUri));
                 } catch (IOException | RuntimeException error) {
                     throwIfCancelled();
                     lastError = error;
@@ -1154,10 +1194,11 @@ final class VideoDownloader {
                     showProgress(context, "正在提取音频并转换为 MP3…");
                     AudioTranscoder.toMp3(source, mp3);
                     ensureEnabled();
-                    publishFile(context, mp3, fileName, "audio/mpeg");
+                    String audioUri = publishFile(context, mp3, fileName, "audio/mpeg");
                     Log.i(DouyinModule.TAG, "audio download completed: aid=" + snapshot.aid
                             + " bytes=" + mp3.length() + " file=" + fileName);
-                    return DownloadResult.completed(fileName);
+                    return DownloadResult.completed(fileName)
+                            .withFiles(java.util.Collections.singletonList(audioUri));
                 } catch (IOException | RuntimeException error) {
                     // 正常读完并关流即可复用底层 OkHttp 连接，只有异常才 disconnect。
                     if (connection != null) connection.disconnect();
@@ -1193,6 +1234,9 @@ final class VideoDownloader {
         Throwable lastError = null;
         List<FeedContentTracker.PlayUrl> attempts = new ArrayList<>(snapshot.playUrls);
         boolean refreshed = false;
+        // 降级候选（无音轨/不可解码）：先试完其它候选，全失败才保存它（审查 14）
+        File degradedTemp = null;
+        String degradedWarning = null;
         for (int index = 0; index < attempts.size(); index++) {
             FeedContentTracker.PlayUrl candidate = attempts.get(index);
             HttpURLConnection connection = null;
@@ -1231,9 +1275,18 @@ final class VideoDownloader {
                 downloadComplete = true;
                 long totalBytes = download.offset + bytes;
 
-                String tracks = inspectVideo(temp);
+                StringBuilder tracks = new StringBuilder();
+                String warning = inspectVideo(temp, tracks);
+                boolean hasMoreCandidates = index < attempts.size() - 1 || !refreshed;
+                if (warning != null && hasMoreCandidates) {
+                    // 先记下这份降级文件去试更好的候选；temp 保留不删
+                    degradedTemp = temp;
+                    degradedWarning = warning;
+                    downloadComplete = false;
+                    throw new IOException("候选降级（" + warning + "），尝试下一个地址");
+                }
                 ensureEnabled();
-                publishFile(context, temp, fileName, "video/mp4");
+                String videoUri = publishFile(context, temp, fileName, "video/mp4");
                 Log.i(DouyinModule.TAG,
                         "download completed: aid=" + snapshot.aid
                                 + " source=" + candidate.source
@@ -1242,12 +1295,15 @@ final class VideoDownloader {
                                 + " bytes=" + totalBytes
                                 + " tracks=" + tracks
                                 + " file=" + fileName);
-                if (candidate.isByteVc1()) {
+                if (warning != null) {
+                    // message 结果 fileName 为 null，落盘 Uri 一并带上，
+                    // 历史页才能打开这个文件（审查条目 19）。
                     return DownloadResult.message(
-                            "已保存 " + fileName + "（抖音私有编码，系统播放器可能只有声音）"
-                    );
+                            "已保存 " + fileName + "（" + warning + "）"
+                    ).withFiles(java.util.Collections.singletonList(videoUri));
                 }
-                return DownloadResult.completed(fileName);
+                return DownloadResult.completed(fileName)
+                        .withFiles(java.util.Collections.singletonList(videoUri));
             } catch (IOException | RuntimeException error) {
                 // 正常路径不关底层连接；只有异常响应或读写失败才放弃这条连接。
                 if (connection != null) {
@@ -1279,6 +1335,21 @@ final class VideoDownloader {
                 }
             }
         }
+        if (degradedTemp != null && degradedTemp.isFile() && degradedTemp.length() > 0) {
+            try {
+                ensureEnabled();
+                String degradedUri = publishFile(context, degradedTemp, fileName, "video/mp4");
+                deleteResumable(degradedTemp);
+                return DownloadResult.message(
+                        "已保存 " + fileName + "（" + degradedWarning + "）"
+                ).withFiles(java.util.Collections.singletonList(degradedUri));
+            } catch (IOException | RuntimeException error) {
+                if (isCurrentTaskCancelled()) {
+                    return DownloadResult.cancelled();
+                }
+                lastError = error;
+            }
+        }
         Log.e(DouyinModule.TAG,
                 "all playback download URLs failed: aid=" + snapshot.aid,
                 lastError);
@@ -1286,10 +1357,14 @@ final class VideoDownloader {
     }
 
     /**
-     * 用 MediaExtractor 读取轨道信息，返回“宽x高 视频编码 + 音频编码”用于日志。
-     * 没有视频轨（音轨地址）或没有音轨（DASH 单轨）都视为无效候选，继续尝试下一个地址。
+     * 用 MediaExtractor 读取轨道信息，返回降级警告（null = 完全正常）。
+     *
+     * 没有视频轨（音轨地址）仍抛错换下一个候选——存下来就是错的文件。
+     * 没有音轨 / 编码不可解码不再直接判死（审查 14）：本身无声的视频
+     * 以前必失败，ByteVC1 的「已保存（私有编码）」文案永远走不到。
+     * 现在返回警告，调用方优先试完其它候选，全不行才降级保存+警告。
      */
-    private static String inspectVideo(File file) throws IOException {
+    private static String inspectVideo(File file, StringBuilder tracksOut) throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         String videoMime = null;
         String audioMime = null;
@@ -1325,13 +1400,15 @@ final class VideoDownloader {
         if (videoMime == null) {
             throw new IOException("下载的文件没有画面（拿到的是音轨地址）");
         }
+        tracksOut.append(width).append('x').append(height).append(' ')
+                .append(videoMime).append(" + ").append(audioMime);
         if (audioMime == null) {
-            throw new IOException("下载的文件没有声音（DASH 单轨地址）");
+            return "该视频没有音轨（可能是无声视频或 DASH 单轨地址）";
         }
         if (!canDecode(videoMime, width, height)) {
-            throw new IOException("设备无法解码该视频编码：" + videoMime);
+            return "抖音私有编码（" + videoMime + "），系统播放器可能只有声音";
         }
-        return width + "x" + height + " " + videoMime + " + " + audioMime;
+        return null;
     }
 
     /** 查询系统解码器；查询失败时按“可解码”处理，避免把正常视频误判。 */
@@ -1367,6 +1444,18 @@ final class VideoDownloader {
         if (refresher == null) return Collections.emptyList();
         FeedContentTracker.Snapshot refreshed = refresher.get();
         if (refreshed == null || refreshed.playUrls.isEmpty()) {
+            return Collections.emptyList();
+        }
+        /* 刷新必须还是同一个作品（审查条目 3）：分享入口的 refresher 是按
+         * 「当前占屏作品」现取的，首批地址全失败时用户可能已经滑到下一条，
+         * 不校验 aid 就会把新作品的视频存成原作品的文件名/历史。
+         * aid 为 unknown 时同样不刷新 —— 无法确认是同一个作品，宁可失败。 */
+        if (snapshot.aid == null || snapshot.aid.isEmpty()
+                || "unknown".equals(snapshot.aid)
+                || !snapshot.aid.equals(refreshed.aid)) {
+            Log.w(DouyinModule.TAG,
+                    "refreshed URLs rejected: aid changed " + snapshot.aid
+                            + " -> " + refreshed.aid);
             return Collections.emptyList();
         }
         List<FeedContentTracker.PlayUrl> fresh = new ArrayList<>();
@@ -1694,21 +1783,32 @@ final class VideoDownloader {
         }
     }
 
-    private static void publishFile(
+    /**
+     * 把临时文件发布到公共媒体库，返回可打开的定位：
+     * API 29+ 是 MediaStore Uri 字符串，旧系统是绝对路径。
+     * 历史记录存这个返回值——以前只存裸文件名，历史页点开大概率打不开。
+     *
+     * 落点按类型统一到相册名目录（审查条目 24）：视频 Movies/<相册名>、
+     * 图片 Pictures/<相册名>、音频 Music/<相册名>，与 App 内下载一致；
+     * 以前模块下载一律进 Download 根目录，四条链路四个落点。
+     * 相册名来自 App 设置同步到 content_filter 组的 album_name，默认 Douyin。
+     */
+    static String publishFile(
             Context context,
             File source,
             String fileName,
             String mimeType
     ) throws IOException {
+        String album = com.zz.douyin.FilterPreferences.readAlbumName(
+                com.zz.douyin.HookLog.prefs());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            publishToMediaStore(context, source, fileName, mimeType);
-            return;
+            return publishToMediaStore(context, source, fileName, mimeType, album);
         }
-        File directory = Environment.getExternalStoragePublicDirectory(
-                Environment.DIRECTORY_DOWNLOADS
-        );
+        File directory = new File(
+                Environment.getExternalStoragePublicDirectory(publicDirOf(mimeType)),
+                album);
         if (!directory.isDirectory() && !directory.mkdirs()) {
-            throw new IOException("无法创建 Download 目录");
+            throw new IOException("无法创建保存目录");
         }
         File destination = new File(directory, fileName);
         boolean published = false;
@@ -1727,23 +1827,49 @@ final class VideoDownloader {
                 new String[]{mimeType},
                 null
         );
+        return destination.getAbsolutePath();
+    }
+
+    /** mime → 公共目录（Movies / Pictures / Music）。 */
+    private static String publicDirOf(String mimeType) {
+        if (mimeType != null && mimeType.startsWith("video/")) {
+            return Environment.DIRECTORY_MOVIES;
+        }
+        if (mimeType != null && mimeType.startsWith("audio/")) {
+            return Environment.DIRECTORY_MUSIC;
+        }
+        return Environment.DIRECTORY_PICTURES;
+    }
+
+    /** mime → MediaStore 集合，与 publicDirOf 的目录一一对应。 */
+    @TargetApi(Build.VERSION_CODES.Q)
+    private static Uri collectionOf(String mimeType) {
+        if (mimeType != null && mimeType.startsWith("video/")) {
+            return MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+        }
+        if (mimeType != null && mimeType.startsWith("audio/")) {
+            return MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        }
+        return MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
     }
 
     @TargetApi(Build.VERSION_CODES.Q)
-    private static void publishToMediaStore(
+    private static String publishToMediaStore(
             Context context,
             File source,
             String fileName,
-            String mimeType
+            String mimeType,
+            String album
     ) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
         values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
-        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                publicDirOf(mimeType) + "/" + album);
         values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-        Uri destination = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-        if (destination == null) throw new IOException("无法在 Download 目录创建文件");
+        Uri destination = resolver.insert(collectionOf(mimeType), values);
+        if (destination == null) throw new IOException("无法在相册目录创建文件");
         boolean published = false;
         try {
             try (InputStream input = new FileInputStream(source);
@@ -1761,6 +1887,7 @@ final class VideoDownloader {
         } finally {
             if (!published) resolver.delete(destination, null, null);
         }
+        return destination.toString();
     }
 
     private static void ensureProgressiveSource(String url, String contentType) throws IOException {
@@ -1922,14 +2049,54 @@ final class VideoDownloader {
         return total;
     }
 
-    private static String buildBaseName(String aid) {
-        String safeAid = aid == null
-                ? ""
-                : aid.replaceAll("[^0-9A-Za-z_-]", "");
-        if (safeAid.isEmpty() || "unknown".equalsIgnoreCase(safeAid)) {
-            safeAid = "video";
+    /**
+     * 文件基名。默认经典命名 douyin_<aid>_<时间戳>（与改动前逐字一致）；
+     * 用户在 App 设置里选了命名模板时按 作者/标题/作品ID 拼（审查条目 24），
+     * 模板值经 content_filter 远程偏好同步过来。末尾始终带时间戳防同名覆盖。
+     */
+    private static String buildBaseName(FeedContentTracker.Snapshot snapshot) {
+        String naming = com.zz.douyin.FilterPreferences.readDownloadNaming(
+                com.zz.douyin.HookLog.prefs());
+        String stamp = "_" + System.currentTimeMillis();
+        if ("CLASSIC".equals(naming)) {
+            String safeAid = snapshot.aid == null
+                    ? ""
+                    : snapshot.aid.replaceAll("[^0-9A-Za-z_-]", "");
+            if (safeAid.isEmpty() || "unknown".equalsIgnoreCase(safeAid)) {
+                safeAid = "video";
+            }
+            return "douyin_" + safeAid + stamp;
         }
-        return "douyin_" + safeAid + '_' + System.currentTimeMillis();
+        String author = sanitizeNamePart(snapshot.author, "未知作者");
+        String title = sanitizeNamePart(
+                firstNonBlankText(snapshot.title, snapshot.description), "无标题");
+        String id = sanitizeNamePart(snapshot.aid, "douyin");
+        return switch (naming) {
+            case "AUTHOR_TITLE" -> author + "_" + title + stamp;
+            case "TITLE" -> title + stamp;
+            case "AUTHOR_ID" -> author + "_" + id + stamp;
+            default -> "douyin_" + id + stamp;
+        };
+    }
+
+    /** 文件名片段清洗，与 App 侧 DownloadSettings.sanitizeComponent 同口径。 */
+    private static String sanitizeNamePart(String raw, String fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String cleaned = raw.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_")
+                .replaceAll("\\s+", " ")
+                .trim();
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1).trim();
+        }
+        while (cleaned.endsWith(".")) {
+            cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
+        }
+        if (cleaned.length() > 60) {
+            cleaned = cleaned.substring(0, 60).trim();
+        }
+        return cleaned.isEmpty() ? fallback : cleaned;
     }
 
     private static String describe(Throwable error) {
@@ -2085,7 +2252,9 @@ final class VideoDownloader {
     private static final class DownloadTask {
         final int id;
         final String key;
+        /** 作品下载的类型；评论媒体等外部任务为 null，只用 label。 */
         final Kind kind;
+        final String label;
         final Context appContext;
         volatile boolean cancelled;
         final Set<HttpURLConnection> connections =
@@ -2094,9 +2263,14 @@ final class VideoDownloader {
         private volatile int lastPercent = -1;
 
         DownloadTask(int id, String key, Kind kind, Context context) {
+            this(id, key, kind, kind.label, context);
+        }
+
+        DownloadTask(int id, String key, Kind kind, String label, Context context) {
             this.id = id;
             this.key = key;
             this.kind = kind;
+            this.label = label;
             this.appContext = context.getApplicationContext();
         }
 
@@ -2155,13 +2329,16 @@ final class VideoDownloader {
 
         /** 图集 n/m 进度（确定进度条）。 */
         void reportCount(int finished, int total) {
+            reportCount("正在保存图片… 已完成 " + finished + "/" + total,
+                    finished, total);
+        }
+
+        void reportCount(String text, int finished, int total) {
             if (cancelled || total <= 0) {
                 return;
             }
             lastNotifyAt = System.currentTimeMillis();
-            notifyOngoing(
-                    "正在保存图片… 已完成 " + finished + "/" + total,
-                    total, finished, false);
+            notifyOngoing(text, total, finished, false);
         }
 
         void notifyOngoing(String text, int max, int progress, boolean indeterminate) {
@@ -2180,7 +2357,7 @@ final class VideoDownloader {
                 Notification notification = new Notification.Builder(
                         appContext, PROGRESS_CHANNEL)
                         .setSmallIcon(android.R.drawable.stat_sys_download)
-                        .setContentTitle("无水印下载 · " + kind.label)
+                        .setContentTitle("无水印下载 · " + label)
                         .setContentText(text)
                         .setOngoing(true)
                         .setOnlyAlertOnce(true)
@@ -2198,6 +2375,69 @@ final class VideoDownloader {
         private static String formatMb(long bytes) {
             return String.format(Locale.US, "%.1f MB", bytes / 1048576.0);
         }
+    }
+
+    /**
+     * 给评论媒体下载复用的任务句柄（审查条目 36）：同一套 ongoing 进度通知
+     * + 取消 Action + 终态通知，不再只有一闪而过的 Toast。
+     *
+     * <p>用法：提交时 {@link #beginExternalTask} 建任务（排队中也先占通知，
+     * 用户能看到在排队、也能取消）；工作线程开始时 {@link #bindCurrentThread()}
+     * 把任务绑到线程上，之后 downloadBinary/ensureEnabled 的取消检查与连接
+     * 登记自动生效；结束时 {@link #finish} 发终态通知并注销。
+     */
+    static final class ExternalTask {
+        private final DownloadTask task;
+        private final Context context;
+        private boolean finished;
+
+        private ExternalTask(DownloadTask task, Context context) {
+            this.task = task;
+            this.context = context;
+        }
+
+        void bindCurrentThread() {
+            CURRENT_TASK.set(task);
+        }
+
+        void unbindCurrentThread() {
+            CURRENT_TASK.remove();
+        }
+
+        boolean isCancelled() {
+            return task.cancelled;
+        }
+
+        void progressText(String text) {
+            if (!task.cancelled) {
+                task.notifyOngoing(text, 0, 0, true);
+            }
+        }
+
+        void progressCount(String text, int finished, int total) {
+            task.reportCount(text, finished, total);
+        }
+
+        /** 终态：收进度通知、发唯一 ID 终态通知（发不出去退回 Toast）、注销任务。 */
+        synchronized void finish(String title, String message) {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            TASKS_BY_ID.remove(task.id);
+            MAIN.post(() -> finishProgress(context, task, title, message, null));
+        }
+    }
+
+    static ExternalTask beginExternalTask(
+            Context context, String label, String startMessage) {
+        Context app = context.getApplicationContext();
+        DownloadTask task = new DownloadTask(
+                NEXT_TASK_ID.getAndIncrement(), label, null, label, app);
+        TASKS_BY_ID.put(task.id, task);
+        ensureCancelReceiver(app);
+        task.notifyOngoing(startMessage, 0, 0, true);
+        return new ExternalTask(task, app);
     }
 
     /**
@@ -2247,27 +2487,45 @@ final class VideoDownloader {
     }
 
     /**
-     * 点击完成通知打开文件：按文件名在 MediaStore Download 集合里查 Uri
-     * （publishFile 落的就是那里）；查不到/低版本退回打开 Download 目录。
+     * 点击完成通知打开文件：按文件名在各 MediaStore 集合里查 Uri
+     * （publishFile 按类型落 Movies/Pictures/Music，旧文件在 Download）；
+     * 查不到/低版本退回打开 Download 目录。
      */
     private static Intent buildOpenIntent(Context app, String fileName) {
+        if (fileName == null) {
+            // 失败/取消/评论媒体（落在 Pictures/Music）没有可打开的 Download 文件，
+            // 不挂意图，免得点通知跳到无关目录
+            return null;
+        }
         try {
             if (fileName != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try (android.database.Cursor cursor = app.getContentResolver().query(
+                // 落点已按类型分到 Movies/Pictures/Music 相册目录，旧文件还在
+                // Download——四个集合都按文件名查一遍，哪个命中用哪个。
+                Uri[] collections = {
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        new String[]{MediaStore.MediaColumns._ID},
-                        MediaStore.MediaColumns.DISPLAY_NAME + "=?",
-                        new String[]{fileName},
-                        MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
-                    if (cursor != null && cursor.moveToFirst()) {
-                        Uri uri = Uri.withAppendedPath(
-                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                                String.valueOf(cursor.getLong(0)));
-                        Intent view = new Intent(Intent.ACTION_VIEW);
-                        view.setDataAndType(uri, mimeOf(fileName));
-                        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        return view;
+                };
+                for (Uri collection : collections) {
+                    try (android.database.Cursor cursor = app.getContentResolver().query(
+                            collection,
+                            new String[]{MediaStore.MediaColumns._ID},
+                            MediaStore.MediaColumns.DISPLAY_NAME + "=?",
+                            new String[]{fileName},
+                            MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
+                        if (cursor != null && cursor.moveToFirst()) {
+                            Uri uri = Uri.withAppendedPath(
+                                    collection,
+                                    String.valueOf(cursor.getLong(0)));
+                            Intent view = new Intent(Intent.ACTION_VIEW);
+                            view.setDataAndType(uri, mimeOf(fileName));
+                            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+                            return view;
+                        }
+                    } catch (Throwable ignored) {
+                        // 某个集合查不了不影响其余集合
                     }
                 }
             }
@@ -2317,10 +2575,10 @@ final class VideoDownloader {
         String error;
         String message;
         /**
-         * 本次落盘的全部文件名。视频一个，图集 N 个。
+         * 本次落盘的全部定位（MediaStore Uri / 绝对路径）。视频一个，图集 N 个。
          *
-         * 原来只记 fileName，而图集走的是 DownloadResult.message()（fileName=null），
-         * 于是历史里一条图集记录的 downloadedFiles 永远是空数组。
+         * 原来只记裸文件名，历史页拿它当播放/图片地址大概率打不开
+         * （审查条目 7）；现在 publishFile 返回 Uri 全程携带到这里。
          */
         final List<String> files = new ArrayList<>();
 
@@ -2360,7 +2618,7 @@ final class VideoDownloader {
             return result;
         }
 
-        /** 挂上本次落盘的文件名列表。 */
+        /** 挂上本次落盘的定位列表（Uri / 路径）。 */
         DownloadResult withFiles(List<String> names) {
             if (names != null && !names.isEmpty()) {
                 files.addAll(names);

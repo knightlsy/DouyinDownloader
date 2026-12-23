@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -163,6 +165,9 @@ fun BgCheckBox(
     modifier: Modifier = Modifier,
     overlay: Boolean = false,
     enabled: Boolean = true,
+    // 图集格子右上角叠加时传 40dp：320dp 屏格子约 86dp，44dp 热区占近半宽，
+    // 点图看大图落在右上半区会误触勾选（布局审查 L16）。列表行内仍用 44dp 标准。
+    touchSize: Dp = 44.dp,
     onToggle: () -> Unit,
 ) {
     val c = LocalBgColors.current
@@ -214,7 +219,7 @@ fun BgCheckBox(
     val shape = RoundedCornerShape(corner)
     Box(
         modifier
-            .size(44.dp)
+            .size(touchSize)
             // 无障碍（审查 32）：宣布为复选框 + 已勾选/未勾选 + 禁用态；
             // role 交给这里，pressable 传 null 避免 Button role 覆盖
             .semantics(mergeDescendants = true) {
@@ -486,7 +491,10 @@ fun BgGhostButton(
                 role = Role.Button,
                 onClick = onClick,
             )
-            .padding(horizontal = 15.dp, vertical = 8.dp),
+            // 横向 padding 15->10 + 允许折 2 行（布局审查 L7）：320dp/fontScale 1.3
+            // 下「粘贴并解析」等长文案单行省略会截掉关键动词；heightIn(min) 已在，
+            // 折行只把按钮撑高，内部只有 Text、无 fill 链，不会撑爆父容器。
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -494,7 +502,8 @@ fun BgGhostButton(
             fontFamily = FontFamily.SansSerif,
             fontSize = 12.5.sp,
             color = color,
-            maxLines = 1,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -525,6 +534,9 @@ fun BgWarn(
     Row(
         modifier
             .fillMaxWidth()
+            // 竖线随内容长高（布局审查 L23）：IntrinsicSize.Min 让 Row 高度由
+            // 右侧文字决定，竖线 fillMaxHeight 填满，不再固定 18/32/44dp 短一截。
+            .height(IntrinsicSize.Min)
             .then(
                 if (onAction != null) {
                     // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现
@@ -536,7 +548,7 @@ fun BgWarn(
         Box(
             Modifier
                 .width(2.dp)
-                .height(if (actionText != null) 44.dp else if (body.isBlank()) 18.dp else 32.dp)
+                .fillMaxHeight()
                 .background(if (critical) c.accent else c.hair)
         )
         Spacer(Modifier.width(12.dp))
@@ -587,6 +599,7 @@ fun BgMonoLabel(
     color: Color = LocalBgColors.current.ink3,
     size: Float = 10.5f,
     tracking: Float = 1.6f,
+    maxLines: Int = Int.MAX_VALUE,
 ) {
     Text(
         text = text,
@@ -596,6 +609,8 @@ fun BgMonoLabel(
         fontSize = size.coerceAtLeast(10.5f).sp,
         letterSpacing = tracking.sp,
         color = color,
+        maxLines = maxLines,
+        overflow = TextOverflow.Ellipsis,
     )
 }
 
@@ -640,13 +655,3 @@ fun BgSectionLabel(
    状态点
    ═══════════════════════════════════════════════════════ */
 
-/**
- * 下载状态指示点。
- *
- * 用颜色 + 文字双编码：不能只靠颜色（色弱用户分不清粉与青），
- * 所以调用处必须同时给文字（「下载中」「已完成」「失败」）。
- */
-@Composable
-fun BgStatusDot(color: Color, size: Dp = 5.dp) {
-    Box(Modifier.size(size).clip(RoundedCornerShape(50)).background(color))
-}
