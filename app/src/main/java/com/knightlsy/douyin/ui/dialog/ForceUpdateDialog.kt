@@ -100,9 +100,8 @@ data class UpdateLineUi(
 /**
  * 全屏更新页（不是小弹窗）。
  *
- * 形态由调用方判定驱动：[manual]（关于页手动）或 [canDefer]（非重大版本）
- * 是可选更新，给稍后再说 / 跳过此版本 / 稍后提醒；两者皆否是强制更新，
- * 无稍后/跳过/提醒，返回键与点外部都不关闭，只留重新检查与失败逃生口。
+ * 有更新即全屏强制提示，不可跳过：无稍后再说 / 跳过此版本 / 稍后提醒，
+ * 返回键与点外部都不关闭；只留立即更新、测速选线、重新检查与失败重试。
  *
  * 内容区可滚、操作区固定底部：更新日志再长，按钮始终可见。
  */
@@ -115,25 +114,14 @@ fun ForceUpdateDialog(
     isChecking: Boolean = false,
     stage: UpdateStage = UpdateStage.Idle,
     selectedLine: String? = null,
-    passAllowed: Boolean = false,
-    passRemainingMinutes: Long = 0L,
-    onPass: () -> Unit = {},
     /** 安装包字节数，0 表示服务端没给，界面就不显示大小。 */
     sizeBytes: Long = 0L,
     /** 发布日期（yyyy-MM-dd），为空就不显示。 */
     packagedAt: String = "",
     /** 更新内容合并了几个版本，>1 时标注。 */
     notesVersionCount: Int = 1,
-    /** 关于页手动触发：可选更新，可关闭。 */
-    manual: Boolean = false,
-    /** 非重大版本：可选更新，可稍后提醒 / 跳过此版本。 */
-    canDefer: Boolean = false,
-    onLater: () -> Unit = {},
-    onSkipVersion: () -> Unit = {},
     /** 测速/下载阶段取消：停下载回 Idle，页面不关。 */
     onCancelDownload: () -> Unit = {},
-    /** 可选更新「稍后再说」关闭（进行中的下载由调用方一并取消）。强制形态不调用。 */
-    onDismiss: () -> Unit = {},
     /** 三条线路测速结果，空 = 还没测完。 */
     lines: List<UpdateLineUi> = emptyList(),
     probingLines: Boolean = false,
@@ -147,7 +135,6 @@ fun ForceUpdateDialog(
     onContinueInstall: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
-    val optional = manual || canDefer
     val busy = stage is UpdateStage.Probing ||
         stage is UpdateStage.Downloading ||
         stage is UpdateStage.Verifying ||
@@ -167,10 +154,10 @@ fun ForceUpdateDialog(
     }
 
     Dialog(
-        onDismissRequest = { if (optional) onDismiss() },
+        onDismissRequest = {},
         properties = DialogProperties(
-            dismissOnBackPress = optional,
-            dismissOnClickOutside = optional,
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
             usePlatformDefaultWidth = false,
         ),
     ) {
@@ -241,7 +228,7 @@ fun ForceUpdateDialog(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = if (optional) "发现新版本" else "必须更新",
+                                text = "发现新版本",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 1.6.sp,
@@ -598,35 +585,7 @@ fun ForceUpdateDialog(
                         )
                     }
 
-                    if (optional) {
-                        Spacer(Modifier.height(10.dp))
-                        BgGhostButton(
-                            text = if (busy) "取消并关闭" else "稍后再说",
-                            onClick = onDismiss,
-                            modifier = Modifier.fillMaxWidth(),
-                            height = 50.dp,
-                        )
-                        if (!busy && !needsPermission) {
-                            Spacer(Modifier.height(10.dp))
-                            Row(Modifier.fillMaxWidth()) {
-                                BgGhostButton(
-                                    text = "跳过此版本",
-                                    onClick = onSkipVersion,
-                                    modifier = Modifier.weight(1f),
-                                    height = 50.dp,
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                BgGhostButton(
-                                    text = "稍后提醒",
-                                    onClick = onLater,
-                                    modifier = Modifier.weight(1f),
-                                    height = 50.dp,
-                                )
-                            }
-                        }
-                    }
-
-                    // 重新检查：强制形态的逃生口（不是跳过，查到更新仍停在此页）
+                    // 重新检查：失败逃生口（不是跳过，查到更新仍停在此页；已是最新才关闭）
                     Box(
                         Modifier
                             .fillMaxWidth()
@@ -650,24 +609,6 @@ fun ForceUpdateDialog(
                         )
                     }
 
-                    // 逃生口：连续失败达阈值后出现。可选形态本来就能关，不需要它。
-                    if (passAllowed && !optional) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 44.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .pressable(onClick = onPass),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "暂时继续使用（剩 ${passRemainingMinutes / 60} 小时）",
-                                fontSize = 13.sp,
-                                color = cs.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
                     }
                 }
             }

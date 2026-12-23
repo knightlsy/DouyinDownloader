@@ -405,7 +405,8 @@ class UpdateChecker(private val context: Context) {
      * GitHub 直连失败退镜像；都失败返回空，界面只显示当前版本行。
      * 正文切分/清理复用 [ReleaseNotes] 同一套规则。
      */
-    suspend fun fetchChangelog(limit: Int = 6): List<ChangelogVersion> =
+    /** 关于页更新日志只显示最近 3 个版本（含最新版）。 */
+    suspend fun fetchChangelog(limit: Int = 3): List<ChangelogVersion> =
         withContext(Dispatchers.IO) {
             for (apiUrl in listOf(GITHUB_RELEASES_API, MIRROR_RELEASES_API)) {
                 try {

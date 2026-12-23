@@ -20,7 +20,6 @@ import androidx.lifecycle.LifecycleOwner
 import com.knightlsy.douyin.BuildConfig
 import com.knightlsy.douyin.data.ApkUpdater
 import com.knightlsy.douyin.data.DailyUpdateGate
-import com.knightlsy.douyin.data.ForceUpdateGuard
 import com.knightlsy.douyin.data.UpdateChecker
 import com.knightlsy.douyin.data.UpdateResult
 import com.knightlsy.douyin.ui.dialog.ForceUpdateDialog
@@ -62,10 +61,6 @@ fun ForceUpdateFlow(context: Context) {
     var downloadId by remember { mutableStateOf<Long?>(null) }
     // 本次会话里已经失败的线路，重试时排除，避免死循环选中同一条坏线
     var failedEndpoints by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var passRemaining by remember { mutableStateOf(0L) }
-    // 本次弹窗是否用户在关于页手动触发：手动可关闭/取消，且失败不计入
-    // 逃生口次数（否则手动路径反复失败能刷出放行，给强制路径开后门）。
-    var manualUpdate by remember { mutableStateOf(false) }
     // 测速选线 / 现成包校验的协程句柄，取消下载时要能停掉它。
     var updateJob by remember { mutableStateOf<Job?>(null) }
     // 更新页下载线路行：三条线路测速结果 + 手动选中的线路（null = 自动）。
@@ -114,27 +109,6 @@ fun ForceUpdateFlow(context: Context) {
     // SHA256 要读几十兆，没必要重算。
     var verifiedFile by remember { mutableStateOf<File?>(null) }
 
-    /**
-     * 记录一次更新失败，并立刻回读逃生口状态。
-     *
-     * 原来各失败路径只调 recordFailure 就不管了，passRemaining 只在收到
-     * 更新结果时赋值一次 —— 连失败 3 次放行窗口已经开了，弹窗里
-     * 「暂时继续使用」却永远不出现，只能杀进程重进。每次记录后回读：
-     * 第 1、2 次 isPassed 仍为 false，按钮不露；第 3 次窗口打开，
-     * passRemaining 变正数，按钮当场出现。
-     *
-     * 手动路径不计数：用户本来就能关闭弹窗，失败不该攒放行次数。
-     */
-    fun recordFailure(version: String) {
-        if (manualUpdate) return
-        ForceUpdateGuard.recordFailure(context, version)
-        passRemaining = if (ForceUpdateGuard.isPassed(context, version)) {
-            ForceUpdateGuard.remainingMinutes(context)
-        } else {
-            0L
-        }
-    }
-
     /** 线路失败：记入排除集、线路行标不可用、手动选中失效时回自动。 */
     fun markLineFailed(url: String?) {
         if (url.isNullOrBlank()) return
@@ -165,13 +139,12 @@ fun ForceUpdateFlow(context: Context) {
         }
     }
 
-    /** 选定线路后入队下载。建任务失败必须计入逃生口失败次数。 */
+    /** 选定线路后入队下载。 */
     fun beginDownload(url: String, label: String, version: String) {
         selectedUrl = url
         selectedLine = label
         val id = apkUpdater.startDownload(url, version)
         if (id == null) {
-            recordFailure(version)
             markLineFailed(url)
             stage = UpdateStage.Failed("无法创建下载任务")
         } else {
@@ -345,7 +318,6 @@ fun ForceUpdateFlow(context: Context) {
         DailyUpdateGate.pending.collect { result ->
             if (result == null) return@collect
             updateResult = result
-            manualUpdate = result.manual
             // 新一轮更新从干净状态开始，避免上一轮的失败态/线路残留串进来。
             stage = UpdateStage.Idle
             downloadId = null
@@ -354,25 +326,9 @@ fun ForceUpdateFlow(context: Context) {
             failedEndpoints = emptySet()
             lineProbes = emptyList()
             selectedLineUrl = null
-            if (result.manual) {
-                // 关于页手动触发：用户自己点进来的，弹窗可关闭/取消，
-                // 也不受逃生口放行窗口影响（他明确想装就让他装）。
-                passRemaining = 0L
-                showDialog = true
-            } else {
-                // 更新弹窗：重大版本强制挡住；非重大版本给稍后/跳过（条目 17）。
-                //
-                // 例外是逃生口：连续 3 次更新失败后放行 24 小时。
-                // 否则更新链路本身坏掉（服务端异常 / 镜像全被劫持 /
-                // DownloadManager 在这台机器上不工作）时，用户会被永久锁住 ——
-                // 旧版进不去，新版装不上，没有任何退出路径。
-                val passed = ForceUpdateGuard.isPassed(context, result.version)
-                passRemaining = if (passed) ForceUpdateGuard.remainingMinutes(context) else 0L
-                showDialog = !passed
-                if (passed) {
-                    AppToast.show("已暂时放行 ${passRemaining / 60} 小时", long = true)
-                }
-            }
+            // 有更新即全屏强制提示，不可跳过：启动/手动一致，
+            // 历史稍后/跳过/放行记录一律不生效。
+            showDialog = true
             if (showDialog) startLineProbe(result)
             DailyUpdateGate.consume()
         }
@@ -394,10 +350,7 @@ fun ForceUpdateFlow(context: Context) {
         var lastBytes = -1L
         var stalledMs = 0L
 
-        // countAsFailure=false 用于「装不上不是系统的错」的场景
-        // （比如用户没授「未知来源」权限），那种不该消耗逃生口的次数。
-        fun fail(message: String, countAsFailure: Boolean = true) {
-            if (countAsFailure) recordFailure(version)
+        fun fail(message: String) {
             stage = UpdateStage.Failed(message)
         }
 
@@ -428,8 +381,7 @@ fun ForceUpdateFlow(context: Context) {
                         }
                     )
                     if (stalledMs >= STALL_LIMIT_MS) {
-                        recordFailure(version)
-                        if (fallbackUrl.isNotBlank()) apkUpdater.openInBrowser(fallbackUrl)
+                                    if (fallbackUrl.isNotBlank()) apkUpdater.openInBrowser(fallbackUrl)
                         stage = UpdateStage.FallbackToBrowser(
                             "下载无进展，已用浏览器打开。本次未做完整性校验。"
                         )
@@ -442,8 +394,7 @@ fun ForceUpdateFlow(context: Context) {
                     if (!ok) {
                         // 这条线路给的包校验不过：排除它，下次换一条
                         markLineFailed(selectedUrl)
-                        recordFailure(version)
-                    }
+                                }
                     break
                 }
 
@@ -525,44 +476,10 @@ fun ForceUpdateFlow(context: Context) {
             stage = stage,
             selectedLine = selectedLine,
             isChecking = isRechecking,
-            passAllowed = passRemaining > 0L,
-            passRemainingMinutes = passRemaining,
-            onPass = { closeUpdatePage() },
             sizeBytes = result.size,
             packagedAt = result.packagedAt,
             notesVersionCount = result.notesVersionCount,
-            manual = manualUpdate,
-            canDefer = !manualUpdate && !ForceUpdateGuard.isMajorUpdate(
-                BuildConfig.VERSION_NAME, result.version,
-            ),
-            // 稍后提醒：24 小时内不再弹（既有 defer 键，语义不变）
-            onLater = {
-                ForceUpdateGuard.defer(context, result.version)
-                closeUpdatePage()
-                AppToast.show("明天再提醒")
-            },
-            // 跳过此版本：这个版本不再弹（既有 skipped 键，语义不变）
-            onSkipVersion = {
-                ForceUpdateGuard.skipVersion(context, result.version)
-                closeUpdatePage()
-                AppToast.show("已跳过此版本")
-            },
             onCancelDownload = { cancelActiveDownload() },
-            onDismiss = {
-                // 可选更新「稍后再说」：只关页面，不写延后/跳过记录。
-                // 关闭时一并取消进行中的下载/校验，避免关掉后安装器
-                // 突然自己弹出来；已下载的包留着，下次更新可复用。
-                // 强制形态不开放关闭，不会走到这里。
-                val optional = manualUpdate ||
-                    !ForceUpdateGuard.isMajorUpdate(
-                        BuildConfig.VERSION_NAME, result.version,
-                    )
-                if (optional) {
-                    pendingInstall = null
-                    cancelActiveDownload()
-                    closeUpdatePage()
-                }
-            },
             lines = lineProbes.map {
                 UpdateLineUi(it.name, it.detail, it.url, it.latencyMs, it.speedKbps)
             },
@@ -584,8 +501,7 @@ fun ForceUpdateFlow(context: Context) {
                         when {
                             again.checkFailed -> AppToast.show("检查失败，请检查网络后重试")
                             again.hasUpdate -> {
-                                // 保留 manual 标记：手动进来的重查后仍可关闭
-                                val refreshed = again.copy(manual = manualUpdate)
+                                val refreshed = again
                                 updateResult = refreshed
                                 stage = UpdateStage.Idle
                                 downloadId = null
