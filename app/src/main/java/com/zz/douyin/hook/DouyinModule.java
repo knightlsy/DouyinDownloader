@@ -45,12 +45,12 @@ public final class DouyinModule extends XposedModule {
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
-        log(Log.INFO, TAG, "module 1.7.7 loaded in " + param.getProcessName()
+        log(Log.INFO, TAG, "module " + moduleVersion() + " loaded in " + param.getProcessName()
                 + ", framework=" + getFrameworkName()
                 + ", api=" + getApiVersion());
         // 这一条要进统一日志：它是「模块真的被框架加载了」的唯一证据。
         // onModuleLoaded 阶段还没有 Context，HookLog 会先攒着，等第一次 onResume 补发。
-        HookLog.i(TAG, "模块已加载 进程=" + param.getProcessName()
+        HookLog.i(TAG, "模块已加载 版本=" + moduleVersion() + " 进程=" + param.getProcessName()
                 + " framework=" + getFrameworkName()
                 + " api=" + getApiVersion());
     }
@@ -89,24 +89,26 @@ public final class DouyinModule extends XposedModule {
         if (!com.zz.douyin.FilterPreferences.readModuleEnabled(modulePrefs)) {
             log(Log.INFO, TAG, "模块开关关闭，跳过全部 hook");
             HookLog.w(TAG, "模块总开关是关的，一个 hook 都没装（改了要重启抖音才生效）");
+            com.zz.douyin.HookHealth.record("抖音增强总开关", false, "已关闭，入口未装载");
+            com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
             return;
         }
 
-        installSubsystem("activity lifecycle", this::hookActivityLifecycle);
-        installSubsystem("activity touch", this::hookActivityTouch);
-        installSubsystem("feed double tap guard",
+        installSubsystem("页面生命周期", "activity lifecycle", this::hookActivityLifecycle);
+        installSubsystem("触摸处理", "activity touch", this::hookActivityTouch);
+        installSubsystem("双击防误触", "feed double tap guard",
                 () -> DoubleTapGuard.installFeedInterceptor(this, param.getClassLoader()));
-        installSubsystem("native double tap guard",
+        installSubsystem("双击防误触(系统)", "native double tap guard",
                 () -> DoubleTapGuard.installPlatformListeners(this));
-        installSubsystem("hidden control touch",
+        installSubsystem("沉浸触摸守卫", "hidden control touch",
                 () -> ImmersiveTouchGuard.install(this, param.getClassLoader()));
-        installSubsystem("instrumentation lifecycle", this::hookInstrumentationLifecycle);
+        installSubsystem("页面生命周期(2)", "instrumentation lifecycle", this::hookInstrumentationLifecycle);
         installSubsystem(
-                "Douyin activity lifecycle",
+                "抖音页面跟踪", "Douyin activity lifecycle",
                 () -> hookDouyinActivityLifecycle(param.getClassLoader())
         );
         installSubsystem(
-                "feed content tracker",
+                "内容识别/过滤", "feed content tracker",
                 () -> {
                     SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
@@ -120,11 +122,11 @@ public final class DouyinModule extends XposedModule {
                 }
         );
         installSubsystem(
-                "player tracker",
+                "播放状态跟踪", "player tracker",
                 () -> PlayerHooks.install(this, param.getClassLoader())
         );
         installSubsystem(
-                "video quality guard",
+                "画质锁定", "video quality guard",
                 () -> {
                     SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
@@ -133,7 +135,7 @@ public final class DouyinModule extends XposedModule {
                 }
         );
         installSubsystem(
-                "flux component removal",
+                "播放页精简组件", "flux component removal",
                 () -> {
                     SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
@@ -142,7 +144,7 @@ public final class DouyinModule extends XposedModule {
                 }
         );
         installSubsystem(
-                "comment media download",
+                "评论媒体下载", "comment media download",
                 () -> {
                     SharedPreferences preferences = safeRemotePrefs(
                             com.zz.douyin.FilterPreferences.NAME
@@ -155,7 +157,7 @@ public final class DouyinModule extends XposedModule {
          * 实现在 FeedLongPressPanelEntry 里。找不到宿主类时只记日志，不影响其它子系统。
          */
         installSubsystem(
-                "feed long press panel",
+                "长按下载入口", "feed long press panel",
                 () -> FeedLongPressPanelEntry.install(this, param.getClassLoader())
         );
         /*
@@ -167,23 +169,76 @@ public final class DouyinModule extends XposedModule {
          * 注意 onPackageReady 已经用 isFirstPackage() 过滤过主进程，这里不用再判一次。
          */
         installSubsystem(
-                "spark renew",
+                "续火花", "spark renew",
                 () -> {
                     // 只传 module：远程偏好在 onPackageReady 阶段可能是 null，
                     // 交给 SparkRunner 在真正要用的时候现取
                     SparkRunner.install(this, param.getClassLoader());
                 }
         );
+        // 评论/分享入口装在 comment media download 内部，单独记健康状态，
+        // 否则它们内部 catch 后 return，外层永远报成功（审查条目 9）。
+        com.zz.douyin.HookHealth.record("评论长按入口",
+                CommentItemEntry.isInstalled(), CommentItemEntry.installFailure());
+        com.zz.douyin.HookHealth.record("分享面板下载入口",
+                ShareFunctionEntry.isInstalled(), ShareFunctionEntry.installFailure());
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
         HookLog.i(TAG, "全部 hook 装载流程结束");
+        com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
     }
 
-    private void installSubsystem(String name, HookInstaller installer) {
+    /** 内部吞异常的子系统的真实失败原因；null 表示确实装上了。 */
+    private static String subsystemFailure(String name) {
+        switch (name) {
+            case "feed long press panel":
+                return FeedLongPressPanelEntry.isInstalled()
+                        ? null : FeedLongPressPanelEntry.installFailure();
+            case "comment media download":
+                return CommentHook.isAvailable() ? null : CommentHook.unavailableReason();
+            default:
+                return null;
+        }
+    }
+
+    /** 真实模块版本（此前写死 1.7.7，反馈时定位不了版本）。 */
+    static String moduleVersion() {
+        return com.knightlsy.douyin.BuildConfig.VERSION_NAME
+                + " (" + com.knightlsy.douyin.BuildConfig.VERSION_CODE + ")";
+    }
+
+    /** 宿主抖音版本；拿不到 Context 时返回 "?"，首个 Activity 恢复时再补发。 */
+    private static String hostVersion() {
+        android.content.Context context = currentContext();
+        if (context == null) {
+            return "?";
+        }
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager()
+                    .getPackageInfo(TARGET_PACKAGE, 0);
+            long code = android.os.Build.VERSION.SDK_INT >= 28
+                    ? info.getLongVersionCode() : info.versionCode;
+            return info.versionName + " (" + code + ")";
+        } catch (Throwable error) {
+            return "?";
+        }
+    }
+
+    private void installSubsystem(String display, String name, HookInstaller installer) {
         try {
             installer.install();
+            // 内部 catch 后 return 的子系统在这里复核真实状态，不再假报成功
+            String failure = subsystemFailure(name);
+            if (failure != null) {
+                log(Log.WARN, TAG, "hook subsystem degraded: " + name + " - " + failure);
+                HookLog.w(TAG, "子系统装载失败: " + display + " ← " + failure);
+                com.zz.douyin.HookHealth.record(display, false, failure);
+                return;
+            }
             log(Log.INFO, TAG, "hook subsystem installed: " + name);
-            HookLog.i(TAG, "子系统装载成功: " + name);
+            HookLog.i(TAG, "子系统装载成功: " + display);
+            com.zz.douyin.HookHealth.record(display, true, null);
         } catch (Throwable error) {
+            com.zz.douyin.HookHealth.record(display, false, String.valueOf(error));
             log(Log.ERROR, TAG, "hook subsystem failed: " + name, error);
             /* 失败原因必须进统一日志，不能只进 logcat。
              *
@@ -304,6 +359,12 @@ public final class DouyinModule extends XposedModule {
                         resumedLogged = true;
                         HookLog.i(TAG, "首个 Activity 恢复: "
                                 + activity.getClass().getName() + "（此前暂存的启动日志已补发）");
+                        // onPackageReady 时多半没有 Context，健康状态广播发不出去、
+                        // 宿主版本也读不到；这里拿到真 Context 后补发一次。
+                        HookLog.i(TAG, "宿主抖音版本=" + hostVersion()
+                                + " 模块版本=" + moduleVersion());
+                        isolate("hook health publish", () -> com.zz.douyin.HookHealth.publish(
+                                activity.getApplicationContext(), hostVersion(), moduleVersion()));
                     }
                     isolate("activity resumed", () -> ImmersiveUi.onActivityResumed(activity));
                     /* 续火花借这条 hook 触发，不自己再 hook 一遍 onResume ——

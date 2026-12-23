@@ -5,7 +5,6 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -37,6 +36,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.BuildConfig
@@ -232,7 +233,7 @@ fun AboutScreen() {
                 "支持图集批量下载",
                 "自动解析短链接",
                 "多线程并发下载",
-                "断点续传与自动重试",
+                "视频断点续传（可暂停）与自动重试",
                 "实时下载进度通知",
                 "下载历史记录管理",
                 "抖音增强模块（抖音内长按/分享面板下载）",
@@ -468,7 +469,6 @@ private fun KVRow(label: String, value: String) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
             text = label,
@@ -476,12 +476,17 @@ private fun KVRow(label: String, value: String) {
             fontSize = 10.5.sp,
             letterSpacing = 0.6.sp,
             color = c.ink3,
+            maxLines = 1,
         )
+        // 值 weight+右对齐（布局审查 L21）：长 URL 折行第二行贴右缘，
+        // 不再贴标签侧参差
         Text(
             text = value,
             fontSize = 12.5.sp,
             color = c.ink,
-            modifier = Modifier.padding(start = 16.dp),
+            textAlign = TextAlign.End,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(start = 16.dp),
         )
     }
     BgHair()

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.data.HistoryRepository
+import com.knightlsy.douyin.data.LogStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +44,14 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     private val _isSelectMode = MutableStateFlow(false)
     val isSelectMode: StateFlow<Boolean> = _isSelectMode.asStateFlow()
 
+    /**
+     * 加载/删除失败的人话提示，null = 无错误。各操作 catch 统一写入
+     * （同时记 LogStore），界面在列表上方展示一行；下一次操作开始时清掉，
+     * 不留过期错误。首屏加载失败另有 [_loadError] 错误态+重试。
+     */
+    private val _error = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = _error.asStateFlow()
+
     /** 首屏加载中（区分「加载中」和「真空历史」，避免首帧假空态）。 */
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
@@ -77,6 +86,18 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     private val _isSelectingAll = MutableStateFlow(false)
     val isSelectingAll: StateFlow<Boolean> = _isSelectingAll.asStateFlow()
 
+    /** 加载失败的人话提示（条目 19：以前 IO 异常直接闪退/静默）。null = 无错误。 */
+    private val _loadError = MutableStateFlow<String?>(null)
+    val loadError: StateFlow<String?> = _loadError.asStateFlow()
+
+    /** 一次性结果提示（删除成功/失败等），UI 弹 Toast 后调 clearMessage。 */
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+
+    fun clearMessage() {
+        _message.value = null
+    }
+
     /** 是否已成功加载过一次：之后进页面静默刷新，不再整页转圈。 */
     private var hasLoadedOnce: Boolean = false
     private var nextOffset: Int = 0
@@ -90,6 +111,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
      * 不整页转圈、不丢滚动位置、搜索/过滤状态保留。
      */
     fun loadHistory() {
+        _error.value = null
         loadJob?.cancel()
         loadingMore = false
         val query = _query.value
@@ -111,8 +133,17 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 _totalFiltered.value = if (page.hasMore) null else page.items.size
                 nextOffset = limit
                 hasLoadedOnce = true
+                _loadError.value = null
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                // 加载失败给错误态+重试入口，不闪退也不假装空历史；同时记日志+error 行
+                LogStore.w("history", "历史操作失败: ${e.message}")
+                _error.value = "历史读取失败，请稍后重试"
+                _loadError.value = "历史加载失败，点重试再试一次"
+                if (_items.value.isNotEmpty()) {
+                    _message.value = "历史刷新失败，显示的是上次的内容"
+                }
             } finally {
                 if (showLoading) _isLoading.value = false
             }
@@ -122,6 +153,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     /** 搜索词/类型变化：从第一页按新条件查（不失效模块缓存，翻页共用）。 */
     fun setFilter(newQuery: String, newType: ContentType?) {
         if (newQuery == _query.value && newType == _typeFilter.value) return
+        _error.value = null
         _query.value = newQuery
         _typeFilter.value = newType
         // 过滤变了，旧的全选结果/收集任务全部作废
@@ -144,8 +176,14 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 nextOffset = PAGE_SIZE
                 // 若首屏加载被这次过滤取消，isLoading 还挂着 true，这里一并撤掉
                 _isLoading.value = false
+                _loadError.value = null
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                LogStore.w("history", "历史操作失败: ${e.message}")
+                _error.value = "历史读取失败，请稍后重试"
+                _isLoading.value = false
+                _loadError.value = "历史加载失败，点重试再试一次"
             }
         }
     }
@@ -153,6 +191,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     /** 滚动接近底部时取下一页，追加到现有列表（按 id 去重防错位重复）。 */
     fun loadMore() {
         if (loadingMore || !_hasMore.value || _isLoading.value) return
+        _error.value = null
         loadingMore = true
         val offset = nextOffset
         val query = _query.value
@@ -175,6 +214,10 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                LogStore.w("history", "历史操作失败: ${e.message}")
+                _error.value = "加载更多失败，稍后再试"
+                _message.value = "加载更多失败，稍后再试"
             } finally {
                 loadingMore = false
             }
@@ -216,6 +259,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
             _allSelected.value = false
             return
         }
+        _error.value = null
         val query = _query.value
         val type = _typeFilter.value
         _isSelectingAll.value = true
@@ -242,45 +286,112 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 _allSelected.value = true
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                LogStore.w("history", "历史操作失败: ${e.message}")
+                _error.value = "全选失败，稍后再试"
+                _message.value = "全选失败，稍后再试"
             } finally {
                 _isSelectingAll.value = false
             }
         }
     }
 
-    fun deleteSelected() {
+    /**
+     * 删除选中记录。界面先乐观移除，IO 结果回来才算数（条目 19）：
+     * 成功才提示已删除；失败回滚列表/选中/总数并提示，不再先报成功。
+     * [deleteFiles] 为 true 时同时删本地文件（条目 29，默认不删由 UI 保证）。
+     */
+    fun deleteSelected(deleteFiles: Boolean = false) {
         val ids = _selectedIds.value
         if (ids.isEmpty()) return
-        // 先原地移除 + 退出选择模式，界面立刻是删除后的样子；
-        // 不等 IO 删完再整页重载（旧行为：停在选择模式、列表回顶部）。
-        val loadedCount = _items.value.size
-        _items.value = _items.value.filter { it.id !in ids }
-        _totalFiltered.value = _totalFiltered.value?.let { (it - ids.size).coerceAtLeast(0) }
+        _error.value = null
+        // 删除前取消在途加载，避免旧页结果把删掉的记录带回来
+        loadJob?.cancel()
+        selectAllJob?.cancel()
+        _isSelectingAll.value = false
+        val snapshotItems = _items.value
+        val snapshotTotal = _totalFiltered.value
+        val loadedCount = snapshotItems.size
+        _items.value = snapshotItems.filter { it.id !in ids }
+        _totalFiltered.value = snapshotTotal?.let { (it - ids.size).coerceAtLeast(0) }
         exitSelectMode()
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { repository.delete(ids) }
+                val result = withContext(Dispatchers.IO) {
+                    repository.delete(ids, deleteFiles)
+                }
+                _message.value = buildString {
+                    append("已删除 ${result.records} 条记录")
+                    if (deleteFiles) {
+                        append("，文件删掉 ${result.filesDeleted} 个")
+                        if (result.filesFailed > 0) {
+                            append("，${result.filesFailed} 个文件没删掉（可能已被删除或无权删除）")
+                        }
+                    }
+                }
                 // 按删除前已加载的条数重新取一页补齐（后面的记录顶上来），
-                // 不置加载态，滚动位置尽量保留。
-                refreshKeepingCount(loadedCount)
+                // 不置加载态，滚动位置尽量保留。补齐失败不回滚——记录已经真删了。
+                try {
+                    refreshKeepingCount(loadedCount)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LogStore.w("history", "删除后刷新失败: ${e.message}")
+                    _error.value = "历史刷新失败，点重试再试一次"
+                    _loadError.value = "历史刷新失败，点重试再试一次"
+                }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                LogStore.w("history", "历史操作失败: ${e.message}")
+                // 回滚：记录还在，界面恢复删除前的样子并明说失败
+                _items.value = snapshotItems
+                _totalFiltered.value = snapshotTotal
+                _error.value = "删除失败，记录还在，稍后再试"
+                _message.value = "删除失败，记录还在，稍后再试"
             }
         }
     }
 
-    fun clearAll() {
+    /** 清空全部记录，语义同 [deleteSelected]（IO 结果为准、失败回滚）。 */
+    fun clearAll(deleteFiles: Boolean = false) {
+        _error.value = null
+        loadJob?.cancel()
+        selectAllJob?.cancel()
+        _isSelectingAll.value = false
+        val snapshotItems = _items.value
+        val snapshotHasAny = _hasAny.value
+        val snapshotHasMore = _hasMore.value
+        val snapshotTotal = _totalFiltered.value
         exitSelectMode()
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { repository.clear() }
+                val result = withContext(Dispatchers.IO) { repository.clear(deleteFiles) }
                 _items.value = emptyList()
                 _hasMore.value = false
                 _hasAny.value = false
                 _totalFiltered.value = 0
                 nextOffset = PAGE_SIZE
+                _message.value = buildString {
+                    append("已清空 ${result.records} 条记录")
+                    if (deleteFiles) {
+                        append("，文件删掉 ${result.filesDeleted} 个")
+                        if (result.filesFailed > 0) {
+                            append("，${result.filesFailed} 个文件没删掉（可能已被删除或无权删除）")
+                        }
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                LogStore.w("history", "历史操作失败: ${e.message}")
+                // 回滚：记录还在，界面恢复清空前的样子并明说失败
+                _items.value = snapshotItems
+                _hasAny.value = snapshotHasAny
+                _hasMore.value = snapshotHasMore
+                _totalFiltered.value = snapshotTotal
+                _error.value = "清空失败，记录还在，稍后再试"
+                _message.value = "清空失败，记录还在，稍后再试"
             }
         }
     }

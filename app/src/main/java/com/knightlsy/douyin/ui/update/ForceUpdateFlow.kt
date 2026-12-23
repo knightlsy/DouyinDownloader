@@ -89,9 +89,9 @@ fun ForceUpdateFlow(context: Context) {
                     stage = UpdateStage.Failed(
                         r.exceptionOrNull()?.message ?: "无法打开安装器"
                     )
-                } else {
-                    ForceUpdateGuard.recordSuccess(context)
                 }
+                // 拉起安装器 ≠ 装成功：用户可能在安装器里取消。
+                // 失败计数/放行窗口等确认升级后（下次启动对账）再清。
             } else {
                 // 用户没给权限：停在 NeedsPermission，再点按钮还能再跳一次授权
                 stage = UpdateStage.NeedsPermission(f)
@@ -222,7 +222,8 @@ fun ForceUpdateFlow(context: Context) {
             r.isFailure -> stage = UpdateStage.Failed(
                 err?.message ?: "无法打开安装器"
             )
-            else -> ForceUpdateGuard.recordSuccess(context)
+            // 同上：安装器拉起成功不清计数，确认升级后对账清零
+            else -> Unit
         }
     }
 
@@ -282,8 +283,7 @@ fun ForceUpdateFlow(context: Context) {
                 passRemaining = 0L
                 showDialog = true
             } else {
-                // 强制更新：检测到新版本就挡住整个应用，不更新不能使用。
-                // 不提供「稍后」入口 —— 有它就等于可选更新。
+                // 更新弹窗：重大版本强制挡住；非重大版本给稍后/跳过（条目 17）。
                 //
                 // 例外是逃生口：连续 3 次更新失败后放行 24 小时。
                 // 否则更新链路本身坏掉（服务端异常 / 镜像全被劫持 /
@@ -449,6 +449,23 @@ fun ForceUpdateFlow(context: Context) {
             sizeBytes = result.size,
             packagedAt = result.packagedAt,
             manual = manualUpdate,
+            canDefer = !manualUpdate && !ForceUpdateGuard.isMajorUpdate(
+                BuildConfig.VERSION_NAME, result.version,
+            ),
+            onLater = {
+                ForceUpdateGuard.defer(context, result.version)
+                showDialog = false
+                Toast.makeText(context, "已延后，明天再提醒更新", Toast.LENGTH_SHORT).show()
+            },
+            onSkipVersion = {
+                ForceUpdateGuard.skipVersion(context, result.version)
+                showDialog = false
+                Toast.makeText(
+                    context,
+                    "已跳过 v${result.version}，下个版本发布时会再提醒",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            },
             onCancelDownload = { cancelActiveDownload() },
             onDismiss = {
                 // 只有手动路径会走到这里（强制路径弹窗不开放关闭）。
