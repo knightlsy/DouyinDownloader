@@ -15,6 +15,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,8 +34,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,6 +70,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.SubcomposeAsyncImage
@@ -903,6 +911,7 @@ private fun DuplicateBanner(onOpen: () -> Unit) {
  * 由用户主动关闭。诊断只在点「复制诊断」时进剪贴板，
  * 不静默覆盖用户刚复制的分享链接。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ErrorBanner(
     error: MainError,
@@ -941,10 +950,11 @@ private fun ErrorBanner(
             lineHeight = 18.sp,
             color = c.ink2,
         )
-        Row(
+        // 窄屏/大字体下 4 个按钮一行放不下会溢出裁切，FlowRow 自动折行右对齐
+        FlowRow(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             if (!error.diagnostic.isNullOrBlank()) {
                 TextButton(onClick = {
@@ -1044,6 +1054,10 @@ private fun InterruptedNoticeBanner(
 /**
  * 保存画质底部面板（样机 sheet）：遮罩 + 底部玻璃面板，
  * 选项依次浮现（staggered delay），选中行灰底 + 黑勾圈。
+ *
+ * 走 Dialog 全屏窗口（同 ForceUpdateDialog 先例，LocalBgColors 在
+ * Dialog 内可用）：页内浮层会被 DockClearance 切断遮罩、底栏露在
+ * 遮罩外可点且面板悬空；Dialog 遮罩盖满全屏含底栏，面板贴底。
  */
 @Composable
 private fun QualitySheet(
@@ -1054,18 +1068,21 @@ private fun QualitySheet(
 ) {
     val c = LocalBgColors.current
     val reduced = rememberReducedMotion()
-    // 子项入场开关：外层 AnimatedVisibility 首帧 visible=true 时
-    // 内层不会播 enter，延迟一帧置 true 才有依次浮现。
+    // 子项入场开关：Dialog 首帧 itemsShown=false，LaunchedEffect 延迟
+    // 一帧置 true，选项才有依次浮现而不是整块硬切。
     var itemsShown by remember { mutableStateOf(false) }
     LaunchedEffect(visible) {
         itemsShown = visible
     }
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(BgMotion.ENTER_MS)),
-        exit = fadeOut(tween(BgMotion.EXIT_MS)),
+    if (!visible) return
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxSize()
                 .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.38f))
@@ -1077,10 +1094,16 @@ private fun QualitySheet(
                     .widthIn(max = 640.dp)
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp)
+                    // 贴底：底距 10dp + 导航栏 inset（decorFitsSystemWindows=false
+                    // 后 Dialog 画到导航栏下，不补 inset 面板会压住手势条）
+                    .navigationBarsPadding()
                     .padding(bottom = 10.dp)
+                    // 横屏/大字体限高 72% 屏高 + 内部滚动，顶部不被裁（样机 .sheet max-height:72%）
+                    .heightIn(max = maxHeight * 0.72f)
                     .bgGlassSurface(BgRadius.r4, BgGlassTier.STRUCTURAL)
                     .background(c.surface.copy(alpha = 0.92f), RoundedCornerShape(BgRadius.r4))
                     .pressable(onClick = {}, pressedScale = 1f)
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 10.dp, vertical = 12.dp),
             ) {
                 Box(

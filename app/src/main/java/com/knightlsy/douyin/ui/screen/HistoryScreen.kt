@@ -13,7 +13,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -23,6 +22,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -31,13 +31,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -82,8 +85,11 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.SubcomposeAsyncImage
@@ -98,6 +104,7 @@ import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.screen.components.ImageViewerDialog
 import com.knightlsy.douyin.ui.screen.components.VideoPlayerDialog
 import com.knightlsy.douyin.ui.theme.BgMotion
+import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
@@ -110,8 +117,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** 唯一彩色：绿状态点/来源标记（共享主题规格）。其余颜色只走 colorScheme 语义色。 */
-private val StatusGreen = Color(0xFF22B573)
+/** 语义色走 LocalBgColors token（danger/success/ink3 随明暗主题调档），其余走 colorScheme。 */
 
 /**
  * 历史（新 UI 样机）：大标题 + 总数、液态玻璃搜索胶囊、类型 chips + 选择、
@@ -129,6 +135,7 @@ fun HistoryScreen(
     onGoParse: (() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val c = LocalBgColors.current
     val context = LocalContext.current
     val reduced = rememberReducedMotion()
 
@@ -268,7 +275,7 @@ fun HistoryScreen(
                             Text(
                                 text = "搜索标题或作者",
                                 fontSize = 14.sp,
-                                color = scheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                color = c.ink3,
                             )
                         }
                         BasicTextField(
@@ -293,15 +300,22 @@ fun HistoryScreen(
                     // 清除键有内容才出现；槽位常驻，文本区宽度不突缩
                     Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
                         if (searchQuery.isNotEmpty()) {
+                            // 可点区扩满 36dp 槽位，视觉圆仍 26dp 不变
                             Box(
                                 Modifier
-                                    .size(26.dp)
+                                    .size(36.dp)
                                     .clip(CircleShape)
-                                    .background(scheme.onSurface.copy(alpha = 0.10f))
                                     .pressable(
                                         onClick = { searchQuery = "" },
                                         pressedScale = 0.94f,
                                     ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                            Box(
+                                Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(scheme.onSurface.copy(alpha = 0.10f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -310,6 +324,7 @@ fun HistoryScreen(
                                     tint = scheme.onSurfaceVariant,
                                     modifier = Modifier.size(14.dp),
                                 )
+                            }
                             }
                         }
                     }
@@ -382,8 +397,10 @@ fun HistoryScreen(
                                 else "删除 ${selectedIds.size}",
                                 modifier = Modifier.weight(1f),
                                 filled = true,
-                                fillColor = scheme.error,
-                                contentColor = scheme.onError,
+                                fillColor = c.danger,
+                                // danger 配套字色：paper 浅色近白/深色近黑，
+                                // 两档 danger 底上都保对比（白字压深色档 #FF7A6B 不够）
+                                contentColor = c.paper,
                                 enabled = selectedIds.isNotEmpty(),
                             ) { showDeleteDialog = true }
                             HistoryPillButton(
@@ -403,6 +420,8 @@ fun HistoryScreen(
                                 },
                                 fontSize = 11.5.sp,
                                 color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = BgSpace.gutter),
                             )
                         }
@@ -415,7 +434,7 @@ fun HistoryScreen(
                 Text(
                     text = vmError ?: "",
                     fontSize = 12.sp,
-                    color = scheme.error,
+                    color = c.danger,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = BgSpace.gutter),
@@ -520,21 +539,28 @@ fun HistoryScreen(
                     HistoryPillButton(
                         text = "清空历史",
                         modifier = Modifier.fillMaxWidth(),
-                        contentColor = scheme.error,
+                        contentColor = c.danger,
                     ) { showClearDialog = true }
                 }
             }
         }
 
-        /* ── 详情底部面板 ── */
-        AnimatedVisibility(
-            visible = detailItem != null,
-            enter = fadeIn(tween(BgMotion.ENTER_MS)),
-            exit = fadeOut(tween(BgMotion.EXIT_MS)),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            Box(Modifier.fillMaxSize()) {
-                Box(
+        /* ── 详情底部面板 ──
+           Dialog 全屏窗口（同 ForceUpdateDialog 先例）：页内浮层会被
+           DockClearance 切断遮罩、底栏露在遮罩外可点且面板悬空；
+           Dialog 遮罩盖满全屏含底栏，面板贴底。 */
+        if (detailItem != null) {
+            Dialog(
+                onDismissRequest = { detailItem = null },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    decorFitsSystemWindows = false,
+                ),
+            ) {
+                // 首帧 entered=false，延迟一帧置 true 才播滑入（同 ForceUpdateDialog）
+                var entered by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) { entered = true }
+                BoxWithConstraints(
                     Modifier
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = 0.38f))
@@ -542,67 +568,68 @@ fun HistoryScreen(
                             onClick = { detailItem = null },
                             pressedScale = 1f,
                             role = null,
-                        )
-                )
-                AnimatedVisibility(
-                    visible = detailItem != null,
-                    enter = if (reduced) fadeIn(tween(80))
-                    else slideInVertically(BgMotion.liquidSpring()) { it / 3 } +
-                        fadeIn(tween(BgMotion.ENTER_MS)),
-                    exit = if (reduced) fadeOut(tween(80))
-                    else slideOutVertically(BgMotion.liquidSpring()) { it / 3 } +
-                        fadeOut(tween(BgMotion.EXIT_MS)),
-                    modifier = Modifier.align(Alignment.BottomCenter),
+                        ),
+                    contentAlignment = Alignment.BottomCenter,
                 ) {
-                    val shown = detailItem ?: lastDetailItem
-                    if (shown != null) {
-                        HistoryDetailSheet(
-                            item = shown,
-                            fileMissing = shown.id in missingIds,
-                            confirmDelete = detailConfirmDelete,
-                            onConfirmDeleteChange = { detailConfirmDelete = it },
-                            onCopyLink = {
-                                copyToClipboard(context, shown.originalUrl)
-                                Toast.makeText(context, "链接已复制", Toast.LENGTH_SHORT)
-                                    .show()
-                                detailItem = null
-                            },
-                            onResave = {
-                                detailItem = null
-                                viewModel.exitSelectMode()
-                                onReparse(shown.originalUrl)
-                            },
-                            onView = {
-                                scope.launch {
-                                    try {
-                                        val existing = withContext(Dispatchers.IO) {
-                                            shown.downloadedFiles.mapNotNull { entry ->
-                                                HistoryFiles.resolve(context, entry)
+                    AnimatedVisibility(
+                        visible = entered,
+                        enter = if (reduced) fadeIn(tween(80))
+                        else slideInVertically(BgMotion.liquidSpring()) { it / 3 } +
+                            fadeIn(tween(BgMotion.ENTER_MS)),
+                        exit = fadeOut(tween(BgMotion.EXIT_MS)),
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    ) {
+                        val shown = detailItem ?: lastDetailItem
+                        if (shown != null) {
+                            HistoryDetailSheet(
+                                item = shown,
+                                sheetMaxHeight = maxHeight * 0.72f,
+                                fileMissing = shown.id in missingIds,
+                                confirmDelete = detailConfirmDelete,
+                                onConfirmDeleteChange = { detailConfirmDelete = it },
+                                onCopyLink = {
+                                    copyToClipboard(context, shown.originalUrl)
+                                    Toast.makeText(context, "链接已复制", Toast.LENGTH_SHORT)
+                                        .show()
+                                    detailItem = null
+                                },
+                                onResave = {
+                                    detailItem = null
+                                    viewModel.exitSelectMode()
+                                    onReparse(shown.originalUrl)
+                                },
+                                onView = {
+                                    scope.launch {
+                                        try {
+                                            val existing = withContext(Dispatchers.IO) {
+                                                shown.downloadedFiles.mapNotNull { entry ->
+                                                    HistoryFiles.resolve(context, entry)
+                                                }
                                             }
+                                            if (existing.isEmpty()) {
+                                                missingIds = missingIds + shown.id
+                                                Toast.makeText(
+                                                    context,
+                                                    "本地文件已不存在",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            } else {
+                                                detailItem = null
+                                                viewingItem =
+                                                    shown.copy(downloadedFiles = existing)
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
                                         }
-                                        if (existing.isEmpty()) {
-                                            missingIds = missingIds + shown.id
-                                            Toast.makeText(
-                                                context,
-                                                "本地文件已不存在",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                        } else {
-                                            detailItem = null
-                                            viewingItem =
-                                                shown.copy(downloadedFiles = existing)
-                                        }
-                                    } catch (e: CancellationException) {
-                                        throw e
                                     }
-                                }
-                            },
-                            onDelete = { deleteFiles ->
-                                detailItem = null
-                                detailConfirmDelete = false
-                                viewModel.deleteOne(shown.id, deleteFiles)
-                            },
-                        )
+                                },
+                                onDelete = { deleteFiles ->
+                                    detailItem = null
+                                    detailConfirmDelete = false
+                                    viewModel.deleteOne(shown.id, deleteFiles)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -646,7 +673,7 @@ fun HistoryScreen(
                     viewModel.clearAll(clearDeleteFiles)
                     showClearDialog = false
                 }) {
-                    Text("清空", color = scheme.error, fontWeight = FontWeight.Bold)
+                    Text("清空", color = c.danger, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -699,7 +726,7 @@ fun HistoryScreen(
                     viewModel.deleteSelected(deleteFiles)
                     showDeleteDialog = false
                 }) {
-                    Text("删除", color = scheme.error, fontWeight = FontWeight.Bold)
+                    Text("删除", color = c.danger, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -780,7 +807,7 @@ private fun HistoryChip(
     val scheme = MaterialTheme.colorScheme
     Box(
         Modifier
-            .heightIn(min = 36.dp)
+            .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(999.dp))
             .then(
                 if (selected) Modifier.background(scheme.primary)
@@ -944,6 +971,7 @@ private fun HistoryItemRow(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val c = LocalBgColors.current
     val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     val rowInteraction = remember { MutableInteractionSource() }
     val typeLabel = typeLabelOf(item.contentType)
@@ -1028,7 +1056,7 @@ private fun HistoryItemRow(
                         text = "文件已不存在",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = scheme.error,
+                        color = c.danger,
                     )
                 }
             }
@@ -1050,16 +1078,17 @@ private fun HistoryItemRow(
 @Composable
 private fun SourceBadge(text: String, green: Boolean) {
     val scheme = MaterialTheme.colorScheme
+    val c = LocalBgColors.current
     Text(
         text = text,
         fontSize = 10.sp,
         fontWeight = FontWeight.ExtraBold,
-        color = if (green) StatusGreen else scheme.onSurfaceVariant,
+        color = if (green) c.success else scheme.onSurfaceVariant,
         maxLines = 1,
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
             .background(
-                if (green) StatusGreen.copy(alpha = 0.14f)
+                if (green) c.success.copy(alpha = 0.14f)
                 else scheme.onSurface.copy(alpha = 0.08f)
             )
             .padding(horizontal = 7.dp, vertical = 2.dp),
@@ -1140,6 +1169,8 @@ private fun HistoryCoverFallback(typeLabel: String) {
 @Composable
 private fun HistoryDetailSheet(
     item: DownloadHistoryItem,
+    /** 面板限高（屏高 72%，样机 .sheet max-height:72%），内部滚动。 */
+    sheetMaxHeight: Dp,
     fileMissing: Boolean,
     confirmDelete: Boolean,
     onConfirmDeleteChange: (Boolean) -> Unit,
@@ -1149,6 +1180,7 @@ private fun HistoryDetailSheet(
     onDelete: (deleteFiles: Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val c = LocalBgColors.current
     val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     val typeLabel = typeLabelOf(item.contentType)
     val hasUrl = item.originalUrl.isNotBlank()
@@ -1157,9 +1189,20 @@ private fun HistoryDetailSheet(
 
     Column(
         Modifier
+            .widthIn(max = 640.dp)
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .padding(horizontal = 10.dp)
+            // 贴底：底距 10dp + 导航栏 inset（Dialog decorFitsSystemWindows=false）
+            .navigationBarsPadding()
+            .padding(bottom = 10.dp)
+            // 横屏/大字体限高 + 内部滚动，顶部不被裁
+            .heightIn(max = sheetMaxHeight)
             .bgGlassSurface(30.dp)
+            // 实色衬底（同画质面板 surface 0.92）：玻璃 alone 压在列表文字上发糊
+            .background(c.surface.copy(alpha = 0.92f), RoundedCornerShape(30.dp))
+            // 吞噬面板内空白点击，不穿透到遮罩关闭（同画质面板）
+            .pressable(onClick = {}, pressedScale = 1f)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp, vertical = 12.dp)
     ) {
         // 抓手
@@ -1210,6 +1253,8 @@ private fun HistoryDetailSheet(
                             if (fileMissing) " · 文件已不存在" else "",
                         fontSize = 11.5.sp,
                         color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -1240,7 +1285,7 @@ private fun HistoryDetailSheet(
                 HistoryPillButton(
                     text = "删除",
                     modifier = Modifier.weight(1f),
-                    contentColor = scheme.error,
+                    contentColor = c.danger,
                     onClick = { onConfirmDeleteChange(true) },
                 )
             }
@@ -1283,8 +1328,9 @@ private fun HistoryDetailSheet(
                     text = "删除",
                     modifier = Modifier.weight(1f),
                     filled = true,
-                    fillColor = scheme.error,
-                    contentColor = scheme.onError,
+                    fillColor = c.danger,
+                    // danger 配套字色（同多选删除钮）：paper 随主题近白/近黑
+                    contentColor = c.paper,
                     onClick = { onDelete(deleteFiles) },
                 )
             }

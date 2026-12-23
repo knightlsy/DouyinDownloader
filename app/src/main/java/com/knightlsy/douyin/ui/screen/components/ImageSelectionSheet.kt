@@ -236,6 +236,8 @@ fun ImageSelectionSheet(
         properties = DialogProperties(
             // 关掉默认的窄宽度，否则底部面板只有屏幕中间一小块
             usePlatformDefaultWidth = false,
+            // 全屏到边，面板内部 navigationBarsPadding/displayCutoutPadding 自行避让
+            decorFitsSystemWindows = false,
             dismissOnClickOutside = true,
         ),
     ) {

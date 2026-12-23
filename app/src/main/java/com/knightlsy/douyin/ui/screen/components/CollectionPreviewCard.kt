@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +73,7 @@ fun CollectionPreviewCard(
 ) {
     val c = LocalBgColors.current
     val total = collection.imageUrls.size
-    var expanded by remember(collection.id) { mutableStateOf(false) }
+    var expanded by rememberSaveable(collection.id) { mutableStateOf(false) }
     val liveCount = collection.animatedUrls.count { it != null }
     val allRows = remember(collection.id) { collection.imageUrls.chunked(3) }
 
@@ -123,7 +124,7 @@ fun CollectionPreviewCard(
             )
             Box(
                 Modifier
-                    .heightIn(min = 36.dp)
+                    .heightIn(min = 44.dp)
                     .clip(CircleShape)
                     .background(c.ink.copy(alpha = 0.07f))
                     .pressable(
@@ -159,7 +160,9 @@ fun CollectionPreviewCard(
             if (allRows.size > 2) {
                 BgDisclosure(visible = expanded) {
                     Column {
-                        allRows.drop(2).forEachIndexed { i, row ->
+                        // 展开上限共 6 行：图再多也不把收起/下载顶到极远，
+                        // 全部图片在选图浮层里看（懒加载）。
+                        allRows.drop(2).take(4).forEachIndexed { i, row ->
                             Spacer(Modifier.height(6.dp))
                             GridRow(
                                 collection, row, i + 2,
@@ -176,7 +179,7 @@ fun CollectionPreviewCard(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 42.dp)
+                    .heightIn(min = 44.dp)
                     .clip(CircleShape)
                     .border(1.dp, c.hair, CircleShape)
                     .pressable(onClick = { expanded = !expanded })
@@ -184,7 +187,11 @@ fun CollectionPreviewCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (expanded) "收起 ⌃" else "共 $total 张 · 展开全部 ⌄",
+                    text = when {
+                        expanded && total > 18 -> "收起 ⌃ · 全部 $total 张在选图里看"
+                        expanded -> "收起 ⌃"
+                        else -> "共 $total 张 · 展开全部 ⌄"
+                    },
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = c.ink2,

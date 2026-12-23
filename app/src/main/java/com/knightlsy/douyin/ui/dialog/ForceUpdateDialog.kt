@@ -681,7 +681,7 @@ fun ForceUpdateDialog(
  * 兼容原文形态：【vX.Y.Z】/ ## vX.Y.Z 版本行、▎/### 分组、·/- 条目。
  */
 @Composable
-private fun NotesContent(notes: String) {
+internal fun NotesContent(notes: String) {
     val cs = MaterialTheme.colorScheme
     val lines = notes.lines().map { it.trim() }.filter { it.isNotEmpty() }
     if (lines.isEmpty()) {
@@ -715,11 +715,12 @@ private fun NotesContent(notes: String) {
                     firstGroup = true
                 }
             }
-            raw.startsWith("▎") || raw.startsWith("■") || raw.startsWith("###") -> {
+            raw.startsWith("▎") || raw.startsWith("▍") ||
+                raw.startsWith("■") || raw.startsWith("###") -> {
                 if (!firstGroup) Spacer(Modifier.height(14.dp))
                 firstGroup = false
                 Text(
-                    text = raw.trimStart('▎', '■', '#', ' '),
+                    text = raw.trimStart('▎', '▍', '■', '#', ' '),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.2.sp,

@@ -80,7 +80,11 @@ fun ImageViewerDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            // 全屏到边，内部 safeDrawingPadding 自行避开状态栏/挖孔/导航栏
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Box(
             Modifier
@@ -229,6 +233,9 @@ fun ImageViewerDialog(
                     Modifier
                         // 44dp：手写尺寸时容易停在 40dp，但 40 在单手操作时明显偏小
                         .size(44.dp)
+                        // 黑 45% 圆底：白图标压亮图时不消失（同顶部页码胶囊）
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f))
                         .pressable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -283,7 +290,11 @@ fun ImageViewerDialog(
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 26.dp),
+                        .padding(bottom = 26.dp)
+                        // 黑 45% 衬底胶囊：白点压亮图底部时不消失
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     // 页码点上限 9 个：多图时以当前页为中心开窗，不挤满整行
