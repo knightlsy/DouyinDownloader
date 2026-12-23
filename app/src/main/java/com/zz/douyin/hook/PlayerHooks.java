@@ -43,11 +43,28 @@ final class PlayerHooks {
         module.log(Log.INFO, DouyinModule.TAG, "installed " + hooked + " player hooks");
     }
 
+    /*
+     * 名字+签名双认（条目 48）：原来 completion/pause* 只按名字包含
+     * 关系 hook 且不排除 static，宿主改版后误 hook 面大（静态工具
+     * 方法、带参的内部处理函数都会被当播放状态回调）。现在：
+     * static/abstract/native/synthetic 一律排除；play/pause 类要求
+     * 无参 + void/boolean 返回；completion 类要求 void 返回且至多
+     * 一个参数；listener setter 要求单参 + void 返回 + 参数类型像
+     * 监听器（接口或类名带 Listener/Callback）。
+     */
     private static int hookEngineClass(DouyinModule module, Class<?> type) {
         int count = 0;
         for (Method method : type.getDeclaredMethods()) {
+            int modifiers = method.getModifiers();
+            if (Modifier.isStatic(modifiers)
+                    || Modifier.isAbstract(modifiers)
+                    || Modifier.isNative(modifiers)
+                    || method.isSynthetic()
+                    || method.isBridge()) {
+                continue;
+            }
             String name = method.getName();
-            String lower = name.toLowerCase();
+            String lower = name.toLowerCase(java.util.Locale.ROOT);
 
             if (isPlayMethod(lower, method)) {
                 hookState(module, method, true);
@@ -55,10 +72,10 @@ final class PlayerHooks {
             } else if (isPauseMethod(lower, method)) {
                 hookState(module, method, false);
                 count++;
-            } else if (lower.contains("completion") || lower.contains("completed")) {
+            } else if (isCompletionMethod(lower, method)) {
                 hookEngineCompletion(module, method);
                 count++;
-            } else if (lower.startsWith("set") && lower.contains("listener")) {
+            } else if (isListenerSetter(lower, method)) {
                 hookListenerSetter(module, method);
                 count++;
             }
@@ -66,17 +83,62 @@ final class PlayerHooks {
         return count;
     }
 
+    private static boolean isVoidOrBoolean(Method method) {
+        Class<?> returnType = method.getReturnType();
+        return returnType == void.class || returnType == boolean.class;
+    }
+
     private static boolean isPlayMethod(String name, Method method) {
         return method.getParameterCount() == 0
+                && isVoidOrBoolean(method)
                 && (name.equals("play") || name.equals("start") || name.equals("resume"));
     }
 
     private static boolean isPauseMethod(String name, Method method) {
         return method.getParameterCount() == 0
-                && (name.startsWith("pause")
+                && isVoidOrBoolean(method)
+                && (name.equals("pause")
+                || name.equals("pauseasync")
+                || name.equals("pauseplay")
+                || name.equals("pauseplayback")
+                || name.equals("pausevideo")
+                || name.equals("pausecurrent")
                 || name.equals("stop")
                 || name.equals("release")
                 || name.equals("releaseasync"));
+    }
+
+    private static boolean isCompletionMethod(String name, Method method) {
+        return method.getReturnType() == void.class
+                && method.getParameterCount() <= 1
+                && (name.equals("oncompletion")
+                || name.equals("oncompleted")
+                || name.equals("notifycompletion")
+                || name.equals("handlecompletion")
+                || name.equals("completion")
+                || name.equals("completed")
+                || name.equals("onplaycompletion")
+                || name.equals("onplaycompleted")
+                || name.equals("notifyplaycompletion")
+                || name.equals("handleplaycompletion")
+                || name.equals("playcompletion")
+                || name.equals("playcompleted")
+                || name.equals("onvideocompletion")
+                || name.equals("onvideocompleted"));
+    }
+
+    private static boolean isListenerSetter(String name, Method method) {
+        if (!name.startsWith("set")
+                || !name.contains("listener")
+                || method.getParameterCount() != 1
+                || method.getReturnType() != void.class) {
+            return false;
+        }
+        Class<?> parameter = method.getParameterTypes()[0];
+        String parameterName = parameter.getName().toLowerCase(java.util.Locale.ROOT);
+        return parameter.isInterface()
+                || parameterName.contains("listener")
+                || parameterName.contains("callback");
     }
 
     private static void hookState(DouyinModule module, Method method, boolean playing) {
@@ -132,15 +194,25 @@ final class PlayerHooks {
 
         int count = 0;
         for (Method method : type.getMethods()) {
-            if (Modifier.isAbstract(method.getModifiers()) || Modifier.isNative(method.getModifiers())) {
+            int modifiers = method.getModifiers();
+            if (Modifier.isStatic(modifiers)
+                    || Modifier.isAbstract(modifiers)
+                    || Modifier.isNative(modifiers)
+                    || method.isSynthetic()
+                    || method.isBridge()
+                    || method.getDeclaringClass() == Object.class) {
                 continue;
             }
-            String lower = method.getName().toLowerCase();
+            String lower = method.getName().toLowerCase(java.util.Locale.ROOT);
             try {
-                if (lower.equals("oncompletion") || lower.equals("oncompleted")) {
+                if ((lower.equals("oncompletion") || lower.equals("oncompleted"))
+                        && method.getReturnType() == void.class
+                        && method.getParameterCount() <= 1) {
                     hookListenerCompletion(module, method);
                     count++;
-                } else if (lower.equals("onplaybackstatechanged")) {
+                } else if (lower.equals("onplaybackstatechanged")
+                        && method.getReturnType() == void.class
+                        && hasIntegerParameter(method)) {
                     hookPlaybackStateCallback(module, method);
                     count++;
                 }
@@ -194,6 +266,15 @@ final class PlayerHooks {
                     }
                     return result;
                 });
+    }
+
+    private static boolean hasIntegerParameter(Method method) {
+        for (Class<?> parameter : method.getParameterTypes()) {
+            if (parameter == int.class || parameter == Integer.class) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Integer lastInteger(java.util.List<Object> values) {

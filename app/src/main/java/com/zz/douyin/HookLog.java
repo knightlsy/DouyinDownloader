@@ -123,6 +123,15 @@ public final class HookLog {
     }
 
     /**
+     * content_filter 那组远程偏好（可能为 null = 配置通道未通）。
+     * 下载命名/相册名等 hook 侧要读的 App 设置也存在这一组，
+     * 由 DouyinModule 在装 hook 前经 setPrefs 交进来。
+     */
+    public static SharedPreferences prefs() {
+        return modulePrefs;
+    }
+
+    /**
      * 重新读开关。调用方线程不用它，只在 enqueue 前的低频路径和 init 时调。
      *
      * @param force true 表示忽略 30 秒节流立即读
@@ -214,6 +223,9 @@ public final class HookLog {
                 break;
         }
 
+        // 开关复查（内部 30 秒节流）：用户在 App 改了开关，抖音不重启也能生效。
+        // 此前只在 setPrefs/init 读一次，改开关后详细日志一直不转发。
+        refreshSwitch(false);
         boolean high = level == 'W' || level == 'E';
         Entry entry = null;
         Entry summary = null;

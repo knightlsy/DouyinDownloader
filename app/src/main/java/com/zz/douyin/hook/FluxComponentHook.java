@@ -196,9 +196,10 @@ final class FluxComponentHook {
     /**
      * 从宿主返回的集合里摘掉黑名单。
      *
-     * 两种情况都要应付：集合可变就直接改（宿主持有同一个实例，改完即生效）；
-     * 不可变（比如 Collections.unmodifiableSet 或 singleton）就复制一份再摘。
-     * 参考项目在这点上没做防护，遇到不可变集合会抛 UnsupportedOperationException。
+     * 永远复制一份再摘，绝不改宿主返回的 Set 本体（条目 40）：宿主
+     * 可能复用同一个 Set 实例（缓存/常量集合），直接 removeAll 会让
+     * 组件在后续渲染里永久消失，关掉开关也回不来。复制同时天然兼容
+     * 不可变集合（unmodifiableSet/singleton 不会抛异常）。
      */
     private static Object removeComponents(Object result, Set<Object> blocked) {
         if (!(result instanceof Set<?> source)) {
@@ -208,15 +209,8 @@ final class FluxComponentHook {
             // 快速路径：没什么可摘的，原样还回去，不复制
             return result;
         }
-        try {
-            @SuppressWarnings("unchecked")
-            Set<Object> mutable = (Set<Object>) source;
-            mutable.removeAll(blocked);
-            return mutable;
-        } catch (UnsupportedOperationException immutable) {
-            Set<Object> copy = new LinkedHashSet<>(source);
-            copy.removeAll(blocked);
-            return copy;
-        }
+        Set<Object> copy = new LinkedHashSet<>(source);
+        copy.removeAll(blocked);
+        return copy;
     }
 }

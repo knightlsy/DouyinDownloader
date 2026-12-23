@@ -3,15 +3,14 @@ package com.knightlsy.douyin.data
 /**
  * 解析环节的日志入口。
  *
- * ## 为什么不再自己存一份
+ * 只做转发进 [LogStore]（理由见旧版注释：同一件事不存两份）。
  *
- * 以前这里是一个独立的内存环形缓冲（12 条），失败时把文本塞进错误弹窗；
- * 同时每条又同步抄进 [LogStore] —— 同一件事存两份，两边格式还不一样
- * （这里带相对耗时，那边带绝对时间戳），排查时要对两处。
+ * ## generation（审查 12）
  *
- * 现在只做转发：每条解析环节日志都进 [LogStore]，需要给用户看诊断文本时
- * 直接从统一日志里按 tag + 会话起点筛出来（[LogStore.dumpFiltered]）。
- * 观测只有一条路。
+ * 旧版是全局单会话：旧解析还没结束、新解析已开始时，两轮日志混在同一
+ * 时间窗里，dump() 取到的诊断互相串话。现在每轮解析有递增 generation，
+ * 日志行带 `[#N]` 前缀；调用方把本轮 generation 传给 [log]/[dump]，
+ * 旧轮迟到的日志不会污染新轮诊断。没传 generation 的旧调用点按当前轮记。
  */
 object ParseDiag {
 
@@ -20,29 +19,38 @@ object ParseDiag {
     var sessionStart: Long = 0
         private set
 
-    /** 开始一轮新的解析会话。 */
+    @Volatile
+    private var generation: Int = 0
+
+    /** 当前轮次号（没开过会话时为 0）。 */
+    fun currentGeneration(): Int = generation
+
+    /** 开始一轮新的解析会话，返回本轮 generation。 */
     @Synchronized
-    fun startSession() {
+    fun startSession(): Int {
         sessionStart = System.currentTimeMillis()
-        log("开始解析")
+        generation += 1
+        log("开始解析", generation)
+        return generation
     }
 
-    /** 记一条解析环节日志（进统一日志仓库）。 */
+    /** 记一条解析环节日志（进统一日志仓库），带轮次前缀。 */
     @Synchronized
-    fun log(msg: String) {
-        LogStore.log("parse", msg)
+    fun log(msg: String, gen: Int = generation) {
+        LogStore.log("parse", "[#$gen] $msg")
     }
 
     /**
-     * 取本次解析会话的诊断文本（换行分隔），没有时返回 null。
-     *
-     * 数据来自统一日志仓库，不再是本地缓冲 —— 所以内容和「设置 → 日志」里
-     * 看到的那几行完全一致。
+     * 取指定轮次的诊断文本（换行分隔），没有时返回 null。
+     * 只保留带本轮 `[#N]` 前缀的行，旧轮迟到日志不串进来。
      */
     @Synchronized
-    fun dump(): String? {
+    fun dump(gen: Int = generation): String? {
         val since = sessionStart
-        if (since == 0L) return null
-        return LogStore.dumpFiltered(tag = "parse", since = since, maxLines = 12)
+        if (since == 0L || gen == 0) return null
+        val all = LogStore.dumpFiltered(tag = "parse", since = since, maxLines = 60) ?: return null
+        val prefix = "[#$gen] "
+        val mine = all.lineSequence().filter { it.contains(prefix) }.toList()
+        return mine.takeLast(12).joinToString("\n").ifBlank { null }
     }
 }

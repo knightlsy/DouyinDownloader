@@ -141,14 +141,10 @@ object LogStore {
         appContext = app
         val p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
-        // 首次启动时把落盘的开关同步给 hook 侧，避免两边不一致
-        runCatching {
-            app.getSharedPreferences(com.zz.douyin.FilterPreferences.NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(com.zz.douyin.FilterPreferences.KEY_LOG_ENABLED, enabled)
-                .apply()
-        }
+        // 先读本地开关再同步。旧写法先把默认值 false 写出去、再读真值，
+        // 每次冷启动都把 hook 侧开关冲成关（审查条目 11）。
         enabled = p.getBoolean(KEY_ENABLED, false)
+        syncToRemote()
         val d = File(app.filesDir, DIR)
         if (!d.isDirectory() && !d.mkdirs()) {
             // 目录建不出来就只留内存日志：功能降级成「本次运行内可见」，不能因此崩
@@ -161,20 +157,10 @@ object LogStore {
     fun setEnabled(value: Boolean) {
         enabled = value
         prefs?.edit()?.putBoolean(KEY_ENABLED, value)?.apply()
-        /*
-         * 同步一份到 content_filter 组。
-         *
-         * hook 跑在抖音进程，读不到本应用的私有 prefs（log_enabled 在上面的
-         * log_store_prefs 里）。不同步的话，用户关掉日志后抖音那边还在往外发
-         * 广播 —— 白耗电、白唤醒。content_filter 是 hook 唯一能读到的那组。
-         */
-        runCatching {
-            appContext?.getSharedPreferences(
-                com.zz.douyin.FilterPreferences.NAME, Context.MODE_PRIVATE
-            )?.edit()?.putBoolean(
-                com.zz.douyin.FilterPreferences.KEY_LOG_ENABLED, value
-            )?.apply()
-        }
+        // 同步到 hook 能读到的那份：LSPosed 远程偏好 content_filter。
+        // 旧写法写的是本 APK 私有目录的同名 XML —— 与守护进程那份互不相通，
+        // hook 永远读不到开启状态，详细日志一条都到不了 App（审查条目 11）。
+        syncToRemote()
         if (value) {
             log("log", "日志开关已开启")
         } else {
@@ -192,6 +178,26 @@ object LogStore {
     }
 
     fun isEnabled(): Boolean = enabled
+
+    /**
+     * 把本地开关写进 LSPosed 远程偏好（hook 侧读的那份）。
+     * 服务未连接时写不进去：本地值先留着，[com.zz.douyin.XposedServiceBridge]
+     * 绑定成功时会再调一次补同步。commit 失败记 W 级（始终落盘）不静默。
+     */
+    @JvmStatic
+    fun syncToRemote() {
+        runCatching {
+            val remote = com.zz.douyin.XposedServiceBridge.prefs(
+                com.zz.douyin.FilterPreferences.NAME
+            ) ?: return
+            val ok = remote.edit()
+                .putBoolean(com.zz.douyin.FilterPreferences.KEY_LOG_ENABLED, enabled)
+                .commit()
+            if (!ok) {
+                log(Level.WARN, Source.APP, "log", "日志开关写远程偏好失败，hook 侧可能读不到")
+            }
+        }
+    }
 
     /** 写一条 INFO / APP 日志。兼容旧调用点。 */
     @JvmStatic
@@ -239,10 +245,14 @@ object LogStore {
     fun logFromHook(at: Long, level: Char, tag: String, msg: String) =
         logAt(at, Level.of(level), Source.HOOK, tag, msg)
 
-    /** 通用入口（可指定时间）。调用方必须已经过 [enabled] 判断。 */
+    /**
+     * 通用入口（可指定时间）。开关语义与 [log] 统一：开关只管详细日志
+     * （D/I），W/E 始终记录。旧写法这里 `if (!enabled) return` 一刀切，
+     * hook 转发过来的 W/E 在 App 侧被丢弃，与 App 侧 W/E 始终落盘不一致。
+     */
     @JvmStatic
     fun logAt(at: Long, level: Level, source: Source, tag: String, msg: String) {
-        if (!enabled) return
+        if (!enabled && level < Level.WARN) return
         append(at, level, source, tag, msg)
     }
 
@@ -266,6 +276,20 @@ object LogStore {
         val from = (all.size - maxLines).coerceAtLeast(0)
         all.subList(from, all.size).joinToString("\n") { it.format() }
     }
+
+    /**
+     * 脱敏导出：日志可能含作品标题、昵称、链接、会话 ID 片段（审查条目 11）。
+     * 抹掉 URL、长数字 ID、长 token 串，保留时间/级别/tag 与事件骨架，
+     * 排查结构还在，但发给别人时不带个人内容。
+     */
+    fun dumpRedacted(maxLines: Int = MAX_MEMORY): String =
+        redact(dump(maxLines))
+
+    /** 纯函数脱敏，单测覆盖。 */
+    internal fun redact(text: String): String = text
+        .replace(Regex("https?://\\S+"), "<url>")
+        .replace(Regex("\\b\\d{7,}\\b"), "<id>")
+        .replace(Regex("\\b[A-Za-z0-9_\\-]{24,}\\b"), "<token>")
 
     /**
      * 取某个 tag 在 [since] 之后的日志文本。

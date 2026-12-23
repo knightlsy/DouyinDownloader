@@ -13,7 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 
@@ -77,12 +77,19 @@ fun rememberPressScale(
  *
  * [pressedScale] 可以调：列表整卡用 0.985（大面积别缩太狠，会晃），
  * 小图标用 0.94（面积小要缩得明显才看得出）。
+ *
+ * 无障碍（审查 32）：默认带 [Role.Button]，TalkBack 才能宣布「按钮」；
+ * 调用处若已自带更具体的语义（Tab / Checkbox / RadioButton + selected/
+ * checked），传 role = null 避免两个 role 在同一节点打架。
+ * [enabled] = false 时 clickable 真禁用：不响应点击、不发 pressed
+ * （按下缩放不会触发），且语义上宣布为已禁用 —— 不再是「有动画没反应」。
  */
 fun Modifier.pressable(
     onClick: () -> Unit,
     enabled: Boolean = true,
     pressedScale: Float = BgMotion.BUTTON_PRESS_SCALE,
     interactionSource: MutableInteractionSource? = null,
+    role: Role? = Role.Button,
 ): Modifier = composed {
     val source = interactionSource ?: remember { MutableInteractionSource() }
     val scale = rememberPressScale(source, pressedScale)
@@ -95,6 +102,7 @@ fun Modifier.pressable(
             interactionSource = source,
             indication = null,
             enabled = enabled,
+            role = role,
             onClick = onClick,
         )
 }

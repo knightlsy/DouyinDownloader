@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -49,8 +51,12 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * - 勾选圈改成方角（A 的精确语言），叠在图上时带半透明白边
  * - 覆盖角标仍然保留四个：图集类型（左上）、已选数（右上）、全选（右上二行）、
  *   「共 N 张 · 点图看大图」（底部居中）
- * - 下载按钮用青色 —— 跟首页视频卡的粉色主按钮区分开：视频是「一条」，
- *   图集是「一批」，两个不同的心智
+ * - 下载按钮与选图浮层确认键同为 accent：同一动作（下载选中的图）
+ *   在卡片和浮层里不能换色，否则用户以为是两个不同的动作。
+ * - 勾选状态由调用方持有（受控组件）：卡片勾选和浮层勾选是同一份状态，
+ *   点「下载 N 张」进浮层看到的还是这 N 张，不会被重置成全选。
+ * - 网格默认只展示前 2 行：30 张图集全量展开时下载按钮被顶到屏幕外，
+ *   要滚过整片网格才够得到；「展开全部」后才全量显示。
  *
  * 网格不用 LazyVerticalGrid：这个卡片本身处在 LazyColumn 里，
  * 嵌套两个滚动容器会崩（无限高度约束）。用 Column + 手动 chunked(3) 分组。
@@ -58,25 +64,25 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
 @Composable
 fun CollectionPreviewCard(
     collection: ContentInfo.ImageCollection,
-    onDownloadSelected: (List<String>) -> Unit,
+    /** 当前勾选（调用方持有，与选图浮层共用同一份状态）。 */
+    selected: Set<Int>,
+    onSelectedChange: (Set<Int>) -> Unit,
     onImageClick: (Int) -> Unit,
     /**
      * 请求弹出「选图浮层」。
      *
      * 浮层不在这里渲染 —— 本卡是 LazyColumn 的 item，item 被回收（滚动、数据刷新）时
      * 内部的一切都会被销毁，全屏 Dialog 寄生在这里会跟着消失。
-     * 提到调用方那层渲染才稳。
+     * 提到调用方那层渲染才稳。浮层以 [selected] 为初始勾选并回写。
      */
-    onRequestPick: (ContentInfo.ImageCollection) -> Unit = { onDownloadSelected(it.imageUrls) },
+    onRequestPick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = LocalBgColors.current
     val total = collection.imageUrls.size
 
-    // 默认全选：图集场景下用户多半想全要，少点一次
-    var selected by remember(collection.id) {
-        mutableStateOf(collection.imageUrls.indices.toSet())
-    }
+    // 网格展开状态是纯展示偏好，留在卡内即可（不影响勾选状态归属）
+    var expanded by remember(collection.id) { mutableStateOf(false) }
 
     val liveCount = collection.animatedUrls.count { it != null }
 
@@ -91,27 +97,33 @@ fun CollectionPreviewCard(
             Modifier.fillMaxWidth().padding(bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            // 徽章 weight(fill=false)+省略（布局审查 L6）：320dp/大字体/三位数时
+            // 徽章先让位，「取消全选」chip 不被压缩裁切
             Box(
                 Modifier
+                    .weight(1f, fill = false)
                     .clip(RoundedCornerShape(BgRadius.r1))
                     .background(c.raise)
                     .padding(horizontal = 7.dp, vertical = 3.dp)
             ) {
                 Text(
                     text = if (liveCount > 0) "▦ 图集 · ${liveCount}张实况" else "▦ 图集",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     fontFamily = FontFamily.Monospace,
                     // 8.5sp 低于可读下限，中文等宽小标签 10sp 起（审查 B 条目 10）。
                     // 字号提上来后字距要收：等宽中文本就宽，1.0 以上会散开。
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     letterSpacing = 0.4.sp,
                     color = c.ink3,
                 )
             }
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
             Text(
-                text = "已选 ${selected.size}/${total}",
+                text = "已选 ${selected.size}/$total",
+                maxLines = 1,
                 fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
+                fontSize = 10.5.sp,
                 letterSpacing = 0.3.sp,
                 color = if (selected.isEmpty()) c.ink3 else c.accent,
             )
@@ -122,7 +134,10 @@ fun CollectionPreviewCard(
                     // 小 chip 用 0.94 的幅度，缩太小看不出来。
                     .pressable(
                         onClick = {
-                            selected = if (selected.size == total) emptySet() else collection.imageUrls.indices.toSet()
+                            onSelectedChange(
+                                if (selected.size == total) emptySet()
+                                else collection.imageUrls.indices.toSet()
+                            )
                         },
                         pressedScale = 0.94f,
                     )
@@ -135,8 +150,9 @@ fun CollectionPreviewCard(
             ) {
                 Text(
                     text = if (selected.size == total) "取消全选" else "全选",
+                    maxLines = 1,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
+                    fontSize = 10.5.sp,
                     letterSpacing = 0.6.sp,
                     color = c.ink,
                 )
@@ -152,7 +168,9 @@ fun CollectionPreviewCard(
         ) {
                     // 分组结果按图集 id 缓存：原来 chunked(3) 在一次重组里算两遍（遍历 + lastIndex），
                     // 图集有二十张时就是白白构造两个 List<List<String>>。
-                    val rows = remember(collection.id) { collection.imageUrls.chunked(3) }
+                    val allRows = remember(collection.id) { collection.imageUrls.chunked(3) }
+                    // 默认前 2 行（6 张）：下载按钮不被网格顶出屏幕
+                    val rows = if (expanded) allRows else allRows.take(2)
             Box {
                 Column(Modifier.fillMaxWidth().padding(2.dp)) {
                     rows.forEachIndexed { rowIdx, row ->
@@ -169,7 +187,9 @@ fun CollectionPreviewCard(
                                     selected = idx in selected,
                                     modifier = Modifier.weight(1f),
                                     onToggle = {
-                                        selected = if (idx in selected) selected - idx else selected + idx
+                                        onSelectedChange(
+                                            if (idx in selected) selected - idx else selected + idx
+                                        )
                                     },
                                     onClick = { onImageClick(idx) },
                                 )
@@ -187,6 +207,31 @@ fun CollectionPreviewCard(
             }
         }
 
+        // 展开/收起入口：超过 2 行才出现，文案带真实总数
+        if (total > 6) {
+            Spacer(Modifier.height(8.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    // heightIn(min)+垂直 padding（布局审查 L19）：大字体折行长高不裁字；
+                    // 内部只有 Text、无 fillMaxSize 链，不会撑爆（Tab 事故同类排查过）
+                    .heightIn(min = 44.dp)
+                    .pressable(onClick = { expanded = !expanded })
+                    .clip(RoundedCornerShape(BgRadius.r2))
+                    .background(c.raise)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (expanded) "收起" else "共 $total 张 · 展开全部",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    letterSpacing = 0.4.sp,
+                    color = c.ink2,
+                )
+            }
+        }
+
         Spacer(Modifier.height(10.dp))
 
         // ── 标题 ──
@@ -195,30 +240,44 @@ fun CollectionPreviewCard(
             style = MaterialTheme.typography.bodyLarge,
             color = c.ink,
             maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
 
         Spacer(Modifier.height(6.dp))
 
-        // ── 选择状态 ──
+        // ── 作者（图集卡原来不显示作者，和视频卡口径不一）──
+        Text(
+            text = "@${collection.author.ifBlank { "未知作者" }} · 共 $total 张",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.5.sp,
+            letterSpacing = 0.3.sp,
+            color = c.ink3,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        )
+
+        Spacer(Modifier.height(4.dp))
+
+        // ── 选择状态（计数格式全 App 统一「已选 N/M」）──
         Text(
             text = when {
                 selected.isEmpty() -> "未选择 · 点上方全选，或逐张点选"
-                selected.size == total -> "全部 $total 张已选择"
-                else -> "已选 ${selected.size} / $total 张"
+                selected.size == total -> "已选 $total/$total 张"
+                else -> "已选 ${selected.size}/$total 张"
             },
             fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
+            fontSize = 10.5.sp,
             letterSpacing = 0.3.sp,
             color = c.ink3,
         )
 
         Spacer(Modifier.height(12.dp))
 
-        // ── 下载按钮（青色，与视频卡的粉色区分）──
+        // ── 下载按钮（accent，与选图浮层确认键同色：同一动作不换色）──
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(48.dp)
+                .heightIn(min = 48.dp)
                 // pressable 放在 clip/background 之前：整颗按钮（含底色）一起按压
                 .pressable(
                     onClick = {
@@ -228,29 +287,26 @@ fun CollectionPreviewCard(
                             "ImagePicker",
                             "点开选图：${collection.imageUrls.size} 张",
                         )
-                        onRequestPick(collection)
+                        onRequestPick()
                     },
                 )
                 .clip(RoundedCornerShape(BgRadius.r2))
-                // 不再依赖「先勾再点」：按钮始终可点，点开浮层在里面选。
-                .background(c.success),
+                // 按钮始终可点：已选 N 张进浮层确认的还是这 N 张；
+                // 空选时是「选择图片」入口，不会偷偷变成全选下载。
+                .background(c.accent)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = if (selected.isEmpty()) {
-                    "↓  选择并下载图片"
+                    "选择图片"
                 } else {
                     "↓  下载 ${selected.size} 张图片"
                 },
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.5.sp,
                 letterSpacing = 1.4.sp,
-                // 不能硬编码深青（#052A2A）：那个色是照深色主题的绿底（#6FD3A8）选的，
-                // 浅色主题的绿是 #287A60，深青压上去只有约 2.9:1，低于 AA 的 4.5:1。
-                // 用 paper 让两种主题都成立：深色主题 paper 是深色、压在浅绿上；
-                // 浅色主题 paper 是白、压在深绿上。与分段控件选中态的处理一致。
-                // （这个函数里没有 c，直接取 CompositionLocal）
-                color = LocalBgColors.current.paper,
+                color = c.accentInk,
             )
         }
     }
@@ -301,7 +357,7 @@ private fun GridCell(
             Text(
                 text = "${index + 1}",
                 fontFamily = FontFamily.Monospace,
-                fontSize = 7.5.sp,
+                fontSize = 10.5.sp,
                 color = Color.White.copy(alpha = 0.9f),
             )
         }
@@ -319,7 +375,7 @@ private fun GridCell(
                 Text(
                     text = "实况",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 7.5.sp,
+                    fontSize = 10.5.sp,
                     color = c.success,
                 )
             }
@@ -329,6 +385,7 @@ private fun GridCell(
         BgCheckBox(
             checked = selected,
             overlay = true,
+            touchSize = 40.dp,
             onToggle = onToggle,
             modifier = Modifier.align(Alignment.TopEnd),
         )

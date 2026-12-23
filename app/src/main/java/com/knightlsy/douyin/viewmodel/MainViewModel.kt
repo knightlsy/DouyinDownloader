@@ -3,7 +3,6 @@ package com.knightlsy.douyin.viewmodel
 import com.knightlsy.douyin.data.WallpaperTint
 import android.Manifest
 import android.app.Application
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -22,6 +21,8 @@ import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.data.DownloadKeepAliveService
 import com.knightlsy.douyin.data.DownloadNotificationHelper
 import com.knightlsy.douyin.data.DownloadStatus
+import com.knightlsy.douyin.data.DownloadKind
+import com.knightlsy.douyin.data.DownloadActionReceiver
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.data.ParseDiag
@@ -30,10 +31,16 @@ import com.knightlsy.douyin.data.ParseRecord
 import com.knightlsy.douyin.data.PendingTaskEntity
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.data.ThemePreferences
+import com.knightlsy.douyin.data.DownloadSettings
+import com.knightlsy.douyin.data.ForceUpdateGuard
+import com.knightlsy.douyin.data.MobilePolicy
 import com.knightlsy.douyin.data.VideoRepository
 // 纯函数已搬到 ui 包的顶层文件（UrlExtractor.kt / ErrorMessages.kt）：
 // 不再以 private 方法形式困在 God ViewModel 里，单测可以零依赖地直接覆盖它们。
+import com.knightlsy.douyin.ui.MainError
+import com.knightlsy.douyin.ui.MainErrorKind
 import com.knightlsy.douyin.ui.extractUrl
+import com.knightlsy.douyin.ui.extractUrls
 import com.knightlsy.douyin.ui.humanizeParseError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -48,8 +55,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -67,7 +74,35 @@ class MainViewModel @JvmOverloads constructor(
     private val cloudSyncRepository: CloudSyncRepository = CloudSyncRepository(application),
 ) : AndroidViewModel(application) {
     private val activeJobs = ConcurrentHashMap<String, Job>()
-    private val downloadSemaphore = Semaphore(5)
+
+    /** 下载类设置（命名/相册/并发/移动网络/自动解析等，审查条目 21/24）。 */
+    private val downloadSettings = DownloadSettings(application)
+
+    /*
+     * 并发门：上限来自设置（三档 2/5/8，默认 5 = 原信号量写死值），
+     * 每次取槽时现读，改设置对排队中的任务立即生效——固定 Semaphore 做不到。
+     * 计数增减在锁内，等待用 delay 轮询（可取消，取消时还没占槽）。
+     */
+    private val activeDownloadCount = AtomicInteger(0)
+    private val downloadGateLock = Any()
+
+    private suspend fun acquireDownloadSlot() {
+        while (true) {
+            synchronized(downloadGateLock) {
+                if (activeDownloadCount.get() < downloadSettings.concurrency()) {
+                    activeDownloadCount.incrementAndGet()
+                    return
+                }
+            }
+            delay(200)
+        }
+    }
+
+    private fun releaseDownloadSlot() {
+        synchronized(downloadGateLock) {
+            if (activeDownloadCount.get() > 0) activeDownloadCount.decrementAndGet()
+        }
+    }
 
     /**
      * 进行中下载任务的 Room 记录。
@@ -84,19 +119,57 @@ class MainViewModel @JvmOverloads constructor(
     private val _interruptedNotice = MutableStateFlow<String?>(null)
     val interruptedNotice: StateFlow<String?> = _interruptedNotice.asStateFlow()
 
-    fun clearInterruptedNotice() { _interruptedNotice.value = null }
+    /**
+     * 中断任务的恢复清单（标题 + 原链接）。光提示「已清除记录」没有出口，
+     * 用户只能凭记忆去抖音里重新找；有原链接的条目给「重新解析」入口。
+     */
+    private val _interruptedTasks = MutableStateFlow<List<InterruptedTask>>(emptyList())
+    val interruptedTasks: StateFlow<List<InterruptedTask>> = _interruptedTasks.asStateFlow()
+
+    fun clearInterruptedNotice() {
+        // 用户处理完提示才清表（审查 13）：旧版恢复时读完立即 deleteAll，
+        // 提示还没被看到进程再被杀，记录就永久没了。
+        val ids = _interruptedTasks.value.map { it.id }.filter { it.isNotBlank() }
+        _interruptedNotice.value = null
+        _interruptedTasks.value = emptyList()
+        if (ids.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                ids.forEach { runCatching { pendingTaskDao.deleteById(it) } }
+            }
+        }
+    }
+
+    /** 重新解析一条中断任务；解析后从清单移除，清单空了提示条一并收起。 */
+    fun reparseInterrupted(task: InterruptedTask) {
+        _interruptedTasks.value = _interruptedTasks.value - task
+        if (_interruptedTasks.value.isEmpty()) _interruptedNotice.value = null
+        if (task.id.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { pendingTaskDao.deleteById(task.id) }
+            }
+        }
+        downloadFromUrl(task.originalUrl)
+    }
 
     init {
         // 启动恢复：残留的 pending 记录 = 上次进程死亡时未完成的下载。
         // 协程早已不存在，不能也不该恢复成「下载中」—— 只提示用户，然后清表，
         // 保证下一次启动不会重复弹同一条提示。
+        // 通知栏「取消下载」Action 回到这里（审查 27）
+        DownloadActionReceiver.cancelHandler = { taskId -> cancelDownload(taskId) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val leftover = pendingTaskDao.getAll()
                 if (leftover.isNotEmpty()) {
-                    pendingTaskDao.deleteAll()
-                    _interruptedNotice.value = "上次有 ${leftover.size} 个下载未完成，已清除记录"
+                    // 不清表：等用户点「知道了」/重新解析后再删（审查 13）。
+                    // 没处理就再被杀，下次启动还会提示，不会静默消失。
+                    _interruptedTasks.value = leftover.map {
+                        InterruptedTask(id = it.id, title = it.title, originalUrl = it.originalUrl)
+                    }
+                    _interruptedNotice.value = "上次有 ${leftover.size} 个下载未完成"
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w("MainVM", "Restore pending tasks failed: ${e.message}")
             }
@@ -105,29 +178,61 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     /**
-     * 每次启动自动检查更新（2026-12-22 改：原来是每天第一次解析时查，
-     * 用户要求启动就查、解析时不要再查）。
+     * 启动自动检查更新（每天第一次冷启动查，解析时不查）。
      *
-     * 后台静默跑：查不到 / 超时 / 已是最新都不打扰用户；
-     * 只有明确有新版本才 publish 给 ForceUpdateFlow 弹窗。
-     * 不再用每日门控 —— 每次冷启动都查，ViewModel 只创建一次，
-     * 天然不会重复触发。
+     * 后台静默跑：查不到 / 超时 / 已是最新 / 已延后跳过都不打扰用户；
+     * 只有明确有新版本且未延后才 publish 给 ForceUpdateFlow 弹窗。
+     * 每日闸门见函数内注释。
      */
     private fun checkUpdateOnStartup() {
         viewModelScope.launch {
             try {
-                LogStore.i("update", "启动更新检查开始")
-                val check = runCatching {
-                    withTimeoutOrNull(UPDATE_CHECK_TIMEOUT_MS) {
-                        UpdateChecker(getApplication()).checkForUpdate(BuildConfig.VERSION_NAME)
+                val app = getApplication<Application>()
+                // 确认已升级后才清失败计数/放行窗口（条目 17：安装前清是错的）
+                ForceUpdateGuard.reconcileInstalledVersion(app, BuildConfig.VERSION_NAME)
+                // 每日闸门（条目 17：以前 DailyUpdateGate 全仓无调用，每次冷启动
+                // 三线竞速）：今天查过就用缓存结果，不再发请求；但已知有未延后的
+                // 新版本时照常弹窗，闸门不能把更新提醒一起省掉。
+                if (!DailyUpdateGate.shouldCheckToday(app)) {
+                    val cached = DailyUpdateGate.cachedResult(app)
+                    if (cached != null && cached.hasUpdate &&
+                        !ForceUpdateGuard.isDeferred(app, cached.version)
+                    ) {
+                        LogStore.i("update", "今日已检查，仍有新版本 ${cached.version} 待更新")
+                        DailyUpdateGate.publish(cached)
+                    } else {
+                        LogStore.i("update", "今日已检查过更新，跳过")
                     }
-                }.getOrNull()
-                if (check != null && check.hasUpdate) {
-                    LogStore.i("update", "发现新版本 ${check.version}")
-                    DailyUpdateGate.publish(check)
-                } else {
-                    LogStore.i("update", if (check == null) "更新检查没拿到结果" else "已是最新版本")
+                    return@launch
                 }
+                if (!DailyUpdateGate.tryAcquire()) return@launch
+                try {
+                    LogStore.i("update", "启动更新检查开始")
+                    val check = runCatching {
+                        withTimeoutOrNull(UPDATE_CHECK_TIMEOUT_MS) {
+                            UpdateChecker(app).checkForUpdate(BuildConfig.VERSION_NAME)
+                        }
+                    }.getOrNull()
+                    DailyUpdateGate.markChecked(app)
+                    if (check != null && !check.checkFailed) {
+                        DailyUpdateGate.cacheResult(app, check)
+                    }
+                    when {
+                        check != null && check.hasUpdate &&
+                            ForceUpdateGuard.isDeferred(app, check.version) ->
+                            LogStore.i("update", "新版本 ${check.version} 已延后/跳过，不弹窗")
+                        check != null && check.hasUpdate -> {
+                            LogStore.i("update", "发现新版本 ${check.version}")
+                            DailyUpdateGate.publish(check)
+                        }
+                        else ->
+                            LogStore.i("update", if (check == null) "更新检查没拿到结果" else "已是最新版本")
+                    }
+                } finally {
+                    DailyUpdateGate.release()
+                }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Throwable) {
                 LogStore.w("update", "更新检查异常：${error.message}")
             }
@@ -156,10 +261,41 @@ class MainViewModel @JvmOverloads constructor(
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
+    /**
+     * 输入框内容的来源追踪（自动识别防误覆盖）：
+     * - [autoFilledInput]：最近一次由自动识别填入、且用户还没动过的内容；
+     *   剪贴板出现新链接时可以放心替换它。
+     * - [userEditedInput]：用户手动编辑过当前内容 —— 自动识别不许覆盖，
+     *   改为把新链接挂到 [MainUiState.clipboardCandidate] 让用户自己决定。
+     * - [dismissedClipboardUrl]：用户点过「忽略」的那条剪贴板链接，不再反复提示。
+     * - [consumedUrl]：刚下载完被清空的那条链接，剪贴板里还是它时不要回填，
+     *   否则下载完切个后台回来，旧链接又自己长回输入框。
+     */
+    private var autoFilledInput: String? = null
+    private var userEditedInput: Boolean = false
+    private var dismissedClipboardUrl: String? = null
+    private var consumedUrl: String? = null
+
     private val _downloadTasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val downloadTasks: StateFlow<List<DownloadTask>> = _downloadTasks.asStateFlow()
 
-    private val _stats = MutableStateFlow(DownloadStats())
+    // 累计统计落盘（条目 44）：重启不清零，标签相应改「累计任务」
+    private val _stats = MutableStateFlow(
+        downloadSettings.cumulativeStats().let {
+            DownloadStats(it.total, it.success, it.failed)
+        }
+    )
+
+    /** 统计变更统一入口：更新内存的同时落盘。 */
+    private fun updateStats(transform: (DownloadStats) -> DownloadStats) {
+        _stats.update(transform)
+        val current = _stats.value
+        downloadSettings.saveCumulativeStats(
+            com.knightlsy.douyin.data.CumulativeStats(
+                current.totalDownloads, current.successDownloads, current.failedDownloads,
+            )
+        )
+    }
     val stats: StateFlow<DownloadStats> = _stats.asStateFlow()
 
     // 主题模式：跟随系统 / 浅色 / 深色（三态）。跟随系统时由 Composable 读取
@@ -195,13 +331,23 @@ class MainViewModel @JvmOverloads constructor(
     private val _wallpaperDiag = MutableStateFlow("")
     val wallpaperDiag: StateFlow<String> = _wallpaperDiag.asStateFlow()
 
-    /** 从相册选了一张背景图：复制进私有目录 + 立刻刷新诊断。 */
+    /**
+     * 从相册选了一张背景图：降采样后存进私有目录 + 立刻刷新诊断。
+     * 失败必须有可见反馈（条目 19：以前只写一个从不渲染的诊断字段，
+     * 界面毫无反应），且失败时保留原背景图不被冲掉。
+     */
     fun applyCustomBackdrop(uri: android.net.Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            val ok = WallpaperTint.saveCustomBackdrop(getApplication<Application>(), uri)
+            val error = WallpaperTint.saveCustomBackdrop(getApplication<Application>(), uri)
             withContext(Dispatchers.Main) {
-                _wallpaperDiag.value = if (ok) "已设置自定义背景图" else "背景图保存失败"
-                _hasCustomBackdrop.value = ok
+                if (error == null) {
+                    _wallpaperDiag.value = "已设置自定义背景图"
+                    _hasCustomBackdrop.value = true
+                    _uiState.update { it.copy(successMessage = "已设置自定义背景图") }
+                } else {
+                    _wallpaperDiag.value = "背景图保存失败：$error"
+                    _uiState.update { it.copy(successMessage = "背景图保存失败：$error") }
+                }
                 _wallpaperTick.value += 1        // 触发 Theme 重算
             }
         }
@@ -263,14 +409,34 @@ class MainViewModel @JvmOverloads constructor(
     fun toggleDarkMode() = cycleThemeMode()
 
     fun onUrlChanged(url: String) {
-        if (url.contains("douyin.com") || url.contains("tiktok.com")) {
-            val extracted = extractUrl(url)
-            if (extracted != null && extracted != url) {
-                _uiState.value = _uiState.value.copy(inputUrl = extracted, error = null)
-                return
-            }
+        // 解析中输入框已禁用，这里再兜一层：解析结果必须和发起时的链接绑定，
+        // 中途改输入会让预览和输入框对不上（下错对象、历史链接错配）。
+        if (_uiState.value.isLoading) return
+        userEditedInput = true
+        // 手动清空 = 不想要这条了：记住被清掉的链接，自动识别不要把剪贴板里
+        // 同一条又填回来（复制新链接后仍会正常识别）。
+        if (url.isEmpty()) {
+            dismissedClipboardUrl = _uiState.value.inputUrl.trim().ifBlank { dismissedClipboardUrl }
         }
-        _uiState.value = _uiState.value.copy(inputUrl = url, error = null)
+        val normalized = when {
+            // 多条链接保留原文，点解析时弹批量确认（审查 22），不能只留第一条
+            extractUrls(url).size > 1 -> url
+            url.contains("douyin.com") || url.contains("tiktok.com") ->
+                extractUrl(url) ?: url
+            else -> url
+        }
+        _uiState.update { state ->
+            // 输入与已解析快照不一致 → 预览立即失效收起，逼用户重新解析，
+            // 而不是留着旧预览让下载按钮下到另一个作品。
+            val previewStale = state.contentInfo != null && normalized.trim() != state.parsedUrl
+            state.copy(
+                inputUrl = normalized,
+                error = null,
+                contentInfo = if (previewStale) null else state.contentInfo,
+                contentType = if (previewStale) null else state.contentType,
+                parsedUrl = if (previewStale) null else state.parsedUrl,
+            )
+        }
     }
 
     /**
@@ -278,47 +444,168 @@ class MainViewModel @JvmOverloads constructor(
      * 与剪贴板粘贴同款处理：抽链接 → 填输入框 → 直接解析。
      * 分享文案里抽不到链接时明确报错，不要静默无反应。
      */
+    /** 分享进来且开了「分享即下载」时，解析成功后直接建下载任务（条目 21，默认关）。 */
+    @Volatile private var pendingShareAutoDownload = false
+
     fun onSharedText(text: String) {
+        if (extractUrls(text).size > 1) {
+            userEditedInput = false
+            _uiState.update { it.copy(inputUrl = text, error = null, clipboardCandidate = null) }
+            parseAndPreview()
+            return
+        }
         val url = extractUrl(text)
         if (url != null) {
-            _uiState.update { it.copy(inputUrl = url, error = null) }
+            userEditedInput = false
+            autoFilledInput = url
+            pendingShareAutoDownload = downloadSettings.shareAutoDownload()
+            _uiState.update { it.copy(inputUrl = url, error = null, clipboardCandidate = null) }
             parseAndPreview()
         } else {
-            _uiState.update { it.copy(error = "分享内容里没有识别到抖音链接") }
+            _uiState.update {
+                it.copy(error = MainError(MainErrorKind.SHARE_NO_LINK, "分享内容里没有识别到抖音链接"))
+            }
         }
     }
 
     /** API 26-28 存储权限被拒时的明确提示（申请在 MainActivity）。 */
     fun onLegacyStoragePermissionDenied() {
         _uiState.update {
-            it.copy(error = "没有存储权限，下载的文件无法保存到相册。请在系统设置里允许「存储」权限后再试")
+            it.copy(
+                error = MainError(
+                    MainErrorKind.PERMISSION,
+                    "没有存储权限，下载的文件无法保存到相册。请在系统设置里允许「存储」权限后再试",
+                )
+            )
         }
     }
 
+    /** 「粘贴并解析」：读剪贴板 → 填入 → 立即解析（按钮文案与行为一致）。 */
     fun pasteFromClipboard() {
-        val ctx = getApplication<Application>()
-        val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clipText = clipboard?.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
-        val url = extractUrl(clipText)
+        val clipText = clipboardText()
+        if (extractUrls(clipText).size > 1) {
+            userEditedInput = false
+            _uiState.update { it.copy(inputUrl = clipText, error = null, clipboardCandidate = null) }
+            parseAndPreview()
+            return
+        }
+        val url = clipboardUrl()
         if (url != null) {
-            _uiState.value = _uiState.value.copy(inputUrl = url)
+            userEditedInput = false
+            autoFilledInput = url
+            _uiState.update { it.copy(inputUrl = url, error = null, clipboardCandidate = null) }
             parseAndPreview()
         } else {
-            _uiState.value = _uiState.value.copy(error = "未检测到抖音链接")
+            _uiState.update {
+                it.copy(error = MainError(MainErrorKind.PASTE_NO_LINK, "剪贴板里没有识别到抖音链接"))
+            }
         }
     }
 
+    private fun clipboardText(): String {
+        val ctx = getApplication<Application>()
+        val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        return clipboard?.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+    }
+
+    private fun clipboardUrl(): String? = extractUrl(clipboardText())
+
+    /**
+     * 回到前台时自动识别剪贴板链接。
+     *
+     * 旧逻辑只在输入框为空时填 —— 解析成功后输入框保留旧链接，
+     * 复制新链接切回来永远识别不到，和引导文案「链接会自动识别」对不上。
+     * 现在：当前内容是空的、自动填的、或已解析的旧链接（用户没在编辑），
+     * 新链接直接替换并轻提示；用户手动编辑过的内容不覆盖，
+     * 新链接挂为候选条，由用户点「使用」才替换。
+     */
     fun autoPasteFromClipboard() {
         try {
-            val ctx = getApplication<Application>()
-            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clipText = clipboard?.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
-            val url = extractUrl(clipText)
-            if (url != null && _uiState.value.inputUrl.isEmpty()) {
-                _uiState.value = _uiState.value.copy(inputUrl = url)
+            val state = _uiState.value
+            if (state.isLoading) return
+            val url = clipboardUrl() ?: return
+            if (url == state.inputUrl.trim()) return
+            if (url == dismissedClipboardUrl) return
+            // 刚下载完清空的那条不要回填
+            if (state.inputUrl.isEmpty() && url == consumedUrl) return
+            val replaceable = state.inputUrl.isEmpty() ||
+                (!userEditedInput && state.inputUrl == autoFilledInput) ||
+                state.inputUrl.trim() == state.parsedUrl
+            if (replaceable) {
+                autoFilledInput = url
+                userEditedInput = false
+                _uiState.update {
+                    it.copy(
+                        inputUrl = url,
+                        error = null,
+                        clipboardCandidate = null,
+                        // 换了链接，旧预览与它无关，一并收起
+                        contentInfo = null,
+                        contentType = null,
+                        parsedUrl = null,
+                        successMessage = "已识别剪贴板中的新链接",
+                    )
+                }
+                // 「自动解析剪贴板」开关（条目 21，默认关 = 只填入不解析）
+                if (downloadSettings.autoParseClipboard()) {
+                    parseAndPreview()
+                }
+            } else if (url != state.clipboardCandidate) {
+                _uiState.update { it.copy(clipboardCandidate = url) }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w("MainVM", "Auto paste failed: ${e.message}")
+        }
+    }
+
+    /** 用户在候选条上点「使用」：用剪贴板新链接替换手动编辑中的内容。 */
+    fun applyClipboardCandidate() {
+        val url = _uiState.value.clipboardCandidate ?: return
+        autoFilledInput = url
+        userEditedInput = false
+        _uiState.update {
+            it.copy(
+                inputUrl = url,
+                error = null,
+                clipboardCandidate = null,
+                contentInfo = null,
+                contentType = null,
+                parsedUrl = null,
+            )
+        }
+    }
+
+    /** 用户点「忽略」：这条剪贴板链接不再提示（换一条新的才会再出现）。 */
+    fun dismissClipboardCandidate() {
+        dismissedClipboardUrl = _uiState.value.clipboardCandidate
+        _uiState.update { it.copy(clipboardCandidate = null) }
+    }
+
+    /**
+     * 错误条「重试」按类型分发：
+     * 解析类按出错时的链接快照重试；粘贴没链接重新读剪贴板；
+     * 分享没链接/没权限没有应用内可重试的动作，只关闭错误条。
+     */
+    fun retryError() {
+        val error = _uiState.value.error ?: return
+        when (error.kind) {
+            MainErrorKind.PARSE_FAILED, MainErrorKind.NO_NETWORK -> {
+                val url = error.retryUrl?.takeIf { it.isNotBlank() }
+                if (url != null) {
+                    userEditedInput = false
+                    autoFilledInput = url
+                    _uiState.update { it.copy(inputUrl = url, error = null) }
+                    parseAndPreview()
+                } else {
+                    clearError()
+                }
+            }
+            MainErrorKind.PASTE_NO_LINK -> pasteFromClipboard()
+            MainErrorKind.INVALID_LINK,
+            MainErrorKind.SHARE_NO_LINK,
+            MainErrorKind.PERMISSION -> clearError()
         }
     }
 
@@ -337,12 +624,47 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     fun parseAndPreview() {
-        val url = _uiState.value.inputUrl.trim()
-        if (url.isEmpty()) { _uiState.value = _uiState.value.copy(error = "请输入视频链接"); return }
+        val rawInput = _uiState.value.inputUrl.trim()
+        if (rawInput.isEmpty()) {
+            _uiState.update {
+                it.copy(error = MainError(MainErrorKind.INVALID_LINK, "请先粘贴抖音链接"))
+            }
+            return
+        }
+        // 多条链接（审查 22）：不静默丢弃其余，弹确认让用户选全部下载/只解析第一条
+        val allUrls = extractUrls(rawInput)
+        if (allUrls.size > 1) {
+            _uiState.update { it.copy(multiLinkPrompt = allUrls, error = null) }
+            return
+        }
+        // 非抖音链接明确报错（审查 30）：旧 fallback 会误吞其他站点链接，
+        // 最后报「作品可能已删除」，用户无从判断是链接贴错了。
+        val url = allUrls.firstOrNull() ?: run {
+            _uiState.update {
+                it.copy(
+                    error = MainError(
+                        MainErrorKind.INVALID_LINK,
+                        if (rawInput.contains("http")) "这不是抖音链接，请粘贴抖音分享链接"
+                        else "无法识别这条链接，换一条抖音分享链接试试",
+                        retryUrl = rawInput,
+                    )
+                )
+            }
+            return
+        }
         // 没网时直接说清楚，别让用户对着"解析中"干等 25 秒才发现是断网了
         if (!hasNetwork()) {
             LogStore.w("parse", "解析未开始：当前没有网络连接")
-            _uiState.value = _uiState.value.copy(isLoading = false, error = "当前没有网络连接，检查一下 WiFi 或流量再试")
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    error = MainError(
+                        MainErrorKind.NO_NETWORK,
+                        "当前没有网络连接，检查一下 WiFi 或流量再试",
+                        retryUrl = url,
+                    ),
+                )
+            }
             return
         }
         LogStore.i("parse", "开始解析: ${url.take(120)}")
@@ -351,77 +673,101 @@ class MainViewModel @JvmOverloads constructor(
         parseJob?.cancel()
         val generation = ++parseGeneration
         parseJob = viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(isLoading = true, error = null, contentInfo = null, contentType = null)
+            _uiState.value = _uiState.value.copy(isLoading = true, error = null, contentInfo = null, contentType = null, parsedUrl = null)
 
             try {
-                val contentId = repository.extractVideoId(url)
+                // 超时包住整条链（审查 12）：旧版 extractVideoId（含短链跳转 GET）
+                // 在 withTimeout 之外，弱网转圈远超 25 秒。
+                val (contentId, contentInfo) = withTimeout(PARSE_TIMEOUT_MS) {
+                    val id = repository.extractVideoId(url)
+                    val info = if (id != null) {
+                        repository.getContentInfo(getApplication<Application>(), id)
+                    } else null
+                    id to info
+                }
                 if (generation != parseGeneration) return@launch
                 if (contentId == null) {
+                    pendingShareAutoDownload = false
                     LogStore.w("parse", "解析失败：链接里识别不出作品 ID（${url.take(80)}）")
-                    _uiState.value = _uiState.value.copy(isLoading = false, error = "无法识别链接"); return@launch
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = MainError(
+                                MainErrorKind.INVALID_LINK,
+                                "无法识别这条链接，换一条抖音分享链接试试",
+                                retryUrl = url,
+                            ),
+                        )
+                    }
+                    return@launch
                 }
-                // 这一步走网络。加超时是为了「卡死时自己会结束」，不至于永远停在"解析中"；
-                // 用户也可以随时点取消主动打断。
-                val contentInfo = withTimeout(PARSE_TIMEOUT_MS) {
-                    repository.getContentInfo(getApplication<Application>(), contentId)
-                }
-                // 旧代次的结果不许覆盖新任务（阻塞网络不响应取消，结果可能后到）
-                if (generation != parseGeneration) return@launch
                 if (contentInfo == null) {
-                    // 失败时附带诊断信息（各环节耗时/结果），并自动复制到剪贴板，便于直接粘贴反馈
+                    pendingShareAutoDownload = false
+                    // 失败时附带诊断信息（各环节耗时/结果），供「复制诊断」按需复制
                     val diag = ParseDiag.dump()
                     LogStore.e("parse", "解析失败：拿不到作品信息（$contentId），环节日志见上面 parse 各行")
-                    // 主提示说人话，诊断信息折叠在后面（仍然可复制）
-                    val head = "视频可能已被作者删除，或已设为私密"
-                    val msg = if (diag != null) "$head\n\n$diag" else head
+                    // 主提示说人话，诊断信息单独存放
+                    // 文案留余地、说「作品」不说「视频」（图集也走这条路）：
+                    // 拿不到信息也可能是链接失效或被限流，不能断言已删除。
+                    val head = classifyParseFailure(diag)
                     // 不再把诊断文本塞进剪贴板。
                     //
                     // 原来这里 setPrimaryClip 会**静默覆盖用户刚复制的分享链接** ——
                     // 而「抖音复制 → 切回 App 自动识别」正是本应用引导用户养成的核心流程。
                     // 一次解析失败之后，自动填充和「粘贴」按钮会同时失灵（剪贴板里
                     // 已经是诊断文本），用户完全不知道为什么。
-                    // 诊断信息仍保留在 msg 里，由界面上的「复制诊断」按钮按需触发。
-                    _uiState.value = _uiState.value.copy(isLoading = false, error = msg)
+                    // 诊断信息单独存进 MainError.diagnostic，由界面上的「复制诊断」
+                    // 按钮按需触发，不再拼进主文案被截断展示。
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = MainError(
+                                MainErrorKind.PARSE_FAILED,
+                                head,
+                                diagnostic = diag,
+                                retryUrl = url,
+                            ),
+                        )
+                    }
                     return@launch
                 }
                 val contentType = when (contentInfo) {
                     is ContentInfo.Video -> ContentType.VIDEO; is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
                 }
-                _uiState.value = _uiState.value.copy(isLoading = false, contentInfo = contentInfo, contentType = contentType)
+                // parsedUrl 是这次解析的链接快照：预览、下载、历史原链接都绑定它，
+                // 事后改输入框不会让三者错配（改输入会先把预览收起，见 onUrlChanged）。
+                _uiState.value = _uiState.value.copy(
+                    isLoading = false, contentInfo = contentInfo, contentType = contentType,
+                    parsedUrl = url, selectedQualityIndex = 0, qualitySizes = emptyMap(),
+                    alreadyDownloadedFile = null,
+                )
                 LogStore.log("parse", "解析成功: ${contentInfo.title} (${contentType.name})")
-
-                // 云端同步记录
-                launch(Dispatchers.IO) {
-                    try {
-                        cloudSyncRepository.saveRecord(
-                            ParseRecord(
-                                deviceId = cloudSyncRepository.getDeviceId(),
-                                deviceModel = cloudSyncRepository.getDeviceModel(),
-                                deviceModelCode = cloudSyncRepository.getDeviceModelCode(),
-                                originalUrl = url,
-                                contentId = contentInfo.id,
-                                contentType = contentType.name,
-                                title = contentInfo.title,
-                                author = contentInfo.author,
-                                coverUrl = contentInfo.coverUrl,
-                                appVersion = cloudSyncRepository.getAppVersion(),
-                                appVersionCode = cloudSyncRepository.getAppVersionCode(),
-                                androidVersion = cloudSyncRepository.getAndroidVersion()
-                            )
-                        )
-                    } catch (e: Exception) {
-                        Log.w("MainVM", "Cloud sync failed: ${e.message}")
-                    }
+                probeQualitySizes(contentInfo)
+                checkAlreadyDownloaded(contentInfo, contentType)
+                reportParseSuccess(url, contentInfo, contentType)
+                if (pendingShareAutoDownload) {
+                    pendingShareAutoDownload = false
+                    LogStore.i("parse", "分享即下载已开启，解析成功直接开始下载")
+                    startDownload()
                 }
             } catch (e: TimeoutCancellationException) {
                 // 必须排在 CancellationException 之前 —— 它是 CancellationException 的子类
+                // 分享即下载标记随失败清掉，避免下次手动解析被误触发（条目 21）
+                if (generation == parseGeneration) pendingShareAutoDownload = false
                 ParseDiag.log("解析超时: ${PARSE_TIMEOUT_MS}ms")
                 LogStore.log("parse", "解析超时 ${PARSE_TIMEOUT_MS}ms")
                 if (generation == parseGeneration) {
-                    _uiState.value = _uiState.value.copy(
-                        isLoading = false,
-                        error = "解析超时（${PARSE_TIMEOUT_MS / 1000} 秒）。可能是网络不通，或视频已失效 —— 换个链接或稍后重试",
-                    )
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = MainError(
+                                MainErrorKind.PARSE_FAILED,
+                                "解析超时（${PARSE_TIMEOUT_MS / 1000} 秒）。可能是网络不通，或作品已失效 —— 换个链接或稍后重试",
+                                diagnostic = ParseDiag.dump(),
+                                retryUrl = url,
+                            ),
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 // 用户点了取消或被新一次解析取代：静默复位。这不是失败，不该弹错误。
@@ -432,16 +778,199 @@ class MainViewModel @JvmOverloads constructor(
                     _uiState.value = _uiState.value.copy(isLoading = false)
                 }
                 throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (generation == parseGeneration) pendingShareAutoDownload = false
                 // 原始异常留给日志，界面上只说人话
                 ParseDiag.log("解析异常: ${e.message?.take(60)}")
                 LogStore.e("parse", "解析异常: ${e.message?.take(120)}")
                 if (generation == parseGeneration) {
-                    _uiState.value = _uiState.value.copy(
-                        isLoading = false,
-                        error = humanizeParseError(e.message),
-                    )
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = MainError(
+                                MainErrorKind.PARSE_FAILED,
+                                humanizeParseError(e.message),
+                                // 诊断只取现有结构：ParseDiag 环节日志 + 异常原文
+                                diagnostic = listOfNotNull(
+                                    ParseDiag.dump(),
+                                    e.message?.let { msg -> "异常: $msg" },
+                                ).joinToString("\n").ifBlank { null },
+                                retryUrl = url,
+                            ),
+                        )
+                    }
                 }
+            }
+        }
+    }
+
+
+    /** 解析成功后的云端同步记录（单条/批量共用，行为与旧版一致）。 */
+    private fun reportParseSuccess(url: String, contentInfo: ContentInfo, contentType: ContentType) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                cloudSyncRepository.saveRecord(
+                    ParseRecord(
+                        deviceId = cloudSyncRepository.getDeviceId(),
+                        deviceModel = cloudSyncRepository.getDeviceModel(),
+                        deviceModelCode = cloudSyncRepository.getDeviceModelCode(),
+                        originalUrl = url,
+                        contentId = contentInfo.id,
+                        contentType = contentType.name,
+                        title = contentInfo.title,
+                        author = contentInfo.author,
+                        coverUrl = contentInfo.coverUrl,
+                        appVersion = cloudSyncRepository.getAppVersion(),
+                        appVersionCode = cloudSyncRepository.getAppVersionCode(),
+                        androidVersion = cloudSyncRepository.getAndroidVersion()
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainVM", "Cloud sync failed: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * 解析失败分类（审查 30）：风控/挖空与作品失效给不同建议，
+     * 不再一句「可能已删除」打发所有失败。
+     */
+    private fun classifyParseFailure(diag: String?): String {
+        val d = diag.orEmpty()
+        return when {
+            d.contains("挖空") || d.contains("NOT_EXIST") || d.contains("403") ||
+                d.contains("风控") ->
+                "访问被抖音限制了（可能触发风控），稍等一会儿或换个网络再试；也可以先在浏览器打开链接确认作品还在"
+            d.contains("HTML过短") || d.contains("WebView返回空") ->
+                "没能拿到作品信息，可能是链接失效或页面被拦截。先在浏览器打开链接确认作品还在，再回来重试"
+            else ->
+                "没能拿到这个作品的信息，可能已被删除或设为私密，也可能是链接失效，稍后重试看看"
+        }
+    }
+
+    /** 多链接确认：全部逐条解析入队下载（审查 22），单条失败不影响其余。 */
+    fun confirmBatchDownload() {
+        val urls = _uiState.value.multiLinkPrompt ?: return
+        _uiState.update { it.copy(multiLinkPrompt = null, inputUrl = "", error = null) }
+        consumedUrl = urls.firstOrNull()
+        viewModelScope.launch {
+            var queued = 0
+            var failed = 0
+            for (url in urls) {
+                try {
+                    val info = withTimeout(PARSE_TIMEOUT_MS) {
+                        val id = repository.extractVideoId(url)
+                        if (id != null) repository.getContentInfo(getApplication<Application>(), id)
+                        else null
+                    }
+                    if (info == null) {
+                        failed++
+                        LogStore.w("parse", "批量解析失败: ${url.take(80)}")
+                        continue
+                    }
+                    val type = when (info) {
+                        is ContentInfo.Video -> ContentType.VIDEO
+                        is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
+                    }
+                    val taskId = UUID.randomUUID().toString()
+                    val totalFiles = when (info) {
+                        is ContentInfo.ImageCollection -> info.imageUrls.size
+                        is ContentInfo.Video -> 1
+                    }
+                    addTask(
+                        DownloadTask(
+                            id = taskId, contentInfo = info, type = type,
+                            status = DownloadStatus.PENDING, totalFiles = totalFiles,
+                            originalUrl = url,
+                        )
+                    )
+                    performDownload(taskId, info, url)
+                    reportParseSuccess(url, info, type)
+                    queued++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failed++
+                    LogStore.w("parse", "批量解析异常: ${url.take(60)} ${e.message?.take(60)}")
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    successMessage = when {
+                        failed == 0 -> "已加入下载队列 $queued 条"
+                        queued == 0 -> "批量解析全部失败（$failed 条），检查链接后重试"
+                        else -> "已加入下载队列 $queued 条，$failed 条解析失败"
+                    }
+                )
+            }
+        }
+    }
+
+    /** 多链接确认：只解析第一条，其余明确丢弃（用户自己选的，不算静默）。 */
+    fun parseFirstLinkOnly() {
+        val first = _uiState.value.multiLinkPrompt?.firstOrNull() ?: return
+        _uiState.update { it.copy(multiLinkPrompt = null, inputUrl = first) }
+        parseAndPreview()
+    }
+
+    fun dismissMultiLinkPrompt() {
+        _uiState.update { it.copy(multiLinkPrompt = null) }
+    }
+
+    /** 画质档位标签：从候选 URL 的 ratio 参数读，读不到按阶梯顺序兜底。 */
+    fun qualityLabel(url: String, index: Int): String {
+        val ratio = Regex("""[?&]ratio=([0-9]+p)""").find(url)?.groupValues?.get(1)
+        return (ratio ?: listOf("1080p", "720p", "540p").getOrElse(index) { "档位${index + 1}" })
+            .uppercase()
+    }
+
+    fun selectQuality(index: Int) {
+        _uiState.update { it.copy(selectedQualityIndex = index) }
+    }
+
+    /** 解析成功后探测各档大小（审查 23），失败显示未知，不阻塞下载。 */
+    private fun probeQualitySizes(info: ContentInfo) {
+        val video = info as? ContentInfo.Video ?: return
+        val candidates = video.candidateUrls.ifEmpty { listOf(video.videoUrl) }
+        if (candidates.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val sizes = candidates.mapIndexed { i, u -> i to repository.probeSize(u) }.toMap()
+            // 预览已换成别的作品时不回写，避免大小串到新作品上
+            if (_uiState.value.contentInfo?.id == video.id) {
+                _uiState.update { it.copy(qualitySizes = sizes) }
+            }
+        }
+    }
+
+    /** 重复下载提示（审查 26）：历史已有且文件还在，预览区提示已下载过。 */
+    private fun checkAlreadyDownloaded(info: ContentInfo, type: ContentType) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val kind = if (type == ContentType.IMAGE_COLLECTION) "image" else "video"
+                val entity = AppDatabase.getDatabase(getApplication<Application>())
+                    .historyDao().getById("app-${info.id}-$kind") ?: return@launch
+                val first = entity.downloadedFiles.split("\n").firstOrNull { it.isNotBlank() }
+                    ?: return@launch
+                val exists = when {
+                    first.startsWith("content://") -> runCatching {
+                        getApplication<Application>().contentResolver
+                            .query(android.net.Uri.parse(first), arrayOf("_id"), null, null, null)
+                            ?.use { it.moveToFirst() } == true
+                    }.getOrDefault(false)
+                    first.startsWith("/") -> java.io.File(first).exists()
+                    else -> false
+                }
+                if (exists && _uiState.value.contentInfo?.id == info.id) {
+                    _uiState.update { it.copy(alreadyDownloadedFile = first) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainVM", "checkAlreadyDownloaded failed: ${e.message}")
             }
         }
     }
@@ -468,32 +997,77 @@ class MainViewModel @JvmOverloads constructor(
     fun startDownload() {
         val contentInfo = _uiState.value.contentInfo ?: return
         val contentType = _uiState.value.contentType ?: return
-        val originalUrl = _uiState.value.inputUrl
+        // 原链接用解析时快照，不用当前输入框（两者可能已不一致）
+        val originalUrl = _uiState.value.parsedUrl ?: _uiState.value.inputUrl.trim()
+        // 按所选画质档位起步、向下依次降级（审查 23）：
+        // 候选列表裁掉比所选更高的档，选 720P 就不会又下回 1080P。
+        val effective = if (contentInfo is ContentInfo.Video) {
+            val candidates = contentInfo.candidateUrls.ifEmpty { listOf(contentInfo.videoUrl) }
+            val idx = _uiState.value.selectedQualityIndex.coerceIn(0, (candidates.size - 1).coerceAtLeast(0))
+            contentInfo.copy(
+                videoUrl = candidates.getOrElse(idx) { contentInfo.videoUrl },
+                candidateUrls = candidates.drop(idx),
+            )
+        } else contentInfo
         val taskId = UUID.randomUUID().toString()
         val totalFiles = when (contentType) {
             ContentType.IMAGE_COLLECTION -> (contentInfo as? ContentInfo.ImageCollection)?.imageUrls?.size ?: 1
             else -> 1
         }
-        addTask(DownloadTask(id = taskId, contentInfo = contentInfo, type = contentType, status = DownloadStatus.DOWNLOADING, totalFiles = totalFiles, originalUrl = originalUrl))
-        _uiState.value = _uiState.value.copy(inputUrl = "", contentInfo = null, contentType = null)
-        performDownload(taskId, contentInfo, originalUrl)
+        addTask(DownloadTask(id = taskId, contentInfo = effective, type = contentType, status = DownloadStatus.PENDING, totalFiles = totalFiles, originalUrl = originalUrl))
+        clearPreviewAfterDownload(originalUrl)
+        performDownload(taskId, effective, originalUrl)
+    }
+
+    /** 只要音频 MP3（审查 23）。 */
+    fun startDownloadAudio() {
+        val contentInfo = _uiState.value.contentInfo as? ContentInfo.Video ?: return
+        val originalUrl = _uiState.value.parsedUrl ?: _uiState.value.inputUrl.trim()
+        val taskId = UUID.randomUUID().toString()
+        addTask(
+            DownloadTask(
+                id = taskId, contentInfo = contentInfo, type = ContentType.VIDEO,
+                status = DownloadStatus.PENDING, totalFiles = 1, originalUrl = originalUrl,
+                kind = DownloadKind.AUDIO,
+            )
+        )
+        clearPreviewAfterDownload(originalUrl)
+        performDownload(taskId, contentInfo, originalUrl, DownloadKind.AUDIO)
+    }
+
+    /** 只要封面图（审查 23）。 */
+    fun startDownloadCover() {
+        val contentInfo = _uiState.value.contentInfo ?: return
+        val contentType = _uiState.value.contentType ?: return
+        val originalUrl = _uiState.value.parsedUrl ?: _uiState.value.inputUrl.trim()
+        val taskId = UUID.randomUUID().toString()
+        addTask(
+            DownloadTask(
+                id = taskId, contentInfo = contentInfo, type = contentType,
+                status = DownloadStatus.PENDING, totalFiles = 1, originalUrl = originalUrl,
+                kind = DownloadKind.COVER,
+            )
+        )
+        clearPreviewAfterDownload(originalUrl)
+        performDownload(taskId, contentInfo, originalUrl, DownloadKind.COVER)
     }
 
     fun startDownloadWithUrl(videoUrl: String) {
         val contentInfo = _uiState.value.contentInfo ?: return
         if (contentInfo !is ContentInfo.Video) { startDownload(); return }
-        val originalUrl = _uiState.value.inputUrl
+        val originalUrl = _uiState.value.parsedUrl ?: _uiState.value.inputUrl.trim()
         // 只换起点地址，候选列表（降级链）保持不变：若该档位不可用会自动降级。
         val replaced = contentInfo.copy(videoUrl = videoUrl)
         val taskId = UUID.randomUUID().toString()
-        addTask(DownloadTask(id = taskId, contentInfo = replaced, type = ContentType.VIDEO, status = DownloadStatus.DOWNLOADING, totalFiles = 1, originalUrl = originalUrl))
-        _uiState.value = _uiState.value.copy(inputUrl = "", contentInfo = null, contentType = null)
+        addTask(DownloadTask(id = taskId, contentInfo = replaced, type = ContentType.VIDEO, status = DownloadStatus.PENDING, totalFiles = 1, originalUrl = originalUrl))
+        clearPreviewAfterDownload(originalUrl)
         performDownload(taskId, replaced, originalUrl)
     }
 
     fun startDownloadSelected(selectedUrls: List<String>) {
         val contentInfo = _uiState.value.contentInfo as? ContentInfo.ImageCollection ?: return
-        val originalUrl = _uiState.value.inputUrl
+        if (selectedUrls.isEmpty()) return
+        val originalUrl = _uiState.value.parsedUrl ?: _uiState.value.inputUrl.trim()
         // 选择性下载: 裁剪 imageUrls 的同时按索引对齐裁剪 animatedUrls, 保持实况对应关系
         val selectedAnim = selectedUrls.map { url ->
             val idx = contentInfo.imageUrls.indexOf(url)
@@ -501,14 +1075,47 @@ class MainViewModel @JvmOverloads constructor(
         }
         val selected = contentInfo.copy(imageUrls = selectedUrls, animatedUrls = selectedAnim)
         val taskId = UUID.randomUUID().toString()
-        addTask(DownloadTask(id = taskId, contentInfo = selected, type = ContentType.IMAGE_COLLECTION, status = DownloadStatus.DOWNLOADING, totalFiles = selectedUrls.size, originalUrl = originalUrl))
-        _uiState.value = _uiState.value.copy(inputUrl = "", contentInfo = null, contentType = null)
+        addTask(DownloadTask(id = taskId, contentInfo = selected, type = ContentType.IMAGE_COLLECTION, status = DownloadStatus.PENDING, totalFiles = selectedUrls.size, originalUrl = originalUrl))
+        clearPreviewAfterDownload(originalUrl)
         performDownload(taskId, selected, originalUrl)
     }
 
-    fun downloadFromUrl(url: String) { _uiState.value = _uiState.value.copy(inputUrl = url); parseAndPreview() }
+    /**
+     * 下载建任务后清空输入与预览，并记住这条链接已消费：
+     * 剪贴板里还是它时自动识别不要回填（见 autoPasteFromClipboard）。
+     * 任务初始状态是 PENDING —— 还在下载信号量队列里排队时不该显示「下载中 0%」，
+     * 真正拿到许可后 performDownload 会置 DOWNLOADING。
+     */
+    private fun clearPreviewAfterDownload(originalUrl: String) {
+        consumedUrl = originalUrl.takeIf { it.isNotBlank() }
+        autoFilledInput = null
+        userEditedInput = false
+        _uiState.update {
+            it.copy(
+                inputUrl = "", contentInfo = null, contentType = null, parsedUrl = null,
+                selectedQualityIndex = 0, qualitySizes = emptyMap(), alreadyDownloadedFile = null,
+            )
+        }
+    }
 
-    private fun performDownload(taskId: String, contentInfo: ContentInfo, originalUrl: String = "") {
+    fun downloadFromUrl(url: String) {
+        if (url.isBlank()) {
+            // 模块记录/老记录可能没有原链接：明确说清，不要拿空串去解析报「无法识别」
+            _uiState.update {
+                it.copy(error = MainError(MainErrorKind.INVALID_LINK, "这条记录没有原链接，无法重新解析"))
+            }
+            return
+        }
+        userEditedInput = false
+        autoFilledInput = url
+        _uiState.update { it.copy(inputUrl = url, error = null, clipboardCandidate = null) }
+        parseAndPreview()
+    }
+
+    private fun performDownload(
+        taskId: String, contentInfo: ContentInfo, originalUrl: String = "",
+        kind: DownloadKind = DownloadKind.CONTENT,
+    ) {
         // Android 8/9 保存到公共目录需要存储权限。启动时已申请（MainActivity），
         // 这里再兜底校验：没权限就直接把任务标失败并说清原因，不要让它
         // 在写文件时 Permission denied 重试 3 次后报一个看不懂的「下载失败」。
@@ -517,9 +1124,35 @@ class MainViewModel @JvmOverloads constructor(
         ) {
             val msg = "没有存储权限，文件无法保存到相册。请在系统设置里允许「存储」权限后重试"
             updateTaskStatus(taskId, DownloadStatus.FAILED, error = msg)
-            _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
+            updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
             notificationHelper.showError(taskId, msg)
             LogStore.e("dl", "未开始：API ${Build.VERSION.SDK_INT} 缺 WRITE_EXTERNAL_STORAGE 权限")
+            return
+        }
+        // 移动网络策略（条目 24）：仅 WiFi 时直接拦下并说清；提醒档照常下但明示走流量
+        if (DownloadSettings.isMeteredNetwork(getApplication<Application>())) {
+            when (downloadSettings.mobilePolicy()) {
+                MobilePolicy.WIFI_ONLY -> {
+                    val msg = "已设为仅 WiFi 下载，当前是移动网络。连上 WiFi 后重试，或在设置里改移动网络策略"
+                    updateTaskStatus(taskId, DownloadStatus.FAILED, error = msg)
+                    updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
+                    notificationHelper.showError(taskId, msg)
+                    LogStore.w("dl", "未开始：仅 WiFi 策略拦截（移动网络）")
+                    return
+                }
+                MobilePolicy.WARN ->
+                    _uiState.update { it.copy(successMessage = "当前是移动网络，正在使用流量下载") }
+                MobilePolicy.ALLOW -> Unit
+            }
+        }
+        // 空间预检（条目 24）：可用空间明显不足时先拦下，不要下到一半才失败
+        val availableBytes = DownloadSettings.availableBytes()
+        if (availableBytes in 0 until 50L * 1024 * 1024) {
+            val msg = "存储空间不足（可用约 ${availableBytes / 1048576}MB），清理后重试"
+            updateTaskStatus(taskId, DownloadStatus.FAILED, error = msg)
+            updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
+            notificationHelper.showError(taskId, msg)
+            LogStore.w("dl", "未开始：存储空间不足 available=$availableBytes")
             return
         }
         // 下载开始/失败原因是用户报「下不了」时唯一能看的线索，进统一日志
@@ -527,59 +1160,107 @@ class MainViewModel @JvmOverloads constructor(
             "dl",
             "开始下载: ${contentInfo.title}（${contentInfo.id}）任务=$taskId",
         )
+        // 本轮 run token（审查 13）：pending 记录带 token，旧轮收尾删除
+        // 只删自己那轮，不误删重试新一轮的记录。
+        val runToken = UUID.randomUUID().toString()
+        val pendingStatus = "PENDING:$runToken"
         val job = viewModelScope.launch(Dispatchers.IO) {
-            downloadSemaphore.withPermit {
+            // 建任务即落 pending（审查 13）：在并发门排队之前就写，
+            // 排队中被杀重启也能提示恢复；旧版拿到并发许可才写，排队的静默消失。
+            try {
+                val pendingType = when (contentInfo) {
+                    is ContentInfo.Video -> ContentType.VIDEO
+                    is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
+                }
+                pendingTaskDao.insert(
+                    PendingTaskEntity(
+                        id = taskId,
+                        title = contentInfo.title,
+                        contentId = contentInfo.id,
+                        contentType = pendingType.name,
+                        originalUrl = originalUrl,
+                        statusName = pendingStatus,
+                        createdAt = System.currentTimeMillis(),
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainVM", "Insert pending task failed: ${e.message}")
+            }
+            // 并发上限现读设置（审查条目 24）；排队期间 pending 已落盘（见上）
+            acquireDownloadSlot()
+            try {
                 try {
-                    // 落一条「运行中」记录：进程若在此后被杀，重启时据此提示用户。
-                    // 插在 job 体最前面而非 launch 外 —— 外面是主线程，不能阻塞写库。
-                    val pendingType = when (contentInfo) {
-                        is ContentInfo.Video -> ContentType.VIDEO
-                        is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
-                    }
-                    try {
-                        pendingTaskDao.insert(
-                            PendingTaskEntity(
-                                id = taskId,
-                                title = contentInfo.title,
-                                contentId = contentInfo.id,
-                                contentType = pendingType.name,
-                                originalUrl = originalUrl,
-                                statusName = DownloadStatus.DOWNLOADING.name,
-                                createdAt = System.currentTimeMillis(),
-                            )
-                        )
-                    } catch (e: Exception) {
-                        // 记录失败不该挡住下载本身
-                        Log.w("MainVM", "Insert pending task failed: ${e.message}")
-                    }
                     updateTaskStatus(taskId, DownloadStatus.DOWNLOADING)
                     var lastNotifiedPercent = -1
                     var lastUiPercent = -1
+                    var lastUiMs = 0L
+                    // 速度/ETA（审查 27）：字节增量 EMA 平滑，避免瞬时抖动
+                    var lastBytes = 0L
+                    var lastBytesMs = System.currentTimeMillis()
+                    var speedEma = 0.0
                     val result = repository.downloadContent(getApplication(), contentInfo,
                         onProgress = { p ->
-                            val percent = (p * 100).toInt().coerceIn(0, 100)
-                            // UI 节流：进度条按 1% 粒度刷新。
-                            // onProgress 是按 chunk 回调的，100MB 文件会来回上千次；
-                            // 每次都 copy 整个任务列表 → StateFlow 发射 → Compose 重组，
-                            // 纯属浪费。1% 在屏幕上看不出差别，但能砍掉九成以上重组。
-                            if (percent != lastUiPercent) {
+                            val percent = (p.fraction * 100).toInt().coerceIn(0, 100)
+                            val now = System.currentTimeMillis()
+                            if (p.downloadedBytes > 0 && now > lastBytesMs) {
+                                val inst = (p.downloadedBytes - lastBytes) * 1000.0 / (now - lastBytesMs)
+                                if (inst > 0) {
+                                    speedEma = if (speedEma == 0.0) inst else speedEma * 0.7 + inst * 0.3
+                                }
+                                lastBytes = p.downloadedBytes
+                                lastBytesMs = now
+                            }
+                            val speed = speedEma.toLong()
+                            val eta = if (speed > 0 && p.totalBytes > p.downloadedBytes) {
+                                (p.totalBytes - p.downloadedBytes) / speed
+                            } else null
+                            // UI 节流：百分比变化或每 500ms（速度文本要刷新）
+                            if (percent != lastUiPercent || now - lastUiMs >= 500) {
                                 lastUiPercent = percent
-                                updateTaskProgress(taskId, p)
+                                lastUiMs = now
+                                updateTask(taskId) {
+                                    it.copy(
+                                        progress = p.fraction.coerceIn(0f, 1f),
+                                        downloadedBytes = p.downloadedBytes,
+                                        totalBytes = p.totalBytes,
+                                        speedBytesPerSec = speed,
+                                        etaSeconds = eta,
+                                    )
+                                }
                             }
-                            // 通知再粗一档：5% 才跨进程 notify 一次（IPC 比重组还贵）
-                            if (p < 1f && percent >= lastNotifiedPercent + 5) {
+                            if (p.fraction < 1f && percent >= lastNotifiedPercent + 5) {
                                 lastNotifiedPercent = percent
-                                notificationHelper.showProgress(taskId, contentInfo.title, percent, 100)
+                                notificationHelper.showProgress(
+                                    taskId, contentInfo.title, percent, 100,
+                                    speedText = formatSpeedEta(speed, eta),
+                                )
                             }
-                        }, onFileSaved = { addDownloadedFile(taskId, it) })
+                        }, onFileSaved = { addDownloadedFile(taskId, it) }, kind = kind)
                     if (result.success) {
                         // 图集部分成功时 result.error 带「成功 X 张，失败 Y 张」：
                         // 状态仍 COMPLETED（枚举无部分成功档），但 errorMessage
                         // 必须带上，任务卡和日志都能看出丢了几张，不能报全成功。
-                        val partialNote = result.error
-                        updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f, error = partialNote)
-                        _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, successDownloads = it.successDownloads + 1) }
-                        notificationHelper.showCompleted(taskId, contentInfo.title, result.filePaths.size)
+                        // var：历史落盘失败时还要往里追加说明（见下）。
+                        var partialNote = result.error
+                        updateTask(taskId) {
+                            it.copy(
+                                status = DownloadStatus.COMPLETED, progress = 1f,
+                                errorMessage = partialNote, speedBytesPerSec = 0, etaSeconds = null,
+                            )
+                        }
+                        updateStats { it.copy(totalDownloads = it.totalDownloads + 1, successDownloads = it.successDownloads + 1) }
+                        notificationHelper.showCompleted(
+                            taskId, contentInfo.title, result.filePaths.size,
+                            firstFile = result.filePaths.firstOrNull(),
+                            mimeType = when (kind) {
+                                DownloadKind.AUDIO -> "audio/mpeg"
+                                DownloadKind.COVER -> "image/*"
+                                DownloadKind.CONTENT ->
+                                    if (contentInfo is ContentInfo.ImageCollection) "image/*" else "video/mp4"
+                            },
+                        )
                         if (partialNote != null) {
                             LogStore.w("dl", "部分成功: ${contentInfo.title} → $partialNote")
                         } else {
@@ -590,63 +1271,102 @@ class MainViewModel @JvmOverloads constructor(
                             is ContentInfo.ImageCollection -> ContentType.IMAGE_COLLECTION
                         }
                         try {
-                            // 稳定历史键（②）：同一作品重复下载只留一条 —— HistoryEntity 的
+                            // 稳定历史键：同一作品同种类重复下载只留一条 —— HistoryEntity 的
                             // 主键就是 id 且 insert 是 REPLACE，id 稳定后 REPLACE 才真正去重。
+                            // 音频/封面单独 kind，不覆盖整作品记录（审查 23/26）；
                             // 语义对齐 hook 侧 "xposed-<aid>-<kind>"（id 不带时间戳）。
-                            val kind = if (contentType == ContentType.IMAGE_COLLECTION) "image" else "video"
+                            val historyKind = when (kind) {
+                                DownloadKind.AUDIO -> "audio"
+                                DownloadKind.COVER -> "cover"
+                                DownloadKind.CONTENT ->
+                                    if (contentType == ContentType.IMAGE_COLLECTION) "image" else "video"
+                            }
                             historyRepository.add(DownloadHistoryItem(
-                                id = "app-${contentInfo.id}-$kind", contentId = contentInfo.id, title = contentInfo.title,
+                                id = "app-${contentInfo.id}-$historyKind", contentId = contentInfo.id, title = contentInfo.title,
                                 author = contentInfo.author, coverUrl = contentInfo.coverUrl,
                                 contentType = contentType, originalUrl = originalUrl.ifEmpty { contentInfo.id },
                                 downloadTime = System.currentTimeMillis(), downloadedFiles = result.filePaths
                             ))
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
+                            // 历史落盘失败不能只打日志（条目 19）：文件下好了但
+                            // 历史里没有，用户会以为白下。任务卡上明示。
                             Log.e("MainVM", "Failed to save history", e)
+                            LogStore.w("dl", "历史记录保存失败: ${e.message}")
+                            val note = "文件已保存，但历史记录保存失败"
+                            partialNote = if (partialNote.isNullOrBlank()) note
+                            else "$partialNote；$note"
                         }
+                        updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f, error = partialNote)
                     } else {
                         updateTaskStatus(taskId, DownloadStatus.FAILED, error = result.error)
-                        _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
+                        updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
                         notificationHelper.showError(taskId, result.error ?: "下载失败")
                         LogStore.e("dl", "失败: ${contentInfo.title} → ${result.error ?: "未知错误"}")
                     }
                 } catch (e: CancellationException) {
-                    // 用户主动取消不是失败：状态已由 cancelDownload 置为 CANCELLED，
+                    // 用户取消/暂停：状态由 cancel/pause 置位，收尾回调落定；
                     // 这里只管上抛，不要覆盖成 FAILED、也不要计进失败数。
-                    // （原来被下面的 catch(Exception) 吞掉，取消后界面显示"下载失败"）
                     throw e
                 } catch (e: Exception) {
                     updateTaskStatus(taskId, DownloadStatus.FAILED, error = e.message ?: "下载出错")
-                    _stats.update { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
+                    updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
                     notificationHelper.showError(taskId, e.message ?: "下载出错")
                     LogStore.e("dl", "异常: ${contentInfo.title} → ${e.message ?: "未知异常"}")
                 }
+            } finally {
+                releaseDownloadSlot()
             }
         }
         activeJobs[taskId] = job
-        // 下载开始：拉起前台服务保活。
-        // 没有它的话，用户切到别的 App 被系统回收时，onCleared 会取消所有 job，
-        // 而通知栏还挂着「下载中 x%」—— 给人的预期恰恰是能后台。
         DownloadKeepAliveService.start(getApplication<Application>())
-        // 两参 remove：只删自己这条。（不能写在 launch 体内的 finally 里 ——
-        // `val job = launch { ... job ... }` 的 lambda 内看不到正在初始化的 job。
-        // 任务极快完成时单参 remove 会把同 taskId 的**新** job 一起摘掉，留下残留条目）
-        job.invokeOnCompletion {
+        job.invokeOnCompletion { cause ->
             activeJobs.remove(taskId, job)
-            // 任务以任何方式收尾（完成/失败/取消）都删掉持久化记录：
-            // 只有进程被杀时这条删除来不及执行，残留即「中断」。
-            deletePendingTask(taskId)
-            // 最后一个任务结束时撤掉保活，避免常驻通知白挂着
+            // 取消中 → 已取消（审查 13）：job 真正结束才落定，
+            // 在此之前 retry 守卫会挡住重试，不会同任务双跑。
+            // PAUSED 保持暂停态（断点文件保留，继续时续传）。
+            if (cause is CancellationException) {
+                updateTask(taskId) {
+                    if (it.status == DownloadStatus.CANCELLING) {
+                        it.copy(status = DownloadStatus.CANCELLED, speedBytesPerSec = 0, etaSeconds = null)
+                    } else it
+                }
+            }
+            // 按轮次删 pending：只删本轮记录（审查 13）
+            deletePendingTask(taskId, pendingStatus)
             if (activeJobs.isEmpty()) {
                 DownloadKeepAliveService.stop(getApplication<Application>())
             }
         }
     }
 
-    /** 异步删除一条持久化任务记录（IO，不阻塞主线程；失败只记日志）。 */
-    private fun deletePendingTask(taskId: String) {
+    /** 速度/ETA 文案，如「1.2 MB/s · 约 30 秒」。算不出返回 null。 */
+    private fun formatSpeedEta(speed: Long, etaSeconds: Long?): String? {
+        if (speed <= 0) return null
+        val speedText = when {
+            speed >= 1024 * 1024 -> String.format("%.1f MB/s", speed / 1048576.0)
+            speed >= 1024 -> String.format("%.0f KB/s", speed / 1024.0)
+            else -> "$speed B/s"
+        }
+        return if (etaSeconds != null && etaSeconds > 0) {
+            val etaText = if (etaSeconds >= 60) "约 ${etaSeconds / 60} 分 ${etaSeconds % 60} 秒"
+            else "约 $etaSeconds 秒"
+            "$speedText · $etaText"
+        } else speedText
+    }
+
+    /** 异步删除一条持久化任务记录（带轮次守卫；IO，不阻塞主线程）。 */
+    private fun deletePendingTask(taskId: String, pendingStatus: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                pendingTaskDao.deleteById(taskId)
+                if (pendingStatus != null) {
+                    pendingTaskDao.deleteByIdAndStatus(taskId, pendingStatus)
+                } else {
+                    pendingTaskDao.deleteById(taskId)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w("MainVM", "Delete pending task failed: ${e.message}")
             }
@@ -654,54 +1374,123 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     fun retryDownload(taskId: String) {
-        val task = _downloadTasks.value.find { it.id == taskId } ?: return
-        updateTask(taskId) { it.copy(status = DownloadStatus.PENDING, retryCount = it.retryCount + 1, errorMessage = null) }
-        // 从任务自身取原链接：_uiState.inputUrl 是当前输入框，和这个任务无关，
-        // 且下载一开始就被清空了，用它会让历史记录里的链接退化成 contentId。
-        performDownload(taskId, task.contentInfo, task.originalUrl)
+        // 状态守卫 + 原子迁移（审查 13）：只有失败/已取消/已暂停/部分完成
+        // 能重试；下载中/排队中/取消中连点重试直接忽略，防同任务双跑。
+        if (activeJobs.containsKey(taskId)) return
+        var accepted: DownloadTask? = null
+        var previousStatus: DownloadStatus? = null
+        _downloadTasks.update { tasks ->
+            val task = tasks.firstOrNull { it.id == taskId }
+            val retryable = task != null && (
+                task.status == DownloadStatus.FAILED ||
+                    task.status == DownloadStatus.CANCELLED ||
+                    task.status == DownloadStatus.PAUSED ||
+                    (task.status == DownloadStatus.COMPLETED && !task.errorMessage.isNullOrBlank())
+                )
+            if (!retryable) {
+                accepted = null
+                previousStatus = null
+                tasks
+            } else {
+                previousStatus = task!!.status
+                val retried = task!!.copy(
+                    status = DownloadStatus.PENDING,
+                    progress = 0f,
+                    completedFiles = 0,
+                    downloadedFiles = emptyList(),
+                    retryCount = task.retryCount + 1,
+                    errorMessage = null,
+                    speedBytesPerSec = 0,
+                    etaSeconds = null,
+                )
+                accepted = retried
+                listOf(retried) + tasks.filter { it.id != taskId }
+            }
+        }
+        val task = accepted ?: return
+        // 重试不重复计入统计：先把上一次结果（失败/部分完成的成功）撤掉，
+        // 这次跑完再按新结果计一次。totalDownloads 同理减一后由收尾重新加。
+        when (previousStatus) {
+            DownloadStatus.FAILED -> updateStats {
+                it.copy(
+                    totalDownloads = (it.totalDownloads - 1).coerceAtLeast(0),
+                    failedDownloads = (it.failedDownloads - 1).coerceAtLeast(0),
+                )
+            }
+            DownloadStatus.COMPLETED -> updateStats {
+                it.copy(
+                    totalDownloads = (it.totalDownloads - 1).coerceAtLeast(0),
+                    successDownloads = (it.successDownloads - 1).coerceAtLeast(0),
+                )
+            }
+            else -> Unit
+        }
+        performDownload(taskId, task.contentInfo, task.originalUrl, task.kind)
     }
 
     fun cancelDownload(taskId: String) {
-        activeJobs[taskId]?.cancel()
-        activeJobs.remove(taskId)
-        // 用 CANCELLED 而不是 FAILED：用户主动取消不该标红、也不该计入失败数
-        updateTaskStatus(taskId, DownloadStatus.CANCELLED)
+        val job = activeJobs[taskId]
+        if (job == null) {
+            // 没有活跃 job（排队记录残留等）：直接落取消态
+            updateTask(taskId) {
+                if (it.status == DownloadStatus.PENDING ||
+                    it.status == DownloadStatus.DOWNLOADING ||
+                    it.status == DownloadStatus.PAUSED
+                ) {
+                    it.copy(status = DownloadStatus.CANCELLED)
+                } else it
+            }
+            notificationHelper.cancel(taskId)
+            return
+        }
+        // 先置「取消中」再取消（审查 13）：句柄不摘除，job 结束回调
+        // 落到 CANCELLED；期间 retry 被守卫挡住。
+        updateTask(taskId) {
+            if (it.status == DownloadStatus.PENDING ||
+                it.status == DownloadStatus.DOWNLOADING ||
+                it.status == DownloadStatus.PAUSED
+            ) {
+                it.copy(status = DownloadStatus.CANCELLING)
+            } else it
+        }
+        job.cancel()
+        notificationHelper.cancel(taskId)
+    }
+
+    /** 暂停（审查 25）：取消 job 但保留断点文件与 PAUSED 态，继续时续传。 */
+    fun pauseDownload(taskId: String) {
+        val job = activeJobs[taskId] ?: return
+        updateTask(taskId) {
+            if (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.PENDING) {
+                it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0, etaSeconds = null)
+            } else it
+        }
+        job.cancel()
         notificationHelper.cancel(taskId)
     }
 
     fun removeTask(taskId: String) {
-        cancelDownload(taskId)
+        // 先从列表摘除再取消：收尾回调 updateTask 对不存在的任务无操作，
+        // 不会把已删除任务的状态又写回来。
         _downloadTasks.update { tasks -> tasks.filter { it.id != taskId } }
-        // 持久化记录同步删除（invokeOnCompletion 里的删除依赖 viewModelScope，这里兜底）
-        deletePendingTask(taskId)
+        activeJobs[taskId]?.cancel()
+        notificationHelper.cancel(taskId)
+        // pending 由 job 收尾按轮次删除；无 job 时这里兜底删
+        if (!activeJobs.containsKey(taskId)) deletePendingTask(taskId)
     }
 
     fun clearCompletedTasks() {
         _downloadTasks.update { tasks -> tasks.filter { it.status != DownloadStatus.COMPLETED } }
     }
 
-    fun clearAllTasks() {
-        val jobIds = activeJobs.keys.toList()
-        jobIds.forEach { id ->
-            activeJobs[id]?.cancel()
-        }
-        activeJobs.clear()
-        _downloadTasks.value = emptyList()
-        // 清空列表的同时清空持久化记录，避免残留下次被当成「中断」
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                pendingTaskDao.deleteAll()
-            } catch (e: Exception) {
-                Log.w("MainVM", "Clear pending tasks failed: ${e.message}")
-            }
-        }
-    }
 
     // 任务列表的读-改-写一律走 update{} 原子更新：图集 4 线程同时回调
     // addDownloadedFile 时，旧写法 _downloadTasks.value = value.map{...}
     // 会互相覆盖，丢计数/丢文件条目。_stats 同理。
     private fun addTask(task: DownloadTask) {
-        _downloadTasks.update { it + task }
+        // 新任务插顶部：追加到末尾时点完下载新任务排在最下面看不见，
+        // 不确定开始没有。置顶后配合 MainScreen 滚动定位，下载开始立即可见。
+        _downloadTasks.update { listOf(task) + it }
     }
 
     private fun updateTask(taskId: String, transform: (DownloadTask) -> DownloadTask) {
@@ -735,8 +1524,27 @@ data class MainUiState(
     val isLoading: Boolean = false,
     val contentInfo: ContentInfo? = null,
     val contentType: ContentType? = null,
-    val error: String? = null,
+    /** [contentInfo] 解析时绑定的链接快照；输入改动与它不一致时预览失效。 */
+    val parsedUrl: String? = null,
+    /** 剪贴板里的新链接（用户编辑中未自动覆盖，等待用户决定是否使用）。 */
+    val clipboardCandidate: String? = null,
+    /** 检测到多条链接待确认（审查 22）：非空时弹批量下载确认。 */
+    val multiLinkPrompt: List<String>? = null,
+    /** 所选画质档位下标（审查 23），对应 candidateUrls。 */
+    val selectedQualityIndex: Int = 0,
+    /** 各档探测到的大小（字节），null/缺失 = 未知。 */
+    val qualitySizes: Map<Int, Long?> = emptyMap(),
+    /** 已下载过且文件还在的首个文件（审查 26），非空时预览区提示。 */
+    val alreadyDownloadedFile: String? = null,
+    val error: MainError? = null,
     val successMessage: String? = null
+)
+
+/** 上次中断的下载（恢复入口用）：标题 + 原链接，原链接可能为空（老记录）。 */
+data class InterruptedTask(
+    val id: String = "",
+    val title: String,
+    val originalUrl: String,
 )
 
 data class DownloadStats(

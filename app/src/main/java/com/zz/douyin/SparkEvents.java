@@ -229,6 +229,9 @@ public final class SparkEvents {
             // （hook 手里的 Context 是抖音的）。写错的话广播只会进抖音自己的接收者，
             // 本应用的 SparkReceiver 一条都收不到，而且没有任何报错。
             intent.setPackage(com.knightlsy.douyin.BuildConfig.APPLICATION_ID);
+            // App 被强停/从未打开时也要收到（审查条目 39）：不带这个标志，
+            // stopped 状态的包收不到广播，历史/健康/日志静默丢失。
+            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             filler.fill(intent);
             if (Build.VERSION.SDK_INT >= 34 && sendWithIdentity(context, intent)) {
                 return;

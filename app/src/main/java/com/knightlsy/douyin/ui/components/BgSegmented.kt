@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -30,8 +32,15 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,6 +82,9 @@ private val SegMoveSpec = BgMotion.segBodySpring<Float>()
  *
  * @param selectedIndex 当前选中下标（越界会被钳回合法区间）
  * @param onSelect 点击某段时回调其下标
+ * @param enabled false 时整组真禁用：不响应点击、无按下反馈、语义宣布
+ *   已禁用（审查 32）。调用处不要再靠「吞掉回调」装禁用 —— 那样点灰色
+ *   段仍有按压动画，用户以为卡了。
  */
 @Composable
 fun BgSegmented(
@@ -80,6 +92,7 @@ fun BgSegmented(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val c = LocalBgColors.current
 
@@ -87,7 +100,7 @@ fun BgSegmented(
     if (options.isEmpty()) {
         Box(
             modifier
-                .height(BgMotion.TOUCH_HEIGHT_MIN)
+                .heightIn(min = BgMotion.TOUCH_HEIGHT_MIN)
                 .clip(RoundedCornerShape(BgRadius.r3)),
         )
         return
@@ -153,9 +166,18 @@ fun BgSegmented(
          */
     }
 
+    // 容器高由字号推导（布局审查 L19）：原来 heightIn(min) + 内部 matchParentSize/
+    // fillMaxHeight 链，文字不驱动长高，大字体下 pill 固定高与文字脱节。
+    // 这里算出确定高度再固定（不是 heightIn）：内部 fill 链被固定高框住，
+    // 不会撑满父容器（Tab 事故同类排查）；fontScale 越大容器与 pill 同步长高。
+    val containerHeight = maxOf(
+        BgMotion.TOUCH_HEIGHT_MIN,
+        with(LocalDensity.current) { 12.sp.toDp() } * 1.45f + 12.dp,
+    )
     BoxWithConstraints(
         modifier
-            .height(BgMotion.TOUCH_HEIGHT_MIN)
+            .height(containerHeight)
+            .alpha(if (enabled) 1f else 0.55f)
             .clip(RoundedCornerShape(BgRadius.r3))
             // 极淡的凹槽底：不画描边（描边会把三段切成三个格子），
             // 但完全透明又会让控件失去边界 —— 三条文字像浮在卡片上。
@@ -173,7 +195,7 @@ fun BgSegmented(
     ) {
         val segW = maxWidth / n
         val segWpx = with(LocalDensity.current) { segW.toPx() }
-        val pillH = BgMotion.TOUCH_HEIGHT_MIN - BgMotion.SEG_PILL_INSET * 2
+        val pillH = containerHeight - BgMotion.SEG_PILL_INSET * 2
 
         /* 横向内缩。
          *
@@ -232,19 +254,35 @@ fun BgSegmented(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        // 无障碍（审查 32）：单选组语义 + 选中态 + 禁用态，
+                        // TalkBack 能读出「深色，已选中」而不是只读文字
+                        .semantics(mergeDescendants = true) {
+                            role = Role.RadioButton
+                            selected = isOn
+                            if (!enabled) disabled()
+                        }
                         // 按下反馈（apple-design §1）：pointer-down 即缩放，
-                        // 走共享实现（BgInteraction.pressable），不再 indication = null 裸 clickable
-                        .pressable(onClick = { onSelect(i) }),
+                        // 走共享实现（BgInteraction.pressable），不再 indication = null 裸 clickable；
+                        // enabled=false 时点击与按下反馈一起关掉
+                        .pressable(
+                            onClick = { onSelect(i) },
+                            enabled = enabled,
+                            role = null,
+                        )
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = opt,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        letterSpacing = 0.3.sp,
+                        // 中文不用 mono（审查 33，与 CjkTabLabel 同结论）；
+                        // 10sp 提到 12sp，元信息下限之上
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 12.sp,
+                        letterSpacing = 0.sp,
                         color = textColor,
                         fontWeight = FontWeight(weight.roundToInt()),
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }

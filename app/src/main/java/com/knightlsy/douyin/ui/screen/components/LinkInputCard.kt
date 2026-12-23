@@ -2,8 +2,6 @@ package com.knightlsy.douyin.ui.screen.components
 
 import android.content.Context
 import android.view.inputmethod.InputMethodManager
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,14 +12,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,6 +35,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.ui.components.BgGhostButton
@@ -50,6 +47,8 @@ import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import kotlinx.coroutines.delay
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 
 /**
  * 链接输入卡。
@@ -64,7 +63,7 @@ import kotlinx.coroutines.delay
  *
  * 布局逻辑（对齐大厂习惯）：
  *   · 输入框内的 ✕ 只负责「清空」，不做提交
- *   · 「粘贴」永远在左边，点了直接覆盖现有内容 —— 不用先清空再粘贴
+ *   · 「粘贴并解析」永远在左边，点了覆盖现有内容并立即解析 —— 文案与行为一致
  *   · 「解析」永远在右边，是主行动，粉底
  *   · 解析成功后输入框保留原文（用户能核对自己解析的是哪条），要换就点 ✕ 或直接粘贴
  *
@@ -140,31 +139,46 @@ fun LinkInputCard(
                 BasicTextField(
                     value = url,
                     onValueChange = onUrlChange,
+                    // 解析中禁用编辑：结果绑定发起时的链接快照，
+                    // 中途改输入只会让预览和输入框对不上。
+                    enabled = !isLoading,
                     textStyle = TextStyle(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
-                        color = c.ink,
+                        color = if (isLoading) c.ink3 else c.ink,
                         lineHeight = 18.sp,
                     ),
                     // 两行：抖音分享文案长，单行会横向滚走
                     maxLines = 2,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { submit() }),
+                    // Uri 键盘 + Go 动作：原来是 Search 动作，键盘上是放大镜，
+                    // 和「解析」语义对不上；Uri 类型也不自动大写/纠错链接。
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go,
+                    ),
+                    keyboardActions = KeyboardActions(onGo = { submit() }),
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth()
+                        .semantics {
+                            contentDescription = "抖音分享链接输入框"
+                        },
                 )
             }
 
-            // 清空：只在有内容时出现，触摸区 44dp（视觉 16dp）。
-            // 原来 40dp 差 4dp 到触控目标底线，顺手补齐。
-            if (url.isNotEmpty() && !isLoading) {
-                Box(
-                    Modifier
-                        .size(44.dp)
-                        .pressable(onClick = { onUrlChange("") }, pressedScale = 0.94f)
-                        .clip(RoundedCornerShape(BgRadius.r2)),
-                    contentAlignment = Alignment.Center,
-                ) {
+            // 清空：触摸区 44dp（视觉 16dp）。槽位常驻占位、只切换图标显隐，
+            // 否则清空按钮一出现文本区宽度突缩 36dp，正在看的链接会跳行。
+            Box(
+                Modifier
+                    .size(44.dp)
+                    .then(
+                        if (url.isNotEmpty() && !isLoading) {
+                            Modifier.pressable(onClick = { onUrlChange("") }, pressedScale = 0.94f)
+                        } else Modifier
+                    )
+                    .clip(RoundedCornerShape(BgRadius.r2)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (url.isNotEmpty() && !isLoading) {
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = "清空",
@@ -172,8 +186,6 @@ fun LinkInputCard(
                         modifier = Modifier.size(16.dp),
                     )
                 }
-            } else {
-                Spacer(Modifier.width(8.dp))
             }
         }
 
@@ -201,7 +213,7 @@ fun LinkInputCard(
                 )
             } else {
                 BgGhostButton(
-                    text = "粘贴",
+                    text = "粘贴并解析",
                     // 和「解析」按 1:2 分配。原来粘贴自适应宽度、解析 weight(1f)，
                     // 实际比例约 1:3，粘贴像附属品、解析像被拉长的背景条。
                     modifier = Modifier.weight(0.5f),
@@ -215,7 +227,7 @@ fun LinkInputCard(
 
             // 主行动按钮走 BgPrimaryButton —— 按压缩放 + 内阴影加深 + 高光扫过
             // 全在这一个控件里，之前这里是内联 Box+clickable，一个动效都没有，
-            // 结果次按钮（粘贴）会动、主按钮（解析）不动，正好反了。
+            // 结果次按钮（粘贴并解析）会动、主按钮（解析）不动，正好反了。
             BgPrimaryButton(
                 text = "解析",
                 onClick = { submit() },

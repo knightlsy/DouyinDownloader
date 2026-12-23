@@ -68,7 +68,15 @@ public final class HistoryReceiver extends BroadcastReceiver {
         try {
             WRITER.execute(() -> {
                 try {
-                    SharedHistoryStore.append(appContext, json);
+                    // 失败/取消记录只供后台统计，不进用户历史（审查条目 39）
+                    String result = null;
+                    try {
+                        result = new org.json.JSONObject(json).optString("result", "success");
+                    } catch (Throwable ignored) {
+                    }
+                    if (result == null || "success".equals(result)) {
+                        SharedHistoryStore.append(appContext, json);
+                    }
                     Log.i("DouyinShared", "收到模块下载记录");
                     // 顺带上报后台（app_version 打 (xposed) 标记，用来区分来源）。
                     // report() 内部自己起线程、自己吞异常，这里不等它、也不因它失败

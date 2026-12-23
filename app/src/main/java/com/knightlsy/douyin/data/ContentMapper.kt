@@ -143,17 +143,45 @@ internal fun stripWatermarkParam(url: String): String {
 /**
  * 从同图的多个候选 URL 中挑最合适的。
  *
- * 抖音 images[i].url_list 里的条目是**同一张图的不同编码**, 顺序不固定:
- * 典型为 [webp, webp, jpeg]。webp 走 q75 有损压缩, 码率约为 jpeg 的 43%,
- * 暗部与细纹理损失更明显; 且 jpg 主图才能合成 Motion Photo(实况图)。
- * 因此优先 jpeg/jpg, 其次 png(无损), 都没有才回退第一个可用地址。
+ * 抖音 images[i].url_list 里的条目是**同一张图的不同编码/尺寸**, 顺序不固定:
+ * 典型为 [webp, webp, jpeg]。旧版无条件 jpeg 优先 —— 审查 31 指出这会
+ * 选到低清 jpeg 而放过高清 webp/png。现在先按 URL 里能解析出的像素数
+ * （`2160x2880`、`w=2160&h=2880`、`~tplv-...:q75` 质量分）比大小，
+ * 像素明显更高者胜；像素相同/都解析不出时才回到格式偏好：
+ * jpeg（码率更高、且 Motion Photo 合成只接受 jpg 主图）> png（无损）
+ * > webp > heic/avif（相册兼容性最差，只作兜底）。
  */
 internal fun pickBestImageUrl(urls: List<String>?): String? {
     // urls 本身和元素都可能被 Gson 塞成 null（显式 null 绕过非空声明）
     val usable = urls?.filterNotNull()?.filter { it.isNotEmpty() }.orEmpty()
     if (usable.isEmpty()) return null
     fun pathOf(u: String) = u.substringBefore('?').lowercase()
-    return usable.firstOrNull { pathOf(it).endsWith(".jpeg") || pathOf(it).endsWith(".jpg") }
-        ?: usable.firstOrNull { pathOf(it).endsWith(".png") }
-        ?: usable.firstOrNull()
+    fun formatRank(u: String): Int {
+        val path = pathOf(u)
+        return when {
+            path.endsWith(".jpeg") || path.endsWith(".jpg") -> 4
+            path.endsWith(".png") -> 3
+            path.endsWith(".webp") -> 1
+            path.endsWith(".heic") || path.endsWith(".heif") || path.endsWith(".avif") -> 0
+            else -> 2 // 无扩展名（接口直链）不劣于 webp，保持旧回退语义
+        }
+    }
+    // 像素数：优先显式宽高；只有质量分 qNN 时用它做同量级参考（乘小系数，
+    // 保证真实像素永远压过质量分，避免 q90 的小图赢过无标记的大图）。
+    fun pixelScore(u: String): Long {
+        val lower = u.lowercase()
+        Regex("""(\d{3,5})x(\d{3,5})""").find(lower)?.let {
+            val w = it.groupValues[1].toLongOrNull() ?: 0L
+            val h = it.groupValues[2].toLongOrNull() ?: 0L
+            if (w > 0 && h > 0) return w * h
+        }
+        val w = Regex("""[?&](?:w|width)=(\d{3,5})""").find(lower)?.groupValues?.get(1)?.toLongOrNull()
+        val h = Regex("""[?&](?:h|height)=(\d{3,5})""").find(lower)?.groupValues?.get(1)?.toLongOrNull()
+        if (w != null && h != null && w > 0 && h > 0) return w * h
+        val q = Regex(""":q(\d{1,3})(?:\b|[^0-9])""").find(lower)?.groupValues?.get(1)?.toLongOrNull()
+        return if (q != null) q * 1_000L else 0L
+    }
+    return usable.maxWithOrNull(
+        compareBy<String> { pixelScore(it) }.thenBy { formatRank(it) }
+    )
 }

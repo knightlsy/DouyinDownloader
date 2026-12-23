@@ -51,8 +51,12 @@ final class ImmersiveTouchGuard {
         try {
             gestureClass = Class.forName(ImmersiveTouchPolicy.GESTURE_VIEW, false, loader);
         } catch (Throwable absent) {
-            HostMenuInjector.log("触摸守卫不可用：宿主没有 " + ImmersiveTouchPolicy.GESTURE_VIEW
-                    + " ← " + absent);
+            /* 两条 hook 互相独立（审查条目 38）：手势类不存在只降级长按抑制，
+             * 隐藏控件触摸过滤不依赖它，必须照装 —— 旧代码在这里直接 return，
+             * 与类注释「任一条装不上只影响自己的功能」矛盾。 */
+            HostMenuInjector.log("触摸守卫降级：宿主没有 " + ImmersiveTouchPolicy.GESTURE_VIEW
+                    + "，只保留隐藏控件触摸过滤 ← " + absent);
+            hookHiddenTouchFilter(module);
             return;
         }
 
@@ -74,6 +78,14 @@ final class ImmersiveTouchGuard {
         if (gestureDispatch == null) {
             HostMenuInjector.log("触摸守卫：LongPressLayout 没有 dispatchTouchEvent(MotionEvent)，"
                     + "跳过长按菜单抑制");
+        } else if (gestureDispatch.getDeclaringClass() == View.class
+                || gestureDispatch.getDeclaringClass() == ViewGroup.class) {
+            /* methodInHierarchy 会一路爬到 View.dispatchTouchEvent（审查条目 38）：
+             * 宿主哪天不再覆写，长按抑制就会变成 hook 全进程所有 View 的触摸分发。
+             * 声明类是框架类就放弃这一条，隐藏过滤照装。 */
+            HostMenuInjector.log("触摸守卫降级：dispatchTouchEvent 声明在 "
+                    + gestureDispatch.getDeclaringClass().getName()
+                    + "（宿主未覆写），跳过长按菜单抑制，只保留隐藏控件触摸过滤");
         } else {
             hookGestureDispatch(module, gestureDispatch);
         }
@@ -155,22 +167,34 @@ final class ImmersiveTouchGuard {
                 .setId("douyin-immersive-hidden-touch")
                 .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
+                    /*
+                     * 廉价判断在前（条目 37）：这是全进程每个 ViewGroup
+                     * 每个触摸事件都要过的 hook。沉浸未激活（绝大多数
+                     * 时间）或不是 DOWN 时立刻透传，不拆参数、不走树。
+                     */
+                    if (!ImmersiveUi.isHiddenTouchGuardActive()) {
+                        return chain.proceed();
+                    }
                     Object first = chain.getArgs().size() > 0 ? chain.getArgs().get(0) : null;
+                    if (!(first instanceof MotionEvent event)) {
+                        return chain.proceed();
+                    }
+                    int action = event.getActionMasked();
+                    if (action != MotionEvent.ACTION_DOWN
+                            && action != MotionEvent.ACTION_POINTER_DOWN) {
+                        return chain.proceed();
+                    }
                     Object second = chain.getArgs().size() > 1 ? chain.getArgs().get(1) : null;
                     Object third = chain.getArgs().size() > 2 ? chain.getArgs().get(2) : null;
-                    if (!(first instanceof MotionEvent event)
-                            || !(second instanceof Boolean)
+                    if (!(second instanceof Boolean)
                             || !(third instanceof View child)) {
                         return chain.proceed();
                     }
                     boolean cancel = (Boolean) second
-                            || event.getActionMasked() == MotionEvent.ACTION_CANCEL;
-                    int action = event.getActionMasked();
+                            || action == MotionEvent.ACTION_CANCEL;
                     // Once a target accepted DOWN, keep MOVE/UP/CANCEL flowing even if the
                     // renderer changes. Dropping UP could leave native fast playback engaged.
-                    if ((action == MotionEvent.ACTION_DOWN
-                            || action == MotionEvent.ACTION_POINTER_DOWN)
-                            && ImmersiveUi.shouldBlockHiddenTouch(child, cancel)) {
+                    if (ImmersiveUi.shouldBlockHiddenTouch(child, cancel)) {
                         if (blockedGestureTime != event.getDownTime()) {
                             blockedGestureTime = event.getDownTime();
                             blockedControls = 0;

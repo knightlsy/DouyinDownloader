@@ -24,13 +24,21 @@ interface HistoryDao {
         "SELECT * FROM download_history " +
             "WHERE (:type IS NULL OR contentType = :type) " +
             "AND (:query = '' OR title LIKE '%' || :query || '%' ESCAPE '\\' " +
-            "OR author LIKE '%' || :query || '%' ESCAPE '\\') " +
+            "OR author LIKE '%' || :query || '%' ESCAPE '\\' " +
+            "OR originalUrl LIKE '%' || :query || '%' ESCAPE '\\' " +
+            "OR contentId LIKE '%' || :query || '%' ESCAPE '\\') " +
             "ORDER BY downloadTime DESC LIMIT :limit OFFSET :offset"
     )
     fun getPage(query: String, type: String?, limit: Int, offset: Int): List<HistoryEntity>
 
+    @Query("SELECT * FROM download_history WHERE id IN (:ids)")
+    fun getByIds(ids: List<String>): List<HistoryEntity>
+
     @Query("SELECT COUNT(*) FROM download_history")
     fun count(): Int
+
+    @Query("SELECT * FROM download_history WHERE id = :id LIMIT 1")
+    fun getById(id: String): HistoryEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insert(item: HistoryEntity)

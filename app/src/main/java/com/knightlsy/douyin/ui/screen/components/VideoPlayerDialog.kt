@@ -15,14 +15,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -103,6 +105,11 @@ fun VideoPlayerDialog(
     videoUrl: String,
     onDownload: (String) -> Unit,
     onDismiss: () -> Unit,
+    /**
+     * 右上下载键文案。主页是直接建任务（「下载此视频」）；
+     * 历史页是跳回主页重新解析，调用方传「重新解析下载」，同名不同义要分开。
+     */
+    downloadLabel: String = "下载此视频",
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
@@ -139,6 +146,15 @@ fun VideoPlayerDialog(
             .setLoadControl(loadControl)
             .build()
             .apply {
+                // 音频焦点（条目 45）：来电/其它 App 播放时自动暂停或压低，
+                // 不再和别的声音叠在一起。handleAudioFocus=true 交给 ExoPlayer 管。
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build(),
+                    true,
+                )
                 setMediaItem(MediaItem.fromUri(videoUrl))
                 prepare()
                 playWhenReady = true
@@ -159,10 +175,17 @@ fun VideoPlayerDialog(
     // 正确做法是调用方维护「播放中 3 秒自动隐藏 / 暂停立即显示 / 点画面唤出」。
     var isPlaying by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
+    // 播放错误态：本地文件被删/损坏、直链失效时原来只有黑屏无解释
+    var playerError by remember(videoUrl) { mutableStateOf<String?>(null) }
+    // 倍速（条目 45）：点按循环 1x → 1.25x → 1.5x → 2x → 0.5x
+    var playbackSpeed by remember(videoUrl) { mutableStateOf(1f) }
 
     DisposableEffect(exoPlayer) {
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                playerError = "播放失败，文件可能已不存在或已损坏，也可能是播放地址已失效"
+            }
         }
         exoPlayer.addListener(listener)
         onDispose { exoPlayer.removeListener(listener) }
@@ -191,7 +214,9 @@ fun VideoPlayerDialog(
             Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .systemBarsPadding()
+                // safeDrawing 含挖孔（布局审查 L11）：横屏关闭/下载键不进刘海区；
+                // 媒体全屏不限宽 640，视频本就该全宽
+                .safeDrawingPadding()
                 .pointerInput(Unit) {
                     // 点画面切换控制层显隐。
                     // 用 pointerInput 而不是铺一层 clickable：按钮自己会消费点击事件，
@@ -202,7 +227,9 @@ fun VideoPlayerDialog(
         ) {
             Player(
                 player = exoPlayer,
-                showControls = controlsVisible,
+                // 错误态隐藏中央/底部控制层（布局审查 L10）：播放键不再从错误
+                // 文案背后透出、进度条不与错误块重叠
+                showControls = controlsVisible && playerError == null,
                 modifier = Modifier.fillMaxSize(),
                 centerControls = { p, show ->
                     // 只留播放/暂停。
@@ -298,20 +325,102 @@ fun VideoPlayerDialog(
                 )
             }
 
-            // 右上：下载当前视频
+            // 播放错误覆盖层：说明 + 重试/关闭，不留黑屏猜
+            playerError?.let { message ->
+                Column(
+                    Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 32.dp)
+                        // 半透明底 + 吞点击（布局审查 L10）：错误块区域点按不穿透
+                        // 去切换控制层显隐；重试/关闭是子节点，仍可点
+                        .clip(RoundedCornerShape(BgRadius.r2))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .pressable(onClick = {}, pressedScale = 1f)
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        text = message,
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.9f),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
+                                .pressable(onClick = {
+                                    playerError = null
+                                    exoPlayer.prepare()
+                                    exoPlayer.playWhenReady = true
+                                })
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .background(c.accent)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("重试", fontSize = 13.sp, color = c.accentInk)
+                        }
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
+                                .pressable(onClick = onDismiss)
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .background(Color.White.copy(alpha = 0.16f))
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("关闭", fontSize = 13.sp, color = Color.White)
+                        }
+                    }
+                }
+            }
+
+            // 左下：倍速。控制层隐藏时不显示，避免常驻挡画面
+            if (controlsVisible) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 12.dp, bottom = 64.dp)
+                        .heightIn(min = 44.dp)
+                        .pressable(onClick = {
+                            val speeds = listOf(1f, 1.25f, 1.5f, 2f, 0.5f)
+                            val next = speeds[(speeds.indexOf(playbackSpeed) + 1) % speeds.size]
+                            playbackSpeed = next
+                            exoPlayer.setPlaybackSpeed(next)
+                        })
+                        .clip(RoundedCornerShape(BgRadius.r2))
+                        .background(Color.White.copy(alpha = 0.16f))
+                        .padding(horizontal = 13.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (playbackSpeed == 1f) "倍速 1x"
+                        else "倍速 ${playbackSpeed}x",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        letterSpacing = 1.0.sp,
+                        color = Color.White,
+                    )
+                }
+            }
+
+            // 右上：下载当前视频（热区补到 44dp，原来约 30dp 高）
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
+                    .heightIn(min = 44.dp)
                     .pressable(onClick = { onDownload(videoUrl) })
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.accent)
-                    .padding(horizontal = 13.dp, vertical = 9.dp)
+                    .padding(horizontal = 13.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "↓  下载此视频",
+                    text = "↓  $downloadLabel",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     letterSpacing = 1.0.sp,
                     color = c.accentInk,
                 )

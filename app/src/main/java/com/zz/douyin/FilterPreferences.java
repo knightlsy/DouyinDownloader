@@ -1,6 +1,7 @@
 package com.zz.douyin;
 
 import android.content.SharedPreferences;
+import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -29,7 +30,6 @@ public final class FilterPreferences {
     public static final String KEY_SKIP_ADS = "skip_ads";
     public static final String KEY_SKIP_IMAGES = "skip_images";
     public static final String KEY_SKIP_LIVES = "skip_lives";
-    public static final String KEY_SKIP_VIDEOS = "skip_videos";
     public static final String KEY_VIDEO_KEYWORDS = "video_keywords";
     /*
      * 以下三个**都有完整 hook 链路，但此前一直没有 UI 入口**（现已补上）：
@@ -44,6 +44,10 @@ public final class FilterPreferences {
      * 只搜字段会得出「没人读」的错误结论。
      */
     public static final String KEY_SHOW_DANMAKU = "show_danmaku";
+    /** 播完自动下一条。默认开 = 保持既有行为，用户可在设置里关。 */
+    public static final String KEY_AUTO_NEXT_ON_COMPLETE = "auto_next_on_complete";
+    /** 播放出错自动跳下一条。默认开 = 保持既有行为，与播完翻页分开可关。 */
+    public static final String KEY_AUTO_SKIP_ON_ERROR = "auto_skip_on_error";
     public static final String KEY_DOUBLE_TAP_COMMENTS = "double_tap_comments";
     public static final String KEY_VIDEO_QUALITY = "video_quality";
 
@@ -69,17 +73,6 @@ public final class FilterPreferences {
      */
     public static final String KEY_COMMENT_DOWNLOAD = "comment_download";
 
-    /*
-     * 暂停视频时的一次性使用提示（ImmersiveUi.maybeShowPauseHint）。
-     *
-     * 放 content_filter 这一组的原因和 KEY_LOG_ENABLED 一样：hook 跑在抖音进程，
-     * 只能读远程偏好，App 私有偏好读不到。
-     *
-     * 默认 true：提示只在进程内弹一次，关掉它的用户必须是自己主动关的，
-     * 不能因为「拿不到偏好」就静默不弹（读不到 ≠ 用户关掉）。
-     */
-    public static final String KEY_PAUSE_HINT_ENABLED = "pause_hint_enabled";
-
     /** 清晰度选项：跟随抖音自动调整。 */
     public static final String QUALITY_AUTO = "auto";
     /** 清晰度选项：始终选择可用档位中最高的。 */
@@ -89,8 +82,9 @@ public final class FilterPreferences {
     public static final boolean DEFAULT_SKIP_ADS = true;
     public static final boolean DEFAULT_SKIP_IMAGES = true;
     public static final boolean DEFAULT_SKIP_LIVES = true;
-    public static final boolean DEFAULT_SKIP_VIDEOS = false;
     public static final boolean DEFAULT_SHOW_DANMAKU = false;
+    public static final boolean DEFAULT_AUTO_NEXT_ON_COMPLETE = true;
+    public static final boolean DEFAULT_AUTO_SKIP_ON_ERROR = true;
     public static final boolean DEFAULT_DOUBLE_TAP_COMMENTS = false;
     public static final boolean DEFAULT_HIDE_FLUX_COMPONENTS = false;
     /**
@@ -105,10 +99,88 @@ public final class FilterPreferences {
     /** 评论区媒体下载：新功能默认关，愿意用的人自己开。 */
     public static final boolean DEFAULT_COMMENT_DOWNLOAD = false;
 
-    /** 暂停提示：默认开，行为与「读不到偏好」时的容错一致（null → true）。 */
-    public static final boolean DEFAULT_PAUSE_HINT_ENABLED = true;
+    /*
+     * 「从未设置」与「读不到」必须分开（审查条目 10）：
+     * prefs 非空但键不存在 = 从未设置，按默认值（沉浸/过滤默认开）；
+     * prefs 为 null 或读取抛异常 = 配置通道失效，此时绝不能 fail-open
+     * 把用户关掉的沉浸/过滤/自动翻页重新打开 —— 保持上次成功读到的值，
+     * 从未成功读到过则 fail-closed（沉浸关、过滤全关、自动翻页关）。
+     * 缓存是进程内的：hook 进程与 App 进程各一份，互不影响。
+     */
+    private static Boolean lastImmersiveEnabled;
+    private static Boolean lastAutoNextOnComplete;
+    private static Boolean lastAutoSkipOnError;
+    private static Values lastValues;
+    private static boolean prefsUnavailableLogged;
+
+    /*
+     * 下载命名模板 / 保存相册名（审查条目 24）。
+     *
+     * App 设置页写本应用私有 prefs 的同时同步一份到这里（content_filter 组），
+     * hook 在抖音进程里只能读这一组。值与 App 侧 DownloadSettings 的枚举名一致：
+     * naming ∈ {CLASSIC, AUTHOR_TITLE, TITLE, AUTHOR_ID}，默认 CLASSIC
+     * （= 改动前的 douyin_<aid>_<时间戳>）；album 是单段目录名，默认 Douyin，
+     * 视频进 Movies/<album>、图片进 Pictures/<album>、音频进 Music/<album>。
+     */
+    public static final String KEY_DOWNLOAD_NAMING = "download_naming";
+    public static final String KEY_ALBUM_NAME = "album_name";
+    public static final String DEFAULT_DOWNLOAD_NAMING = "CLASSIC";
+    public static final String DEFAULT_ALBUM_NAME = "Douyin";
+
+    public static String readDownloadNaming(SharedPreferences preferences) {
+        if (preferences == null) {
+            return DEFAULT_DOWNLOAD_NAMING;
+        }
+        String value = preferences.getString(KEY_DOWNLOAD_NAMING, DEFAULT_DOWNLOAD_NAMING);
+        if ("AUTHOR_TITLE".equals(value) || "TITLE".equals(value)
+                || "AUTHOR_ID".equals(value) || "CLASSIC".equals(value)) {
+            return value;
+        }
+        return DEFAULT_DOWNLOAD_NAMING;
+    }
+
+    public static String readAlbumName(SharedPreferences preferences) {
+        if (preferences == null) {
+            return DEFAULT_ALBUM_NAME;
+        }
+        String value = preferences.getString(KEY_ALBUM_NAME, DEFAULT_ALBUM_NAME);
+        return sanitizeAlbumName(value);
+    }
+
+    /** 相册名只允许单段目录名，与 App 侧 DownloadSettings.sanitizeAlbum 同口径。 */
+    public static String sanitizeAlbumName(String raw) {
+        if (raw == null) {
+            return DEFAULT_ALBUM_NAME;
+        }
+        String cleaned = raw.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_")
+                .replaceAll("\\s+", " ")
+                .trim();
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1).trim();
+        }
+        while (cleaned.endsWith(".")) {
+            cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
+        }
+        if (cleaned.length() > 40) {
+            cleaned = cleaned.substring(0, 40).trim();
+        }
+        return cleaned.isEmpty() ? DEFAULT_ALBUM_NAME : cleaned;
+    }
 
     private FilterPreferences() {
+    }
+
+    private static synchronized void notePrefsUnavailable(String what) {
+        if (!prefsUnavailableLogged) {
+            prefsUnavailableLogged = true;
+            Log.w("DouyinImmersive",
+                    "远程偏好读不到（" + what + "）：沉浸/过滤/自动翻页保持上次已知值，"
+                            + "无已知值时按关闭处理，不再 fail-open");
+        }
+    }
+
+    private static synchronized void notePrefsAvailable() {
+        prefsUnavailableLogged = false;
     }
 
     public static boolean readModuleEnabled(SharedPreferences preferences) {
@@ -120,7 +192,76 @@ public final class FilterPreferences {
     }
 
     public static boolean readImmersiveEnabled(SharedPreferences preferences) {
-        return preferences == null || preferences.getBoolean(KEY_IMMERSIVE_ENABLED, true);
+        if (preferences == null) {
+            notePrefsUnavailable("immersive_enabled");
+            synchronized (FilterPreferences.class) {
+                return lastImmersiveEnabled != null && lastImmersiveEnabled;
+            }
+        }
+        try {
+            boolean value = preferences.getBoolean(KEY_IMMERSIVE_ENABLED, true);
+            synchronized (FilterPreferences.class) {
+                lastImmersiveEnabled = value;
+            }
+            notePrefsAvailable();
+            return value;
+        } catch (RuntimeException error) {
+            notePrefsUnavailable("immersive_enabled: " + error);
+            synchronized (FilterPreferences.class) {
+                return lastImmersiveEnabled != null && lastImmersiveEnabled;
+            }
+        }
+    }
+
+    public static boolean readAutoNextOnComplete(SharedPreferences preferences) {
+        return readAutoAdvance(
+                preferences,
+                KEY_AUTO_NEXT_ON_COMPLETE,
+                DEFAULT_AUTO_NEXT_ON_COMPLETE,
+                true
+        );
+    }
+
+    public static boolean readAutoSkipOnError(SharedPreferences preferences) {
+        return readAutoAdvance(
+                preferences,
+                KEY_AUTO_SKIP_ON_ERROR,
+                DEFAULT_AUTO_SKIP_ON_ERROR,
+                false
+        );
+    }
+
+    private static boolean readAutoAdvance(
+            SharedPreferences preferences,
+            String key,
+            boolean defaultValue,
+            boolean isComplete
+    ) {
+        if (preferences == null) {
+            notePrefsUnavailable(key);
+            synchronized (FilterPreferences.class) {
+                Boolean last = isComplete ? lastAutoNextOnComplete : lastAutoSkipOnError;
+                return last != null && last;
+            }
+        }
+        try {
+            boolean value = preferences.getBoolean(key, defaultValue);
+            synchronized (FilterPreferences.class) {
+                if (isComplete) {
+                    lastAutoNextOnComplete = value;
+                } else {
+                    lastAutoSkipOnError = value;
+                }
+            }
+            notePrefsAvailable();
+            return value;
+        } catch (RuntimeException error) {
+            notePrefsUnavailable(key + ": " + error);
+            synchronized (FilterPreferences.class) {
+                Boolean last = isComplete ? lastAutoNextOnComplete : lastAutoSkipOnError;
+                return last != null && last;
+            }
+        }
     }
 
     public static Values defaults() {
@@ -128,22 +269,40 @@ public final class FilterPreferences {
                 DEFAULT_SKIP_ADS,
                 DEFAULT_SKIP_IMAGES,
                 DEFAULT_SKIP_LIVES,
-                DEFAULT_SKIP_VIDEOS,
                 ""
         );
     }
 
+    /** 配置读不到且无上次已知值时的过滤值：全关，绝不替用户划走内容。 */
+    public static Values failClosed() {
+        return new Values(false, false, false, "");
+    }
+
     public static Values read(SharedPreferences preferences) {
         if (preferences == null) {
-            return defaults();
+            notePrefsUnavailable("content_filter");
+            synchronized (FilterPreferences.class) {
+                return lastValues != null ? lastValues : failClosed();
+            }
         }
-        return new Values(
-                preferences.getBoolean(KEY_SKIP_ADS, DEFAULT_SKIP_ADS),
-                preferences.getBoolean(KEY_SKIP_IMAGES, DEFAULT_SKIP_IMAGES),
-                preferences.getBoolean(KEY_SKIP_LIVES, DEFAULT_SKIP_LIVES),
-                preferences.getBoolean(KEY_SKIP_VIDEOS, DEFAULT_SKIP_VIDEOS),
-                preferences.getString(KEY_VIDEO_KEYWORDS, "")
-        );
+        try {
+            Values values = new Values(
+                    preferences.getBoolean(KEY_SKIP_ADS, DEFAULT_SKIP_ADS),
+                    preferences.getBoolean(KEY_SKIP_IMAGES, DEFAULT_SKIP_IMAGES),
+                    preferences.getBoolean(KEY_SKIP_LIVES, DEFAULT_SKIP_LIVES),
+                    preferences.getString(KEY_VIDEO_KEYWORDS, "")
+            );
+            synchronized (FilterPreferences.class) {
+                lastValues = values;
+            }
+            notePrefsAvailable();
+            return values;
+        } catch (RuntimeException error) {
+            notePrefsUnavailable("content_filter: " + error);
+            synchronized (FilterPreferences.class) {
+                return lastValues != null ? lastValues : failClosed();
+            }
+        }
     }
 
     public static boolean readShowDanmaku(SharedPreferences preferences) {
@@ -205,22 +364,6 @@ public final class FilterPreferences {
         );
     }
 
-    /**
-     * 暂停提示开关。
-     *
-     * preferences == null 时返回 true —— 照抄 readModuleEnabled / readImmersiveEnabled
-     * 的容错：onPackageReady 阶段远程偏好可能整个拿不到（safeRemotePrefs 失败即 null），
-     * 那时既不能误关（用户没关过）也不能误开一个用户明确关掉的功能，而这一项的
-     * 默认值本来就是 true，所以「读不到」按默认走。
-     */
-    public static boolean readPauseHintEnabled(SharedPreferences preferences) {
-        return preferences == null
-                || preferences.getBoolean(
-                KEY_PAUSE_HINT_ENABLED,
-                DEFAULT_PAUSE_HINT_ENABLED
-        );
-    }
-
     public static String readVideoQuality(SharedPreferences preferences) {
         if (preferences == null) {
             return DEFAULT_VIDEO_QUALITY;
@@ -248,11 +391,6 @@ public final class FilterPreferences {
         public final boolean skipAds;
         public final boolean skipImages;
         public final boolean skipLives;
-        /**
-         * 已停用：FeedContentTracker 里的「整条 feed 全跳过」分支已移除。
-         * 字段保留只为让 prefs 里可能存在的旧值不报错，读到的值不再产生任何行为。
-         */
-        public final boolean skipVideos;
         public final String keywordText;
         private final List<String> keywords;
 
@@ -260,13 +398,11 @@ public final class FilterPreferences {
                 boolean skipAds,
                 boolean skipImages,
                 boolean skipLives,
-                boolean skipVideos,
                 String keywordText
         ) {
             this.skipAds = skipAds;
             this.skipImages = skipImages;
             this.skipLives = skipLives;
-            this.skipVideos = skipVideos;
             this.keywordText = keywordText == null ? "" : keywordText;
             this.keywords = parseKeywords(this.keywordText);
         }

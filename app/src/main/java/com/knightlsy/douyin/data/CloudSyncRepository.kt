@@ -195,7 +195,9 @@ data class ParseRecord(
     /** 系统版本，便于定位兼容性问题 */
     @SerializedName("android_version") val androidVersion: String = "",
     /** 原始机型代码（device_model 为可读机型名，这里保留代码便于排查） */
-    @SerializedName("device_model_code") val deviceModelCode: String = ""
+    @SerializedName("device_model_code") val deviceModelCode: String = "",
+    /** 结果：success/failed/cancelled。失败也计一条，后台算成功率（审查条目 39）。 */
+    val result: String = "success"
 )
 
 data class RecordItem(

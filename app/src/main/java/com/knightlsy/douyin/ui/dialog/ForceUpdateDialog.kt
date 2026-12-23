@@ -1,8 +1,6 @@
 package com.knightlsy.douyin.ui.dialog
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,7 +11,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -23,11 +22,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -83,8 +82,9 @@ sealed interface UpdateStage {
  * 为什么不用 AlertDialog：
  *   AlertDialog 无法关掉系统返回键 —— 虽然 onDismissRequest 是空 lambda，
  *   但用户按返回键仍然能把它关掉，然后继续用旧版本。
- *   这里用原始 Dialog + DialogProperties 两个 false，从窗口层面禁掉
- *   「返回键」与「点外部」两条关闭路径。
+ *   这里用原始 Dialog + DialogProperties，从窗口层面控制关闭路径：
+ *   冷启动强制更新两个 false 全禁；关于页手动触发（manual=true）放行
+ *   返回键/点外部，并给显式关闭按钮 —— 用户自己点进来的更新不能反锁他。
  *
  * 为什么用不透明全屏遮罩：
  *   半透明的话用户能看到底下的界面，会以为「其实还能用」。
@@ -106,6 +106,26 @@ fun ForceUpdateDialog(
     passAllowed: Boolean = false,
     passRemainingMinutes: Long = 0L,
     onPass: () -> Unit = {},
+    /** 安装包字节数，0 表示服务端没给，界面就不显示大小。 */
+    sizeBytes: Long = 0L,
+    /** 发布日期（yyyy-MM-dd），为空就不显示。 */
+    packagedAt: String = "",
+    /**
+     * 用户在关于页手动触发的更新：允许关闭/取消。
+     * 冷启动强制更新为 false，返回键与点外部都不关闭，不留后门。
+     */
+    manual: Boolean = false,
+    /** 下载阶段（测速/下载中）取消：停下载任务并回 Idle，弹窗不关。 */
+    onCancelDownload: () -> Unit = {},
+    /** 手动路径关闭弹窗（进行中的下载由调用方一并取消）。强制路径不调用。 */
+    onDismiss: () -> Unit = {},
+    /**
+     * 非重大版本可延后（审查条目 17）：给「稍后 / 跳过此版本」。
+     * 重大版本（主版本号提升）为 false，仍是强制更新。
+     */
+    canDefer: Boolean = false,
+    onLater: () -> Unit = {},
+    onSkipVersion: () -> Unit = {},
 ) {
     val c = LocalBgColors.current
 
@@ -115,6 +135,10 @@ fun ForceUpdateDialog(
         stage is UpdateStage.Downloading ||
         stage is UpdateStage.Verifying ||
         stage is UpdateStage.Installing
+
+    // 只有测速/下载阶段能取消：校验是本地算哈希、安装已交给系统安装器，
+    // 这两个阶段给取消按钮也停不掉什么，反而容易误以为已经停了。
+    val cancellable = stage is UpdateStage.Probing || stage is UpdateStage.Downloading
 
     val buttonLabel = when (stage) {
         is UpdateStage.Idle -> "↓  立即更新"
@@ -129,10 +153,11 @@ fun ForceUpdateDialog(
     }
 
     Dialog(
-        onDismissRequest = { /* 不允许关闭 */ },
+        // 手动路径是用户自己点进来的，必须能原路退出；强制路径不允许关闭。
+        onDismissRequest = { if (manual) onDismiss() },
         properties = DialogProperties(
-            dismissOnBackPress = false,
-            dismissOnClickOutside = false,
+            dismissOnBackPress = manual,
+            dismissOnClickOutside = manual,
             usePlatformDefaultWidth = false,
         ),
     ) {
@@ -140,12 +165,15 @@ fun ForceUpdateDialog(
             Modifier
                 .fillMaxSize()
                 .background(c.paper)
-                .systemBarsPadding()
+                // safeDrawing 含挖孔（布局审查 L11）
+                .safeDrawingPadding()
                 .padding(horizontal = 24.dp),
-            contentAlignment = Alignment.Center,
+            contentAlignment = Alignment.TopCenter,
         ) {
             Column(
                 Modifier
+                    // Dialog 不继承主界面 maxWidth（布局审查 L11）：横屏/平板限宽 640 居中
+                    .widthIn(max = 640.dp)
                     .fillMaxSize()
                     .padding(vertical = 20.dp),
             ) {
@@ -171,9 +199,13 @@ fun ForceUpdateDialog(
                     )
                     Spacer(Modifier.width(9.dp))
                     Text(
-                        text = "必须更新",
+                        text = when {
+                            manual -> "可选更新"
+                            canDefer -> "有新版本"
+                            else -> "必须更新"
+                        },
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
+                        fontSize = 10.5.sp,
                         letterSpacing = 1.8.sp,
                         color = c.accent,
                     )
@@ -197,6 +229,26 @@ fun ForceUpdateDialog(
                     color = c.ink3,
                 )
 
+                // 安装包大小 + 发布日期：点下载之前先知道要下多大、是哪天发的。
+                val metaLine = listOfNotNull(
+                    if (sizeBytes > 0L) {
+                        "安装包约 %.1f MB".format(sizeBytes / 1048576.0)
+                    } else {
+                        null
+                    },
+                    if (packagedAt.isNotBlank()) "发布于 $packagedAt" else null,
+                ).joinToString("  ·  ")
+                if (metaLine.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = metaLine,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        letterSpacing = 0.3.sp,
+                        color = c.ink3,
+                    )
+                }
+
                 Spacer(Modifier.height(20.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(c.hair))
                 Spacer(Modifier.height(16.dp))
@@ -205,7 +257,7 @@ fun ForceUpdateDialog(
                 Text(
                     text = "更新内容".uppercase(),
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 9.5.sp,
+                    fontSize = 10.5.sp,
                     letterSpacing = 1.6.sp,
                     color = c.ink3,
                 )
@@ -219,6 +271,68 @@ fun ForceUpdateDialog(
                     color = c.ink2,
                 )
 
+                // 页脚文本移入滚动区（布局审查 L3）：横屏+大字体时底部固定区只留
+                // 主按钮+进度+次按钮+逃生口，线路/失败原因/说明文字随更新内容滚，
+                // 不再把页脚顶出屏。逃生口仍固定可见，不埋进滚动区。
+                Spacer(Modifier.height(16.dp))
+                if (selectedLine != null) {
+                    Text(
+                        text = selectedLine,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        letterSpacing = 0.4.sp,
+                        color = c.ink4,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+
+                if (stage is UpdateStage.Failed) {
+                    Text(
+                        text = stage.message,
+                        fontSize = 11.sp,
+                        lineHeight = 17.sp,
+                        color = c.danger,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+
+                if (stage is UpdateStage.FallbackToBrowser) {
+                    Text(
+                        text = stage.reason,
+                        fontSize = 11.sp,
+                        lineHeight = 17.sp,
+                        color = c.danger,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+
+                if (stage is UpdateStage.NeedsPermission) {
+                    Text(
+                        text = "安装包已下载并校验完成。系统还没有允许本应用安装应用 —— " +
+                            "点下面的按钮去开启授权，返回后会自动继续安装，不用重新下载。",
+                        fontSize = 11.sp,
+                        lineHeight = 17.sp,
+                        color = c.ink3,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+
+                Text(
+                    text = when {
+                        manual ->
+                            "这是你在关于页手动检查到的更新，可以关闭，稍后再装。" +
+                                "下载完成后会做完整性校验，与官方发布不一致的安装包会被丢弃。"
+                        canDefer && selectedLine.isNullOrBlank() ->
+                            "可以稍后更新；跳过此版本后，下个版本发布时会再提醒。"
+                        selectedLine.isNullOrBlank() ->
+                            "此版本包含必要修复，不更新将无法继续使用。"
+                        else ->
+                            "下载完成后会做完整性校验，与官方发布不一致的安装包会被丢弃。"
+                    },
+                    fontSize = 11.sp,
+                    lineHeight = 17.sp,
+                    color = c.ink4,
+                )
                 }   // ← 可滚动区结束
 
                 Spacer(Modifier.height(20.dp))
@@ -227,7 +341,7 @@ fun ForceUpdateDialog(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
+                        .heightIn(min = 50.dp)
                         .clip(RoundedCornerShape(BgRadius.r2))
                         .background(if (busy) c.hair else c.accent)
                         .then(
@@ -246,6 +360,8 @@ fun ForceUpdateDialog(
                             Spacer(Modifier.width(9.dp))
                             Text(
                                 text = buttonLabel,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.5.sp,
                                 letterSpacing = 1.0.sp,
@@ -255,6 +371,8 @@ fun ForceUpdateDialog(
                     } else {
                         Text(
                             text = buttonLabel,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
                             letterSpacing = 1.4.sp,
@@ -284,7 +402,7 @@ fun ForceUpdateDialog(
                         Text(
                             text = stage.detail,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 9.5.sp,
+                            fontSize = 10.5.sp,
                             color = c.ink4,
                         )
                     }
@@ -296,7 +414,7 @@ fun ForceUpdateDialog(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(44.dp)
+                        .heightIn(min = 44.dp)
                         .clip(RoundedCornerShape(BgRadius.r2))
                         .pressable(
                             pressedScale = 0.972f,
@@ -307,6 +425,8 @@ fun ForceUpdateDialog(
                 ) {
                     Text(
                         text = if (isChecking) "正在重新检查…" else "更新失败？重新检查版本",
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.5.sp,
                         letterSpacing = 0.6.sp,
@@ -314,64 +434,115 @@ fun ForceUpdateDialog(
                     )
                 }
 
-                Spacer(Modifier.height(6.dp))
-
-                if (selectedLine != null) {
-                    Text(
-                        text = "线路：$selectedLine",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp,
-                        letterSpacing = 0.4.sp,
-                        color = c.ink4,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                if (stage is UpdateStage.Failed) {
-                    Text(
-                        text = stage.message,
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = c.accent,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                if (stage is UpdateStage.FallbackToBrowser) {
-                    Text(
-                        text = stage.reason,
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = c.accent,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                if (stage is UpdateStage.NeedsPermission) {
-                    Text(
-                        text = "安装包已下载并校验完成。系统还没有允许本应用安装应用 —— " +
-                            "点下面的按钮去开启授权，返回后会自动继续安装，不用重新下载。",
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = c.ink3,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                // 逃生口：连续 3 次失败后才会出现。正常情况下这段永远不渲染。
-                if (passAllowed) {
+                // 下载阶段的出口：慢速滴流时不用杀进程。取消后回 Idle，
+                // 强制路径弹窗仍在（可以重试），手动路径还可以直接关闭。
+                if (cancellable) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .height(44.dp)
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(BgRadius.r2))
+                            .pressable(pressedScale = 0.972f, onClick = onCancelDownload),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "取消下载",
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            letterSpacing = 0.6.sp,
+                            color = c.danger,
+                        )
+                    }
+                }
+
+                // 手动路径的关闭入口。忙碌时关闭会一并取消下载（调用方处理），
+                // 文案明说，避免用户以为下载还在后台继续。
+                if (manual) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(BgRadius.r2))
+                            .pressable(pressedScale = 0.972f, onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (busy) "取消并关闭" else "稍后再说",
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            letterSpacing = 0.6.sp,
+                            color = c.ink3,
+                        )
+                    }
+                }
+
+                // 非重大版本的延后出口：稍后（24 小时后再提醒）/ 跳过此版本。
+                // 忙碌（下载中）时不给，避免下到一半延后把状态弄乱。
+                // 高度用 heightIn(min=44) 而非固定 44（布局审查）：大字体下
+                // 文字靠内边距撑高，不裁切；内部只有 Text，无 fillMaxSize 撑爆风险。
+                // 线路/失败原因/授权说明已在上方滚动区（布局审查 L3），此处不重复，
+                // 底部固定区只留按钮与逃生口，横屏/大字体不被页脚顶出屏。
+                if (canDefer && !manual && !busy) {
+                    Row(Modifier.fillMaxWidth()) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .pressable(pressedScale = 0.972f, onClick = onLater),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "稍后提醒",
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                letterSpacing = 0.6.sp,
+                                color = c.ink3,
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .pressable(pressedScale = 0.972f, onClick = onSkipVersion),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "跳过此版本",
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                letterSpacing = 0.6.sp,
+                                color = c.ink3,
+                            )
+                        }
+                    }
+                }
+
+                // 逃生口：连续 3 次失败后才会出现。手动路径本来就能关闭，不需要它。
+                if (passAllowed && !manual) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
                             .clip(RoundedCornerShape(BgRadius.r2))
                             .pressable(pressedScale = 0.94f, onClick = onPass),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = "更新多次失败，暂时继续使用（剩 ${passRemainingMinutes / 60} 小时）",
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
+                            fontSize = 10.5.sp,
                             letterSpacing = 0.4.sp,
                             color = c.ink3,
                         )
@@ -379,16 +550,6 @@ fun ForceUpdateDialog(
                     Spacer(Modifier.height(4.dp))
                 }
 
-                Text(
-                    text = if (selectedLine.isNullOrBlank()) {
-                        "此版本包含必要修复，不更新将无法继续使用。"
-                    } else {
-                        "安装包会校验 SHA256，与官方发布不一致会被丢弃。"
-                    },
-                    fontSize = 11.sp,
-                    lineHeight = 17.sp,
-                    color = c.ink4,
-                )
             }
         }
     }

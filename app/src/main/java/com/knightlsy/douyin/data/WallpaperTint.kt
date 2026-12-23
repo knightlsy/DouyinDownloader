@@ -89,22 +89,70 @@ object WallpaperTint {
     }
 
     /**
-     * 把相册选中的图复制进 App 私有目录并记下路径。
+     * 把相册选中的图降采样后存进 App 私有目录并记下路径。
      *
      * 复制而不是记 URI：Photo Picker 给的 URI 权限是临时的，
      * 重启后可能失效；私有目录里的文件永远读得到。
+     *
+     * 审查条目 19 两处修正：
+     *  1. 不再原图全量拷贝——先解码校验格式，再降采样到最长边 1440 转 JPEG，
+     *     一张几十 MB 的原图不会原样占私有目录，取色解码也更快；
+     *  2. 先写临时文件、成功才替换正式文件，失败保留原背景图，
+     *     并返回人话错误给界面提示（以前失败静默、还把旧图冲掉）。
+     *
+     * @return null 表示成功，否则是失败原因（给用户看的文案）
      */
-    fun saveCustomBackdrop(context: Context, uri: android.net.Uri): Boolean = runCatching {
+    fun saveCustomBackdrop(context: Context, uri: android.net.Uri): String? {
         val dir = java.io.File(context.filesDir, "backdrop").apply { mkdirs() }
         val out = java.io.File(dir, "custom.img")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            out.outputStream().use { output -> input.copyTo(output) }
-        } ?: return@runCatching false
-        ThemePreferences(context).setCustomBackdrop(out.absolutePath)
-        cachedId = Int.MIN_VALUE   // 让下次 get() 重算
-        cached = null
-        true
-    }.getOrDefault(false)
+        val tmp = java.io.File(dir, "custom.img.tmp")
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                android.graphics.BitmapFactory.decodeStream(input, null, bounds)
+            } ?: return "读不到这张图片"
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return "图片格式不支持，换一张试试"
+            }
+            // 降采样到最长边约 1440：背景层本来就只取 48px 缩略图，
+            // 存原图纯属占空间；1440 留足将来直接展示的余量。
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 1440) {
+                sample *= 2
+            }
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+            }
+            val bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+                android.graphics.BitmapFactory.decodeStream(input, null, opts)
+            } ?: return "图片解码失败，换一张试试"
+            try {
+                tmp.outputStream().use { output ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 85, output)) {
+                        return "图片保存失败"
+                    }
+                }
+            } finally {
+                bitmap.recycle()
+            }
+            if (!tmp.renameTo(out)) {
+                // rename 跨文件系统等极端情况失败时退回拷贝
+                tmp.inputStream().use { input ->
+                    out.outputStream().use { output -> input.copyTo(output) }
+                }
+                tmp.delete()
+            }
+            ThemePreferences(context).setCustomBackdrop(out.absolutePath)
+            cachedId = Int.MIN_VALUE   // 让下次 get() 重算
+            cached = null
+            null
+        } catch (e: Exception) {
+            tmp.delete()
+            "保存失败（${e.javaClass.simpleName}）"
+        }
+    }
 
     fun clearCustomBackdrop(context: Context) {
         runCatching {

@@ -55,7 +55,7 @@ private fun StatCell(
         Text(
             text = label.uppercase(),
             fontFamily = FontFamily.Monospace,
-            fontSize = 9.sp,
+            fontSize = 10.5.sp,
             letterSpacing = 1.6.sp,
             color = c.ink3,
         )

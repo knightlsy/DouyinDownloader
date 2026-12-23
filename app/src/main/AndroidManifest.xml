@@ -5,13 +5,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- 审查条目 18：ACCESS_WIFI_STATE / READ_EXTERNAL_STORAGE /
+         READ_MEDIA_IMAGES / READ_MEDIA_VIDEO 声明了却从未申请也未使用，已删。
+         下载走 MediaStore 写入不需要读权限；背景图走 Photo Picker 不需要权限。 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 下载期间保活：没有前台服务时，切后台被回收会让所有下载任务静默消失 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -31,6 +29,8 @@
     <application
         android:name=".App"
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -42,6 +42,7 @@
         <activity
             android:name="com.knightlsy.douyin.MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.DouyinDownloader"
             android:configChanges="uiMode|orientation|screenSize|screenLayout|keyboardHidden|density"
             android:windowSoftInputMode="adjustResize">
@@ -51,6 +52,21 @@
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- 点开抖音链接时本应用出现在打开方式里（审查条目 21） -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="v.douyin.com" />
+                <data android:scheme="https" android:host="www.douyin.com" />
+                <data android:scheme="https" android:host="www.iesdouyin.com" />
+            </intent-filter>
+            <!-- 长按选中文本时的「用下载器解析」（审查条目 21） -->
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
@@ -76,6 +92,14 @@
             抖音进程发广播，抖音与本应用签名不同，带不上本应用的签名权限，加了
             反而把合法流量拒掉。发送方校验在代码里做：HistoryReceiver.isTrustedSender。
         -->
+        <!-- 下载通知「取消」Action（审查 27）：仅本应用 PendingIntent 可达 -->
+        <receiver
+            android:name="com.knightlsy.douyin.data.DownloadActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.knightlsy.douyin.action.CANCEL_DOWNLOAD" />
+            </intent-filter>
+        </receiver>
         <receiver
             android:name="com.zz.douyin.HistoryReceiver"
             android:exported="true">
@@ -114,6 +138,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.zz.douyin.HOOK_LOG" />
+                <action android:name="com.zz.douyin.HOOK_HEALTH" />
             </intent-filter>
         </receiver>
 

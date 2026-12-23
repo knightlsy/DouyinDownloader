@@ -118,6 +118,28 @@ class ApkUpdater(private val context: Context) {
         }
     }
 
+    /**
+     * 取消下载任务。
+     *
+     * [DownloadManager.remove] 是公开 API（API 9 起）：停掉正在跑的任务，
+     * 并删掉已下载的部分文件。取消后 [query] 再查这个 id 会查不到行，
+     * 返回「下载任务丢失」——调用方必须先把自己记的 downloadId 清掉、
+     * 停掉轮询，再调这里，否则轮询会把用户主动取消误报成下载失败，
+     * 还会白白消耗强制更新逃生口的失败次数。
+     *
+     * @return 系统实际移除的任务数；异常时返回 0（任务可能已经结束）。
+     */
+    fun cancelDownload(downloadId: Long): Int {
+        return try {
+            downloadManager.remove(downloadId).also {
+                Log.d(TAG, "cancelled downloadId=$downloadId removed=$it")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "cancelDownload failed: ${e.message}")
+            0
+        }
+    }
+
     /** 查询下载进度。 */
     fun query(downloadId: Long): State {
         return try {

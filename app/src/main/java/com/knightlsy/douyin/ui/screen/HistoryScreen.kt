@@ -21,10 +21,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +39,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -46,15 +51,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
+import com.knightlsy.douyin.data.HistoryFiles
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.BgMonoLabel
 import com.knightlsy.douyin.ui.components.BgSegmented
@@ -69,10 +78,17 @@ import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.viewmodel.HistoryViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import com.knightlsy.douyin.data.ModuleHistoryReader
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 
 /**
  * 下载历史。
@@ -93,6 +109,11 @@ import com.knightlsy.douyin.data.ModuleHistoryReader
 fun HistoryScreen(
     viewModel: HistoryViewModel = viewModel(),
     onReparse: (String) -> Unit,
+    /**
+     * 空历史时「去解析下载」的跳转入口。默认 null = 不显示按钮：
+     * 导航接线在 AppNavigation（本文件域外），接上后传入切到主页的动作即可。
+     */
+    onGoParse: (() -> Unit)? = null,
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
@@ -100,12 +121,22 @@ fun HistoryScreen(
     val items by viewModel.items.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedIds.collectAsStateWithLifecycle()
     val isSelectMode by viewModel.isSelectMode.collectAsStateWithLifecycle()
+    val totalFiltered by viewModel.totalFiltered.collectAsStateWithLifecycle()
+    val allSelected by viewModel.allSelected.collectAsStateWithLifecycle()
+    val isSelectingAll by viewModel.isSelectingAll.collectAsStateWithLifecycle()
+    val vmQuery by viewModel.query.collectAsStateWithLifecycle()
+    val vmTypeFilter by viewModel.typeFilter.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
 
     var showClearDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
-    // 正在查看内容的历史记录（null = 没在看）
+    // 正在查看内容的历史记录（null = 没在看）；文件已确认存在的子集
     var viewingItem by remember { mutableStateOf<DownloadHistoryItem?>(null) }
+    // 本地文件失效/仅记录的提示弹窗（null = 不显示）
+    var fileNoticeItem by remember { mutableStateOf<DownloadHistoryItem?>(null) }
+    var fileNoticeText by remember { mutableStateOf("") }
 
     // 加载态/分页/是否有历史都由 ViewModel 暴露。
     // 原来这层自己热读一遍全量数据判空、再调两次 loadHistory，
@@ -113,33 +144,53 @@ fun HistoryScreen(
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val hasAny by viewModel.hasAny.collectAsStateWithLifecycle()
     val hasMore by viewModel.hasMore.collectAsStateWithLifecycle()
+    val loadError by viewModel.loadError.collectAsStateWithLifecycle()
+    val vmError by viewModel.error.collectAsStateWithLifecycle()
+    val vmMessage by viewModel.message.collectAsStateWithLifecycle()
+
+    // 删除/清空等操作的结果提示：IO 真完成才发（条目 19，不再先报成功）
+    LaunchedEffect(vmMessage) {
+        vmMessage?.let {
+            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            viewModel.clearMessage()
+        }
+    }
 
     LaunchedEffect(Unit) { viewModel.loadHistory() }
 
     /* ── 搜索 + 类型过滤（下推到数据层）──
        分页后 UI 手里只有已加载的页，在这层过滤会漏掉没翻到的记录；
-       条件变化时通知 ViewModel 从第一页按新条件查，仍覆盖全部历史。 */
-    var searchQuery by remember { mutableStateOf("") }
-    var typeFilter by remember { mutableStateOf(0) } // 0=全部 1=视频 2=图集
-
-    LaunchedEffect(searchQuery, typeFilter) {
-        viewModel.setFilter(
-            searchQuery,
-            when (typeFilter) {
-                1 -> ContentType.VIDEO
-                2 -> ContentType.IMAGE_COLLECTION
-                else -> null
-            },
-        )
+       条件变化时通知 ViewModel 从第一页按新条件查，仍覆盖全部历史。
+       状态归 ViewModel（切 Tab 不重置、不整页重载）；输入框本地文本
+       rememberSaveable，敲字防抖 300ms 才查，不再每敲一字查一次。 */
+    var searchQuery by rememberSaveable { mutableStateOf(vmQuery) }
+    val typeFilter = when (vmTypeFilter) {
+        ContentType.VIDEO -> 1
+        ContentType.IMAGE_COLLECTION -> 2
+        // 音频/实况只在「全部」里出现，过滤器不单独设档
+        else -> 0
     }
 
-    // 滚动接近底部（还剩 10 条）时取下一页
+    LaunchedEffect(searchQuery) {
+        // 读 ViewModel 实时值而非组合捕获值：点「清除搜索和过滤」后，
+        // 旧捕获的类型过滤不能在防抖到期时把已清掉的过滤复活。
+        if (searchQuery == viewModel.query.value) return@LaunchedEffect
+        delay(300)
+        viewModel.setFilter(searchQuery, viewModel.typeFilter.value)
+    }
+
+    // 滚动接近底部（还剩 10 条）时取下一页。
+    // 触发条件读 layoutInfo.totalItemsCount（实时总数），不捕获 items.size：
+    // 旧写法闭包里的 size 不随新页更新，滚过初始 size-10 后每次滚动都连环 loadMore。
     val listState = rememberLazyListState()
-    LaunchedEffect(listState, hasMore) {
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
-            .collect { lastVisible ->
-                if (hasMore && lastVisible >= items.size - 10) viewModel.loadMore()
-            }
+    val hasMoreNow by rememberUpdatedState(hasMore)
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            (info.visibleItemsInfo.lastOrNull()?.index ?: 0) to info.totalItemsCount
+        }.collect { (lastVisible, total) ->
+            if (hasMoreNow && total > 0 && lastVisible >= total - 10) viewModel.loadMore()
+        }
     }
 
     Column(
@@ -161,37 +212,50 @@ fun HistoryScreen(
         ) {
             if (isSelectMode) {
                 Text(
-                    text = "已选 ${selectedIds.size}",
+                    // 计数格式统一「已选 N/M」；总数还不知道时只报已选数。
+                    // weight+单行省略（布局审查 L1）：总数三位数/大字体时计数先让位，
+                    // 「取消」不能被挤出屏。总数只在这里报，全选键不再重复带总数。
+                    text = totalFiltered?.let { "已选 ${selectedIds.size}/$it" }
+                        ?: "已选 ${selectedIds.size}",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.5.sp,
                     color = c.ink2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(4.dp))
             }
 
             if (isSelectMode) {
                 // 工具条四个入口统一走 HistoryToolbarAction：热区 44dp + 按下反馈
                 HistoryToolbarAction(
-                    text = "全选",
+                    // 全选覆盖当前过滤下的全部记录（数据层收集），不是只选已加载页
+                    text = when {
+                        isSelectingAll -> "全选中…"
+                        allSelected -> "取消全选"
+                        else -> "全选"
+                    },
                     color = c.ink2,
                     onClick = { viewModel.toggleSelectAll() },
                 )
                 if (selectedIds.isNotEmpty()) {
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(2.dp))
                     HistoryToolbarAction(
                         text = "删除",
-                        color = c.accent,
+                        // 删除统一 danger，与确认弹窗一致（原来工具条是 accent）
+                        color = c.danger,
                         onClick = {
                             // 删除是不可撤销的批量操作，和「清空」一样先弹确认
                             showDeleteDialog = true
                         },
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(2.dp))
                 HistoryToolbarAction(
                     text = "取消",
                     color = c.ink2,
-                    onClick = { viewModel.toggleSelectMode() },
+                    onClick = { viewModel.exitSelectMode() },
                 )
             } else {
                 if (hasAny) {
@@ -202,6 +266,32 @@ fun HistoryScreen(
                     )
                 }
             }
+        }
+
+        // 选择模式下搜索/过滤行隐藏，但过滤仍生效 —— 保留一行提示，
+        // 否则「视频」过滤下全选删的只是子集，界面却不告诉用户。
+        if (isSelectMode && (vmQuery.isNotBlank() || vmTypeFilter != null)) {
+            Text(
+                text = buildString {
+                    append("当前过滤：")
+                    append(
+                        when (vmTypeFilter) {
+                            ContentType.VIDEO -> "视频"
+                            ContentType.IMAGE_COLLECTION -> "图集"
+                            ContentType.AUDIO -> "音频"
+                            ContentType.LIVE -> "实况"
+                            null -> "全部类型"
+                        }
+                    )
+                    if (vmQuery.isNotBlank()) append(" · 关键词「$vmQuery」")
+                    totalFiltered?.let { append(" · 共 $it 条") }
+                    append("（全选覆盖全部匹配记录）")
+                },
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                color = c.ink3,
+                modifier = Modifier.padding(horizontal = BgSpace.gutter, vertical = 2.dp),
+            )
         }
 
         // 顶部通宽实线已去掉：Tab 栏自带玻璃底和边框
@@ -218,13 +308,13 @@ fun HistoryScreen(
                     .heightIn(min = 44.dp)
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.raise)
-                    .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                    .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(Modifier.weight(1f)) {
                     if (searchQuery.isEmpty()) {
                         Text(
-                            text = "搜索标题或作者…",
+                            text = "搜索标题、作者、链接或作品 ID…",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
                             color = c.ink3,
@@ -240,20 +330,78 @@ fun HistoryScreen(
                             color = c.ink,
                         ),
                         cursorBrush = SolidColor(c.accent),
-                        modifier = Modifier.fillMaxWidth(),
+                        // IME 完成键收键盘（原来无 IME 动作，只能点空白处）
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { focusManager.clearFocus() }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                            .semantics {
+                                contentDescription = "搜索历史记录"
+                            },
                     )
+                }
+                // 清除键：槽位常驻占位只切换图标，文本区宽度不突缩
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .then(
+                            if (searchQuery.isNotEmpty()) {
+                                Modifier.pressable(
+                                    onClick = { searchQuery = "" },
+                                    pressedScale = 0.94f,
+                                )
+                            } else Modifier
+                        )
+                        .clip(RoundedCornerShape(BgRadius.r2)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (searchQuery.isNotEmpty()) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "清除搜索",
+                            tint = c.ink3,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))
             BgSegmented(
                 options = listOf("全部", "视频", "图集"),
                 selectedIndex = typeFilter,
-                onSelect = { typeFilter = it },
+                onSelect = { index ->
+                    viewModel.setFilter(
+                        searchQuery,
+                        when (index) {
+                            1 -> ContentType.VIDEO
+                            2 -> ContentType.IMAGE_COLLECTION
+                            else -> null
+                        },
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = BgSpace.gutter),
             )
             Spacer(Modifier.height(8.dp))
+        }
+
+        // 操作失败一行提示（health 组 error StateFlow 集成）：首屏加载失败已有
+        // 下方整页错误态+重试，那种情况不重复显示这一行。
+        if (vmError != null && !(loadError != null && items.isEmpty())) {
+            Text(
+                text = vmError ?: "",
+                fontSize = 12.sp,
+                color = c.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(
+                    start = BgSpace.gutter,
+                    end = BgSpace.gutter,
+                    bottom = 8.dp,
+                ),
+            )
         }
 
         /* ── 列表 ── 三态：加载中 / 空 / 有数据。
@@ -278,6 +426,30 @@ fun HistoryScreen(
                     }
                 }
             }
+            loadError != null && items.isEmpty() -> {
+                // 加载失败错误态（条目 19）：说明 + 重试，不假装空历史
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = loadError ?: "历史加载失败",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = c.ink2,
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .background(c.accent)
+                                .pressable(onClick = { viewModel.loadHistory() })
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(text = "重试", fontSize = 13.sp, color = c.accentInk)
+                        }
+                    }
+                }
+            }
             !hasAny -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -292,6 +464,25 @@ fun HistoryScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = c.ink3,
                         )
+                        // 行动入口：导航接线（onGoParse）就绪后显示，不留死按钮
+                        onGoParse?.let { goParse ->
+                            Spacer(Modifier.height(16.dp))
+                            Box(
+                                Modifier
+                                    .heightIn(min = 44.dp)
+                                    .clip(RoundedCornerShape(BgRadius.r2))
+                                    .background(c.accent)
+                                    .pressable(onClick = goParse)
+                                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "去解析下载",
+                                    fontSize = 13.sp,
+                                    color = c.accentInk,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -310,6 +501,25 @@ fun HistoryScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = c.ink3,
                         )
+                        Spacer(Modifier.height(16.dp))
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .background(c.raise)
+                                .pressable(onClick = {
+                                    searchQuery = ""
+                                    viewModel.setFilter("", null)
+                                })
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "清除搜索和过滤",
+                                fontSize = 13.sp,
+                                color = c.ink,
+                            )
+                        }
                     }
                 }
             }
@@ -330,31 +540,54 @@ fun HistoryScreen(
                             placementSpec = BgMotion.liquidSpring()
                         ),
                         onClick = {
-                            if (isSelectMode) {
-                                viewModel.toggleSelect(item.id)
-                            } else if (item.downloadedFiles.isNotEmpty()) {
-                                // 单击的首要预期是「看内容」（wayfinding：能干什么）。
-                                // 有本地文件就直接播放/看图，不再复用旧逻辑
-                                // 「单击进选择模式」这种第三结果。
-                                viewingItem = item
-                            } else {
-                                // 模块下载的老记录没有本地文件可看，退回旧行为：
-                                // 单击 = 选中并进入选择模式（与长按一致）。
-                                viewModel.toggleSelectMode()
-                                viewModel.toggleSelect(item.id)
+                            when {
+                                isSelectMode -> viewModel.toggleSelect(item.id)
+                                item.downloadedFiles.isEmpty() -> {
+                                    // 仅记录（无本地文件）：行内已有「仅记录」标记，
+                                    // 单击说明情况并给重新解析入口，不再悄悄进选择模式。
+                                    fileNoticeText =
+                                        "这条只有下载记录，没有本地文件可看。可以重新解析下载。"
+                                    fileNoticeItem = item
+                                }
+                                else -> {
+                                    // 单击的首要预期是「看内容」。打开前先查文件还在不在：
+                                    // 相册里删了文件回历史点开原来是黑屏无解释。
+                                    scope.launch {
+                                        try {
+                                            // 存在性真查（条目 8）：content Uri 查 MediaStore、
+                                            // 裸文件名按名兼容查找（条目 7），解析成可打开地址
+                                            val existing = withContext(Dispatchers.IO) {
+                                                item.downloadedFiles.mapNotNull { entry ->
+                                                    HistoryFiles.resolve(context, entry)
+                                                }
+                                            }
+                                            if (existing.isEmpty()) {
+                                                fileNoticeText =
+                                                    "本地文件已不存在，可能已在相册中删除。可以重新解析下载。"
+                                                fileNoticeItem = item
+                                            } else {
+                                                viewingItem =
+                                                    item.copy(downloadedFiles = existing)
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        }
+                                    }
+                                }
                             }
                         },
                         onLongClick = {
                             if (!isSelectMode) {
-                                viewModel.toggleSelectMode()
+                                viewModel.enterSelectMode()
                                 viewModel.toggleSelect(item.id)
                             } else {
                                 viewModel.toggleSelect(item.id)
                             }
                         },
                         onReparse = {
+                            // 显式 exit（原来 toggle 会把选择模式打开，条目 5）
+                            viewModel.exitSelectMode()
                             onReparse(item.originalUrl)
-                            viewModel.toggleSelectMode()
                         },
                     )
                 }
@@ -365,6 +598,8 @@ fun HistoryScreen(
 
     /* ── 清空确认 ── */
     if (showClearDialog) {
+        // 同时删文件默认不勾（条目 29）：删记录不该顺手删文件
+        var clearDeleteFiles by remember(showClearDialog) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             containerColor = c.paper,
@@ -373,15 +608,36 @@ fun HistoryScreen(
                 Text("清空历史", style = MaterialTheme.typography.headlineSmall, color = c.ink)
             },
             text = {
-                Text(
-                    "确定要清空所有下载历史吗？已下载的文件不会被删除。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.ink2,
-                )
+                Column {
+                    Text(
+                        if (clearDeleteFiles) {
+                            "确定要清空所有下载历史，并同时删除本地文件吗？此操作无法撤销。"
+                        } else {
+                            "确定要清空所有下载历史吗？已下载的文件不会被删除。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.ink2,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .pressable(onClick = { clearDeleteFiles = !clearDeleteFiles }),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BgCheckBox(
+                            checked = clearDeleteFiles,
+                            onToggle = { clearDeleteFiles = !clearDeleteFiles },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("同时删除本地文件", fontSize = 13.sp, color = c.ink2)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.clearAll()
+                    viewModel.clearAll(clearDeleteFiles)
                     showClearDialog = false
                 }) {
                     // 破坏性确认钮用危险色，不和普通确认共用主行动橙
@@ -399,6 +655,7 @@ fun HistoryScreen(
     /* ── 删除选中确认 ──
        和「清空」确认同一套写法（containerColor/shape/按钮配色），只是文案带上条数。 */
     if (showDeleteDialog) {
+        var deleteFiles by remember(showDeleteDialog) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             containerColor = c.paper,
@@ -407,18 +664,45 @@ fun HistoryScreen(
                 Text("删除记录", style = MaterialTheme.typography.headlineSmall, color = c.ink)
             },
             text = {
-                Text(
-                    "确认删除这 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.ink2,
-                )
+                Column {
+                    Text(
+                        // selectedIds 是真实选中数（全选已按过滤收集全部），
+                        // 确认文案带确切条数；全选时点明是当前过滤下的全部。
+                        when {
+                            deleteFiles && allSelected ->
+                                "确认删除当前过滤下的全部 ${selectedIds.size} 条记录，并同时删除本地文件？此操作无法撤销。"
+                            deleteFiles ->
+                                "确认删除这 ${selectedIds.size} 条记录，并同时删除本地文件？此操作无法撤销。"
+                            allSelected ->
+                                "确认删除当前过滤下的全部 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。"
+                            else ->
+                                "确认删除这 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.ink2,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .pressable(onClick = { deleteFiles = !deleteFiles }),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BgCheckBox(
+                            checked = deleteFiles,
+                            onToggle = { deleteFiles = !deleteFiles },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("同时删除本地文件", fontSize = 13.sp, color = c.ink2)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val count = selectedIds.size
-                    viewModel.deleteSelected()
+                    // 结果提示由 ViewModel 在 IO 完成后发，这里不再先报成功
+                    viewModel.deleteSelected(deleteFiles)
                     showDeleteDialog = false
-                    Toast.makeText(context, "已删除 $count 条记录", Toast.LENGTH_SHORT).show()
                 }) {
                     // 和「清空」弹窗统一：确认钮直接用动词 + 危险色
                     Text("删除", color = c.danger)
@@ -437,7 +721,8 @@ fun HistoryScreen(
        视频弹窗里的「下载」对本页语义是重新下载：跳回首页按原分享链接再解析一次。 */
     viewingItem?.let { viewed ->
         when (viewed.contentType) {
-            ContentType.VIDEO -> {
+            // 音频用播放器播（ExoPlayer 支持 MP3），实况图用看图器看静帧
+            ContentType.VIDEO, ContentType.AUDIO -> {
                 val file = viewed.downloadedFiles.firstOrNull().orEmpty()
                 // 本地路径必须转成 file:// URI，ExoPlayer 才认
                 val playable = if (file.startsWith("/")) {
@@ -445,15 +730,56 @@ fun HistoryScreen(
                 } else file
                 VideoPlayerDialog(
                     videoUrl = playable,
-                    onDownload = { onReparse(viewed.originalUrl) },
+                    // 历史页这里是跳回主页重新解析，不是直接下载，文案要分开
+                    downloadLabel = "重新解析下载",
+                    onDownload = {
+                        viewingItem = null
+                        onReparse(viewed.originalUrl)
+                    },
                     onDismiss = { viewingItem = null },
                 )
             }
-            ContentType.IMAGE_COLLECTION -> ImageViewerDialog(
+            ContentType.IMAGE_COLLECTION, ContentType.LIVE -> ImageViewerDialog(
                 urls = viewed.downloadedFiles,
                 onDismiss = { viewingItem = null },
             )
         }
+    }
+
+    /* ── 本地文件失效 / 仅记录提示 ──
+       给重新解析恢复入口（有原链接时），而不是黑屏或静默进选择模式。 */
+    fileNoticeItem?.let { noticed ->
+        AlertDialog(
+            onDismissRequest = { fileNoticeItem = null },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text("无法打开", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+            },
+            text = {
+                Text(
+                    fileNoticeText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                if (noticed.originalUrl.isNotBlank()) {
+                    TextButton(onClick = {
+                        fileNoticeItem = null
+                        viewModel.exitSelectMode()
+                        onReparse(noticed.originalUrl)
+                    }) {
+                        Text("重新解析", color = c.accent)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { fileNoticeItem = null }) {
+                    Text("关闭", color = c.ink3)
+                }
+            },
+        )
     }
 }
 
@@ -483,6 +809,8 @@ fun HistoryItemCard(
     val typeLabel = when (item.contentType) {
         ContentType.VIDEO -> "视频"
         ContentType.IMAGE_COLLECTION -> "图集"
+        ContentType.AUDIO -> "音频"
+        ContentType.LIVE -> "实况"
     }
 
     Column(
@@ -510,11 +838,27 @@ fun HistoryItemCard(
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.raise)
             ) {
-                AsyncImage(
+                // 封面回退链：封面 URL（CDN 可能过期）→ 本地首个文件 → 类型字。
+                // 本地文件还在却不拿它当封面、只剩空白方块，是旧版的浪费。
+                SubcomposeAsyncImage(
                     model = item.coverUrl,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
+                    error = {
+                        val localFirst = item.downloadedFiles.firstOrNull()
+                        if (localFirst != null) {
+                            SubcomposeAsyncImage(
+                                model = localFirst,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                                error = { HistoryCoverFallback(typeLabel) },
+                            )
+                        } else {
+                            HistoryCoverFallback(typeLabel)
+                        }
+                    },
                 )
             }
 
@@ -527,15 +871,30 @@ fun HistoryItemCard(
                         style = MaterialTheme.typography.bodyMedium,
                         color = c.ink,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    // 无本地文件的记录标「仅记录」：单击语义与有文件条目不同，
+                    // 必须有视觉区分，不能点开才发现没东西看。
+                    if (item.downloadedFiles.isEmpty()) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "仅记录",
+                            fontSize = 10.5.sp,
+                            color = c.ink3,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(BgRadius.r1))
+                                .background(c.raise)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
                     // 模块下载的记录标一下来源：用户得知道这条不是在本应用里下载的，
                     // 「重新解析」对它们不适用（原链接模块没存）
                     if (item.source == ModuleHistoryReader.SOURCE_XPOSED) {
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = "模块",
-                            fontSize = 9.sp,
+                            fontSize = 10.5.sp,
                             color = c.accent,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(BgRadius.r1))
@@ -546,12 +905,13 @@ fun HistoryItemCard(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "@${item.author.ifBlank { "未知" }} · $typeLabel · ${timeFormat.format(Date(item.downloadTime))}",
+                    text = "@${item.author.ifBlank { "未知作者" }} · $typeLabel · ${timeFormat.format(Date(item.downloadTime))}",
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
+                    fontSize = 10.5.sp,
                     letterSpacing = 0.2.sp,
                     color = c.ink3,
                     maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
             }
 
@@ -585,6 +945,15 @@ fun HistoryItemCard(
     }
 }
 
+/** 封面全失败时的类型字占位（视频/图集），不留空白方块。 */
+@Composable
+private fun HistoryCoverFallback(typeLabel: String) {
+    val c = LocalBgColors.current
+    Box(Modifier.fillMaxSize().background(c.raise), contentAlignment = Alignment.Center) {
+        Text(text = typeLabel, fontSize = 10.5.sp, color = c.ink3)
+    }
+}
+
 /**
  * 历史工具条的文字按钮（全选/删除/取消/清空共用）。
  *
@@ -604,9 +973,10 @@ private fun HistoryToolbarAction(
             .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(BgRadius.r1))
             .pressable(onClick = onClick)
-            .padding(horizontal = 12.dp),
+            // 横向 padding 12->8 + 单行省略（布局审查 L1）：四入口一行时先保「取消」在屏内
+            .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        BgMonoLabel(text = text, color = color)
+        BgMonoLabel(text = text, color = color, maxLines = 1)
     }
 }

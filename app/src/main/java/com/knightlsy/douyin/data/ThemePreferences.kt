@@ -43,11 +43,6 @@ class ThemePreferences(context: Context) {
         prefs.edit().putString(modeKey, mode.name).apply()
     }
 
-    /** 旧接口保留（其他调用点若仍引用不会编译失败）。 */
-    fun isDarkMode(): Boolean = mode() == ThemeMode.DARK
-
-    fun setDarkMode(dark: Boolean) = setMode(if (dark) ThemeMode.DARK else ThemeMode.LIGHT)
-
     /* ════════ 壁纸相关（设置页「背景」分组）════════
      * 本阶段只做持久化，取色 / 渲染逻辑在下一阶段接入。
      */

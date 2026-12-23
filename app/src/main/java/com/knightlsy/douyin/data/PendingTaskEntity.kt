@@ -19,7 +19,7 @@ data class PendingTaskEntity(
     /** ContentType.name（VIDEO / IMAGE_COLLECTION）。 */
     val contentType: String,
     val originalUrl: String,
-    /** DownloadStatus.name，写入时恒为 DOWNLOADING。 */
+    /** `PENDING:<runToken>`：建任务即落盘（排队中被杀也能恢复提示），token 区分重试轮次。 */
     val statusName: String,
     val createdAt: Long,
 )

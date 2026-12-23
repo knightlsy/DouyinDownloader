@@ -2,6 +2,7 @@ package com.zz.douyin.hook;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -96,8 +97,6 @@ final class CommentHook {
     private static final long MENU_SETTLE_MS = 300L;
     /** 两次抓取之间的最小间隔，防止连续长按把主线程占满。 */
     private static final long CAPTURE_MIN_INTERVAL_MS = 250L;
-    /** 「没识别到媒体」的提示最多这么久一次：不能因为用户连按就刷屏。 */
-    private static final long MISS_TOAST_INTERVAL_MS = 60_000L;
     /** 单次抓取最多看多少个候选对象。 */
     private static final int MAX_CANDIDATES = 24;
     /** 判定为评论所需的最低特征分。 */
@@ -154,14 +153,13 @@ final class CommentHook {
     private static volatile WeakReference<Object> currentItem = new WeakReference<>(null);
 
     private static long lastCaptureAt;
-    private static long lastMissToastAt;
     /** 字段清单每个类只打一次：它是诊断，不该每次长按都刷。 */
     private static final Set<String> INVENTORY_LOGGED =
             Collections.synchronizedSet(new HashSet<>());
 
     private static WeakReference<TextView> saveButton = new WeakReference<>(null);
     private static Runnable hideButton;
-    private static AlertDialog chooser;
+    private static Dialog chooser;
 
     private CommentHook() {
     }
@@ -538,9 +536,10 @@ final class CommentHook {
             Diag.note("findChildViewUnder 失败 ← " + error);
         }
         if (itemView == null) {
+            // 无媒体不弹 Toast（审查条目 36）：纯文字评论长按是高频正常操作，
+            // 每分钟弹一次「没识别到媒体」纯属打扰；诊断只进日志
             Diag.note("长按位置下没有 itemView（点在列表空白处）");
             Diag.flush();
-            maybeMissToast(activity);
             return;
         }
 
@@ -563,10 +562,11 @@ final class CommentHook {
         Diag.flush();
 
         if (found == null || found.isEmpty()) {
-            maybeMissToast(activity);
+            // 同上：没识别到媒体只记日志，不弹 Toast（审查条目 36）
             return;
         }
         final Media media = found;
+        final long captureAt = now;
         currentItem = new WeakReference<>(item);
         snapshot = media;
         // 抓取已在主线程（触控回调），但保险起见仍走 post：避免在宿主手势栈里弹 UI
@@ -576,7 +576,15 @@ final class CommentHook {
          * 抖音菜单随后盖上来，看起来像按钮被吃掉。现在晚 300ms 出场，顺序反过来：
          * 用户先看到抖音菜单，再看清右侧出现的下载按钮。
          */
-        MAIN.postDelayed(() -> showSaveButton(activity, media), MENU_SETTLE_MS);
+        MAIN.postDelayed(() -> {
+            /* 双入口去重（审查条目 36）：本次长按的面板里注入项已成功出现时
+             * 不再显示悬浮圆按钮；注入没挂上/失败时悬浮按钮照常兜底。 */
+            if (CommentItemEntry.injectedSince(captureAt)) {
+                Log.i(TAG, "comment entry injected; floating button suppressed");
+                return;
+            }
+            showSaveButton(activity, media);
+        }, MENU_SETTLE_MS);
     }
 
     /**
@@ -829,16 +837,6 @@ final class CommentHook {
         return snapshot;
     }
 
-    /** 抓不到媒体时给用户一个明确反馈，而不是静默 —— 但一分钟最多一次。 */
-    private static void maybeMissToast(Activity activity) {
-        long now = SystemClock.uptimeMillis();
-        if (now - lastMissToastAt < MISS_TOAST_INTERVAL_MS) {
-            return;
-        }
-        lastMissToastAt = now;
-        toast(activity, "没识别到这条评论的图片或语音（详情见日志）");
-    }
-
     // ---------------------------------------------------------------- UI
 
     /** 悬浮入口按钮：非模态，不挡抖音自己的长按面板（视觉复用暂停下载按钮的模式）。 */
@@ -866,12 +864,14 @@ final class CommentHook {
 
         removeSaveButton();
         TextView button = new TextView(activity);
-        button.setText("↓\n评论");
+        // 入口文案统一叫法（审查 31）：与分享面板一致叫「无水印下载」，
+        // 不再是只有内部才懂的「↓评论」
+        button.setText("无水印\n下载");
         button.setTextColor(Color.WHITE);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         button.setGravity(Gravity.CENTER);
         button.setIncludeFontPadding(false);
-        button.setContentDescription("保存该评论的图片或语音");
+        button.setContentDescription("无水印下载该评论的图片或语音");
         button.setClickable(true);
         button.setFocusable(true);
         button.setElevation(dp(decor, 6));
@@ -973,9 +973,32 @@ final class CommentHook {
             return;
         }
         dismissChooser();
+        // 评论 chooser 复用玻璃弹窗（审查 31：此前是系统 AlertDialog，
+        // 与作品下载的玻璃弹窗是两套语言）；失败退回 AlertDialog 降级。
+        // 标题与分享面板入口统一叫「无水印下载」。
+        try {
+            Dialog glass = GlassChooser.show(activity, "无水印下载", labels, which -> {
+                try {
+                    startDownload(activity, media, imageKind.get(which));
+                } catch (Throwable error) {
+                    Log.w(TAG, "comment chooser pick failed", error);
+                }
+            });
+            if (glass != null) {
+                chooser = glass;
+                chooser.setOnDismissListener(dialog -> {
+                    if (chooser == dialog) {
+                        chooser = null;
+                    }
+                });
+                return;
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "comment glass chooser unavailable, fallback", error);
+        }
         try {
             chooser = new AlertDialog.Builder(activity)
-                    .setTitle("保存评论媒体")
+                    .setTitle("无水印下载")
                     .setItems(labels.toArray(new String[0]), (dialog, which) -> {
                         // 回调跑在宿主点击分发里，抛异常就是崩宿主，必须隔离。
                         try {
@@ -999,7 +1022,7 @@ final class CommentHook {
     }
 
     private static void dismissChooser() {
-        AlertDialog current = chooser;
+        Dialog current = chooser;
         chooser = null;
         if (current != null) {
             try {
@@ -1024,12 +1047,10 @@ final class CommentHook {
             toast(context, "该评论媒体正在保存");
             return;
         }
-        toast(context, images ? "开始保存评论图片…" : "开始保存评论语音…");
-        CommentMediaDownloader.downloadAsync(context, media, images, (message, success) -> {
-            ACTIVE.remove(key);
-            // 回调在下载线程触发，Toast 必须回主线程
-            MAIN.post(() -> toast(context, message));
-        });
+        /* 进度/排队/取消/终态都走通知（审查条目 36），这里不再叠 Toast；
+         * 通知发不出去时 VideoDownloader.finishProgress 会退回 Toast。 */
+        CommentMediaDownloader.downloadAsync(context, media, images, (message, success) ->
+                ACTIVE.remove(key));
     }
 
     private static void toast(Context context, String message) {

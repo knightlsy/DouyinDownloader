@@ -93,26 +93,54 @@ public final class SparkStore {
         // 先写临时文件再原子改名：读的一方永远不会读到写了一半的 JSON。
         // 改名前把当前好快照轮转成 .bak，新快照万一是坏数据还有一份可回退。
         File target = snapshotFile(context);
+        File bak = new File(dir(context), SNAPSHOT_FILE + ".bak");
+        boolean rotated = false;
         if (target.isFile()) {
-            File bak = new File(dir(context), SNAPSHOT_FILE + ".bak");
             //noinspection ResultOfMethodCallIgnored
             bak.delete();
-            if (!target.renameTo(bak)) {
+            rotated = target.renameTo(bak);
+            if (!rotated) {
                 Log.w(TAG, "旧快照轮转 .bak 失败，继续覆盖");
             }
         }
         if (!tmp.renameTo(target)) {
             Log.w(TAG, "快照改名失败");
+            // 写失败把 .bak 改回正式文件（审查条目 20）：以前轮转完改名失败，
+            // 正式文件没了、列表直接变空，明明有 .bak 却不用。
+            if (rotated && !target.isFile() && bak.isFile()) {
+                if (!bak.renameTo(target)) {
+                    Log.w(TAG, ".bak 恢复失败，读取时将回退 .bak");
+                }
+            }
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
             return false;
         }
         return true;
     }
 
-    /** 读快照。没有时返回空字符串。 */
+    /**
+     * 读快照。没有时返回空字符串。
+     *
+     * 正式文件缺失/为空/解析不出 JSON 数组时回退 .bak（审查条目 20）：
+     * 写入中途失败或文件损坏时，用户看到的是上一份好快照而不是空列表。
+     */
     public static String readSnapshot(Context context) {
-        File f = snapshotFile(context);
+        String main = readSnapshotFile(snapshotFile(context));
+        if (isUsableSnapshot(main)) {
+            return main;
+        }
+        String bak = readSnapshotFile(new File(dir(context), SNAPSHOT_FILE + ".bak"));
+        if (isUsableSnapshot(bak)) {
+            Log.w(TAG, "正式快照不可用，回退 .bak");
+            return bak;
+        }
+        return main == null ? "" : main;
+    }
+
+    private static String readSnapshotFile(File f) {
         if (!f.isFile()) {
-            return "";
+            return null;
         }
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
                 new FileInputStream(f), StandardCharsets.UTF_8))) {
@@ -123,8 +151,21 @@ public final class SparkStore {
             }
             return sb.toString();
         } catch (Throwable t) {
-            Log.w(TAG, "快照读取失败", t);
-            return "";
+            Log.w(TAG, "快照读取失败: " + f.getName(), t);
+            return null;
+        }
+    }
+
+    /** 快照内容是否可用：非空且能解析成 JSON 数组。 */
+    private static boolean isUsableSnapshot(String json) {
+        if (json == null || json.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            new org.json.JSONArray(json);
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 

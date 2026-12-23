@@ -82,12 +82,13 @@ val Typography = Typography(
         lineHeight = 20.sp,
         letterSpacing = (-0.1).sp,
     ),
+    // 元信息下限 11sp（审查 33）：10.5sp + 等宽 + 大字距对中文是三重难读
     titleSmall = TextStyle(
-        fontFamily = Mono,
+        fontFamily = Sans,
         fontWeight = FontWeight.Normal,
-        fontSize = 10.5.sp,
+        fontSize = 11.sp,
         lineHeight = 15.sp,
-        letterSpacing = 1.6.sp,
+        letterSpacing = 0.4.sp,
     ),
 
     // ── 正文 ──
@@ -114,26 +115,29 @@ val Typography = Typography(
     ),
 
     // ── 按钮 / 标签 ──
+    // 中文不用 mono（与 CjkTabLabel 同一条结论，审查 33）：主按钮/分段的
+    // 中文走 Sans、字距归 0；等宽只留给 TabularMono 这类纯数字场景。
+    // 字号下限 11sp，labelLarge 提到 13sp 与 BgGhostButton 的 12.5sp 拉开主次。
     labelLarge = TextStyle(
-        fontFamily = Mono,
+        fontFamily = Sans,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 17.sp,
-        letterSpacing = 1.2.sp,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.sp,
     ),
     labelMedium = TextStyle(
-        fontFamily = Mono,
+        fontFamily = Sans,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.sp,
+    ),
+    labelSmall = TextStyle(
+        fontFamily = Sans,
         fontWeight = FontWeight.Normal,
         fontSize = 11.sp,
         lineHeight = 15.sp,
-        letterSpacing = 1.0.sp,
-    ),
-    labelSmall = TextStyle(
-        fontFamily = Mono,
-        fontWeight = FontWeight.Normal,
-        fontSize = 10.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 1.4.sp,
+        letterSpacing = 0.sp,
     ),
 )
 

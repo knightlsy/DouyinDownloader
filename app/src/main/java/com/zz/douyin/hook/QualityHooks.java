@@ -62,17 +62,61 @@ final class QualityHooks {
     private static final Pattern HEIGHT_PATTERN = Pattern.compile("(\\d{3,4})");
     private static final Pattern K_PATTERN = Pattern.compile("(\\d)k", Pattern.CASE_INSENSITIVE);
 
-    /** 钉死结果按模型实例缓存；值为 {@code NO_PIN} 表示已尝试但无法钉死。 */
+    /** 钉死结果按模型实例缓存；list 为 {@code NO_PIN} 表示已尝试但无法钉死。 */
     private static final List<Object> NO_PIN = Collections.emptyList();
-    private static final Map<Object, List<Object>> PINNED =
+    /*
+     * 缓存带设置版本（条目 35）：每条缓存记下计算时的 qualitySetting，
+     * 设置变化后旧缓存一律作废重算。原来只按模型实例缓存，改档位后
+     * 已预加载模型仍按旧档位钉死，要等新模型或重启。
+     */
+    private static final class PinnedEntry {
+        final String setting;
+        final List<Object> list;
+
+        PinnedEntry(String setting, List<Object> list) {
+            this.setting = setting;
+            this.list = list;
+        }
+    }
+
+    private static final Map<Object, PinnedEntry> PINNED =
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final java.util.Set<Class<?>> HOOKED_MODEL_CLASSES =
             Collections.newSetFromMap(new WeakHashMap<>());
     /** 已做过模型发现的播放器实例，避免每次 play 回调都遍历对象图。 */
     private static final java.util.Set<Object> DISCOVERED_PLAYERS =
             Collections.newSetFromMap(new WeakHashMap<>());
-    /** 已钉死过 bitRate 字段的 SimVideoUrlModel 实例。 */
-    private static final Map<Object, Boolean> PINNED_SIM =
+    /*
+     * 已钉死过的 SimVideoUrlModel 实例及其原始状态（条目 35）：
+     * 保存截断前的完整 bitRate 列表与 hit 字段原值，改回 auto 或换
+     * 档位时先恢复原列表再按新设置重钉 —— 原来破坏性截断后恢复不了。
+     */
+    private static final class SimState {
+        final String setting;
+        final List<Object> originalBitRates;
+        final Object originalHitBitrate;
+        final boolean hasHitBitrate;
+        final Object originalHitDashBitrate;
+        final boolean hasHitDashBitrate;
+
+        SimState(
+                String setting,
+                List<Object> originalBitRates,
+                Object originalHitBitrate,
+                boolean hasHitBitrate,
+                Object originalHitDashBitrate,
+                boolean hasHitDashBitrate
+        ) {
+            this.setting = setting;
+            this.originalBitRates = originalBitRates;
+            this.originalHitBitrate = originalHitBitrate;
+            this.hasHitBitrate = hasHitBitrate;
+            this.originalHitDashBitrate = originalHitDashBitrate;
+            this.hasHitDashBitrate = hasHitDashBitrate;
+        }
+    }
+
+    private static final Map<Object, SimState> PINNED_SIM =
             Collections.synchronizedMap(new WeakHashMap<>());
     /** 钉死过程的重入守卫：防止被钩方法在哈希表运算中递归触发。 */
     private static final ThreadLocal<Boolean> IN_SIM_PIN =
@@ -87,16 +131,31 @@ final class QualityHooks {
     private static volatile String qualitySetting = FilterPreferences.DEFAULT_VIDEO_QUALITY;
     private static volatile boolean moduleEnabled = true;
     private static volatile boolean guardLogged;
+    /*
+     * 偏好监听器静态持有（条目 35）：SharedPreferences 只弱引用监听器，
+     * 原来传匿名 lambda 不保存引用，有被 GC 后改设置不再生效的风险。
+     * prefs 本身也静态持有，换新 prefs 时先注销旧的。
+     */
+    private static SharedPreferences qualityPreferences;
+    private static final SharedPreferences.OnSharedPreferenceChangeListener
+            PREFERENCE_LISTENER = (prefs, key) -> readPreferences(prefs);
 
     // -------------------------------------------------------------- 实机调试设施
     // 通过 system property 动态开关各钉死分层，格式 "sim=0,list=1,query=0"，如：
     //   adb shell setprop debug.dxr.quality "sim=0"
     // 便于不重新构建安装就能二分定位问题层。
+    // 构建类型门控（条目 48）：正式包（release）完全不读 setprop、
+    // 不写 dump 文件，各分层恒开；只有 debug 包保留诊断设施。
+    private static final boolean DIAGNOSTICS_ENABLED =
+            com.knightlsy.douyin.BuildConfig.DEBUG;
     private static volatile long flagsReadAt;
     private static volatile Map<String, Boolean> layerFlags;
     private static volatile boolean flagsLogged;
 
     private static boolean layerEnabled(String key) {
+        if (!DIAGNOSTICS_ENABLED) {
+            return true;
+        }
         Map<String, Boolean> flags = layerFlags;
         long now = System.currentTimeMillis();
         if (flags == null || now - flagsReadAt > 1000) {
@@ -142,6 +201,9 @@ final class QualityHooks {
 
     /** 转储开关：默认关闭，通过 debug.dxr.quality "dump=1" 显式开启。 */
     private static boolean dumpEnabled() {
+        if (!DIAGNOSTICS_ENABLED) {
+            return false;
+        }
         layerEnabled("probe");
         Map<String, Boolean> flags = layerFlags;
         return flags != null && Boolean.TRUE.equals(flags.get("dump"));
@@ -173,10 +235,20 @@ final class QualityHooks {
     ) {
         module = host;
         readPreferences(preferences);
-        if (preferences != null) {
-            preferences.registerOnSharedPreferenceChangeListener(
-                    (prefs, key) -> readPreferences(prefs)
-            );
+        synchronized (QualityHooks.class) {
+            if (qualityPreferences != null && qualityPreferences != preferences) {
+                try {
+                    qualityPreferences.unregisterOnSharedPreferenceChangeListener(
+                            PREFERENCE_LISTENER
+                    );
+                } catch (RuntimeException ignored) {
+                    // 旧远程偏好桥已死，下面换新的。
+                }
+            }
+            qualityPreferences = preferences;
+            if (preferences != null) {
+                preferences.registerOnSharedPreferenceChangeListener(PREFERENCE_LISTENER);
+            }
         }
 
         int hooked = 0;
@@ -251,7 +323,9 @@ final class QualityHooks {
                     .setId("douyin-quality-sim-" + method.toGenericString())
                     .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        if (layerEnabled("sim") && !IN_SIM_PIN.get()) {
+                        // enforcing 是 volatile 读，先判它：auto（默认）时
+                        // 每个 Sim 无参方法调用立刻透传（条目 37）。
+                        if (enforcing() && layerEnabled("sim") && !IN_SIM_PIN.get()) {
                             IN_SIM_PIN.set(Boolean.TRUE);
                             try {
                                 pinSimModelOnce(chain.getThisObject());
@@ -270,16 +344,24 @@ final class QualityHooks {
         if (model == null || !enforcing()) {
             return;
         }
+        String setting = qualitySetting;
         synchronized (PINNED_SIM) {
-            if (PINNED_SIM.containsKey(model)) {
+            SimState state = PINNED_SIM.get(model);
+            if (state != null && setting.equals(state.setting)) {
                 return;
+            }
+            if (state != null) {
+                // 设置已变化：先恢复原始完整列表，再按新档位重钉（条目 35）。
+                PINNED_SIM.remove(model);
+                restoreSimModel(model, state);
             }
         }
         Field bitRateField = cachedField(model.getClass(), "bitRate");
         if (bitRateField == null) {
             // 结构变了就没有可钉死的字段，标记完成避免反复反射。
             synchronized (PINNED_SIM) {
-                PINNED_SIM.put(model, Boolean.TRUE);
+                PINNED_SIM.put(model,
+                        new SimState(setting, null, null, false, null, false));
             }
             HookFailure.record(HookFailure.FIELD_ABSENT, "SimVideoUrlModel#bitRate");
             return;
@@ -295,8 +377,11 @@ final class QualityHooks {
             // 列表还没填好，等下一次方法调用再试。
             return;
         }
+        // 截断前保存原始完整列表与 hit 字段原值（条目 35），
+        // 改回 auto/换档位时靠它恢复，不再破坏性截断。
+        SimState state = captureSimState(model, setting, variants);
         synchronized (PINNED_SIM) {
-            PINNED_SIM.put(model, Boolean.TRUE);
+            PINNED_SIM.put(model, state);
         }
         if (variants.size() < 2) {
             return;
@@ -355,6 +440,9 @@ final class QualityHooks {
             syncSimHitField(model, "hitDashVideoBitrate", kept);
         } catch (ReflectiveOperationException | RuntimeException error) {
             Log.w(DouyinModule.TAG, "quality sim pin failed", error);
+            synchronized (PINNED_SIM) {
+                PINNED_SIM.remove(model);
+            }
             return;
         }
         StringBuilder available = new StringBuilder();
@@ -368,6 +456,89 @@ final class QualityHooks {
         Log.i(DouyinModule.TAG, "quality pinned(sim) target=" + describeTarget(target)
                 + " kept=" + bestHeight + "p variants=" + kept.size() + "/" + variants.size()
                 + " available=[" + available + "]");
+    }
+
+    /** 截断前快照 Sim 模型原始状态；hit 字段读不到就标记为无，恢复时不动它。 */
+    private static SimState captureSimState(
+            Object model,
+            String setting,
+            List<?> variants
+    ) {
+        Object hit = null;
+        boolean hasHit = false;
+        Object hitDash = null;
+        boolean hasHitDash = false;
+        try {
+            Field hitField = cachedField(model.getClass(), "hitBitrate");
+            if (hitField != null) {
+                hit = hitField.get(model);
+                hasHit = true;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // 读不到原值就不恢复这个字段，列表恢复是主要部分。
+        }
+        try {
+            Field hitDashField = cachedField(model.getClass(), "hitDashVideoBitrate");
+            if (hitDashField != null) {
+                hitDash = hitDashField.get(model);
+                hasHitDash = true;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // 同上。
+        }
+        return new SimState(
+                setting,
+                new ArrayList<>(variants),
+                hit,
+                hasHit,
+                hitDash,
+                hasHitDash
+        );
+    }
+
+    /** 把 Sim 模型恢复到钉死前的原始列表与 hit 字段（条目 35）。 */
+    private static void restoreSimModel(Object model, SimState state) {
+        if (model == null || state == null || state.originalBitRates == null) {
+            return;
+        }
+        try {
+            Field bitRateField = cachedField(model.getClass(), "bitRate");
+            if (bitRateField != null) {
+                bitRateField.set(model, new ArrayList<>(state.originalBitRates));
+            }
+            if (state.hasHitBitrate) {
+                Field hitField = cachedField(model.getClass(), "hitBitrate");
+                if (hitField != null) {
+                    hitField.set(model, state.originalHitBitrate);
+                }
+            }
+            if (state.hasHitDashBitrate) {
+                Field hitDashField =
+                        cachedField(model.getClass(), "hitDashVideoBitrate");
+                if (hitDashField != null) {
+                    hitDashField.set(model, state.originalHitDashBitrate);
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            Log.w(DouyinModule.TAG, "quality sim restore failed", error);
+        }
+    }
+
+    /** 设置变化时恢复全部已钉死 Sim 模型并清空登记，下次调用按新设置重钉。 */
+    private static void restoreAllSimModels() {
+        java.util.Map<Object, SimState> snapshot;
+        synchronized (PINNED_SIM) {
+            snapshot = new java.util.IdentityHashMap<>(PINNED_SIM);
+            PINNED_SIM.clear();
+        }
+        for (java.util.Map.Entry<Object, SimState> entry : snapshot.entrySet()) {
+            restoreSimModel(entry.getKey(), entry.getValue());
+        }
+        if (!snapshot.isEmpty()) {
+            Log.i(DouyinModule.TAG,
+                    "quality setting changed: restored " + snapshot.size()
+                            + " sim model(s) to original bitrate lists");
+        }
     }
 
     /**
@@ -480,8 +651,23 @@ final class QualityHooks {
     }
 
     private static void readPreferences(SharedPreferences preferences) {
+        boolean previousEnabled = moduleEnabled;
+        String previousSetting = qualitySetting;
         moduleEnabled = FilterPreferences.readModuleEnabled(preferences);
         qualitySetting = FilterPreferences.readVideoQuality(preferences);
+        if (previousEnabled != moduleEnabled
+                || !previousSetting.equals(qualitySetting)) {
+            // 设置变化立刻生效（条目 35）：清钉死缓存、恢复 Sim 原列表。
+            // 已预加载模型下一次查询/Sim 方法调用时按新档位重算；
+            // 改回 auto 后恢复的是完整档位列表，不再残留旧截断。
+            PINNED.clear();
+            restoreAllSimModels();
+            guardLogged = false;
+            Log.i(DouyinModule.TAG,
+                    "quality setting changed: " + previousSetting
+                            + " -> " + qualitySetting
+                            + ", moduleEnabled=" + moduleEnabled);
+        }
     }
 
     private static int hookEngineEntry(Class<?> type) {
@@ -797,38 +983,50 @@ final class QualityHooks {
 
     // ------------------------------------------------------------------ 钉死结果
 
+    /** 取当前设置版本下的钉死缓存；版本不符视为未计算（条目 35）。 */
+    private static List<Object> cachedPinned(Object model) {
+        synchronized (PINNED) {
+            PinnedEntry entry = PINNED.get(model);
+            if (entry == null || !qualitySetting.equals(entry.setting)) {
+                return null;
+            }
+            return entry.list == NO_PIN ? null : entry.list;
+        }
+    }
+
+    private static boolean hasCurrentPinnedEntry(Object model) {
+        synchronized (PINNED) {
+            PinnedEntry entry = PINNED.get(model);
+            return entry != null && qualitySetting.equals(entry.setting);
+        }
+    }
+
     private static List<Object> pinnedOf(Object model) {
         if (model == null || !enforcing()) {
             return null;
         }
-        synchronized (PINNED) {
-            if (PINNED.containsKey(model)) {
-                List<Object> cached = PINNED.get(model);
-                return cached == NO_PIN ? null : cached;
-            }
+        if (hasCurrentPinnedEntry(model)) {
+            return cachedPinned(model);
         }
-        // 尚未计算：通过 getVideoInfoList 触发一次钉死计算（会走上面的钩子）。
+        // 尚未计算（或设置已变化）：通过 getVideoInfoList 触发一次
+        // 钉死计算（会走上面的钩子，按当前设置重算）。
         invokeNoArg(model, "getVideoInfoList");
-        synchronized (PINNED) {
-            List<Object> cached = PINNED.get(model);
-            return cached == null || cached == NO_PIN ? null : cached;
-        }
+        return cachedPinned(model);
     }
 
     private static List<Object> ensurePinned(Object model, List<?> original) {
         if (!enforcing()) {
             return null;
         }
-        synchronized (PINNED) {
-            if (PINNED.containsKey(model)) {
-                List<Object> cached = PINNED.get(model);
-                return cached == NO_PIN ? null : cached;
-            }
+        if (hasCurrentPinnedEntry(model)) {
+            return cachedPinned(model);
         }
 
+        String setting = qualitySetting;
         List<Object> pinned = computePinned(original);
         synchronized (PINNED) {
-            PINNED.put(model, pinned == null ? NO_PIN : pinned);
+            PINNED.put(model,
+                    new PinnedEntry(setting, pinned == null ? NO_PIN : pinned));
         }
         if (pinned != null) {
             Log.i(DouyinModule.TAG, describePin(targetHeight(), original, pinned));
