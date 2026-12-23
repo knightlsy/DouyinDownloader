@@ -1,22 +1,10 @@
 package com.zz.douyin.hook;
 
-import android.annotation.TargetApi;
-import android.content.ContentResolver;
-import android.content.ContentValues;
 import android.content.Context;
-import android.media.MediaScannerConnection;
-import android.net.Uri;
-import android.os.Build;
-import android.os.Environment;
-import android.provider.MediaStore;
 import android.util.Log;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -36,8 +24,11 @@ final class CommentMediaDownloader {
      *
      * @param result 终态：success / failed / cancelled（与服务端 result
      *               枚举一致，下载记录上报用；部分图片保存成功算 success）
-     * @param files  已保存文件的裸文件名（历史记录用，App 侧按名在
-     *               MediaStore 里兼容查找）；失败/取消时可能为空或部分
+     * @param files  已保存文件的定位（历史记录用）：API 29+ 是 MediaStore
+     *               content URI，旧系统是绝对路径，与模块作品下载
+     *               （VideoDownloader.publishFile）同一形态，App 侧
+     *               HistoryFiles 按 URI/路径打开删除、旧裸名记录仍兼容
+     *               查找；失败/取消时可能为空或部分
      */
     interface Callback {
         void onFinish(String message, boolean success, String result,
@@ -144,7 +135,7 @@ final class CommentMediaDownloader {
     private static int saveImages(
             Context context, CommentHook.Media media,
             VideoDownloader.ExternalTask task,
-            /** 已保存文件名收集（历史记录用），边存边加，取消/失败时保留已存部分 */
+            /** 已保存文件定位收集（content URI/路径，历史记录用），边存边加 */
             List<String> savedFiles)
             throws IOException {
         int total = media.imageCandidates.size();
@@ -182,11 +173,14 @@ final class CommentMediaDownloader {
                     String fileName = "douyin_comment_" + stamp
                             + (total > 1 ? "_" + (index + 1) : "")
                             + VideoDownloader.extensionOf(normalized.mime);
-                    publish(context, prepared, fileName, normalized.mime,
-                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                            Environment.DIRECTORY_PICTURES + "/" + albumName());
+                    // H3：存 publishFile 返回的 content URI（旧系统绝对路径），
+                    // 不再存裸文件名 —— 裸名在 App 侧只能靠 DISPLAY_NAME 猜，
+                    // 同名/改名就打不开、删不掉。落点不变：图片 mime 进
+                    // Pictures/<相册名>，与此前自有 publish 一致。
+                    String locator = VideoDownloader.publishFile(
+                            context, prepared, fileName, normalized.mime);
                     Log.i(DouyinModule.TAG, "comment image saved: " + fileName);
-                    savedFiles.add(fileName);
+                    savedFiles.add(locator);
                     saved++;
                     savedThis = true;
                     break;
@@ -222,7 +216,7 @@ final class CommentMediaDownloader {
         return saved;
     }
 
-    /** @return 已保存的 MP3 裸文件名（历史记录用） */
+    /** @return 已保存 MP3 的定位（content URI/绝对路径，历史记录用） */
     private static String saveAudio(
             Context context, CommentHook.Media media,
             VideoDownloader.ExternalTask task)
@@ -243,13 +237,12 @@ final class CommentMediaDownloader {
                 AudioTranscoder.toMp3(source, mp3);
                 String fileName =
                         "douyin_comment_" + System.currentTimeMillis() + ".mp3";
-                publish(context, mp3,
-                        fileName,
-                        "audio/mpeg",
-                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                        Environment.DIRECTORY_MUSIC + "/" + albumName());
+                // 同图片：audio/mpeg 经 publishFile 落 Music/<相册名>，
+                // 返回 content URI 存历史（H3）
+                String locator = VideoDownloader.publishFile(
+                        context, mp3, fileName, "audio/mpeg");
                 Log.i(DouyinModule.TAG, "comment audio saved as mp3");
-                return fileName;
+                return locator;
             } catch (Throwable error) {
                 if (task.isCancelled()) {
                     throw new IOException("下载已取消");
@@ -266,111 +259,6 @@ final class CommentMediaDownloader {
             }
         }
         throw new IOException(lastError == null ? "语音评论下载失败" : lastError);
-    }
-
-    /** 保存相册名（App 设置同步到 content_filter 组），与其它下载链路统一。 */
-    private static String albumName() {
-        return com.zz.douyin.FilterPreferences.readAlbumName(
-                com.zz.douyin.HookLog.prefs());
-    }
-
-    /**
-     * 写入 MediaStore 的通用入口。
-     *
-     * 不复用 VideoDownloader.publishToMediaStore：那个把 RELATIVE_PATH 钉死在
-     * Download 目录，而评论图片要进 Pictures、语音要进 Music。与其改它的签名
-     * 牵动视频下载链路，不如复制这一小段并参数化集合与目录 —— 失败面更小。
-     */
-    private static void publish(
-            Context context,
-            File source,
-            String fileName,
-            String mimeType,
-            Uri collection,
-            String relativePath
-    ) throws IOException {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            publishScoped(context, source, fileName, mimeType, collection, relativePath);
-            return;
-        }
-        // API 26-28 没有 RELATIVE_PATH，直接写公共目录再扫媒体库（需要宿主有存储权限）。
-        // relativePath 形如 Pictures/<相册名>：第一段是公共目录类型，其余是子目录。
-        String[] segments = relativePath.split("/", 2);
-        File directory = Environment.getExternalStoragePublicDirectory(segments[0]);
-        if (segments.length > 1 && !segments[1].isEmpty()) {
-            directory = new File(directory, segments[1]);
-        }
-        if (!directory.isDirectory() && !directory.mkdirs()) {
-            throw new IOException("无法创建 " + relativePath + " 目录");
-        }
-        File destination = new File(directory, fileName);
-        boolean copied = false;
-        try (InputStream input = new FileInputStream(source);
-                OutputStream output = new FileOutputStream(destination)) {
-            copy(input, output);
-            copied = true;
-        } finally {
-            if (!copied && !destination.delete()) {
-                Log.w(DouyinModule.TAG, "partial comment media cleanup failed");
-            }
-        }
-        MediaScannerConnection.scanFile(
-                context,
-                new String[]{destination.getAbsolutePath()},
-                new String[]{mimeType},
-                null
-        );
-    }
-
-    @TargetApi(Build.VERSION_CODES.Q)
-    private static void publishScoped(
-            Context context,
-            File source,
-            String fileName,
-            String mimeType,
-            Uri collection,
-            String relativePath
-    ) throws IOException {
-        ContentResolver resolver = context.getContentResolver();
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
-        values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
-        values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath);
-        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-        Uri destination = resolver.insert(collection, values);
-        if (destination == null) {
-            throw new IOException("无法在 " + relativePath + " 创建文件");
-        }
-        boolean published = false;
-        try {
-            try (InputStream input = new FileInputStream(source);
-                    OutputStream output = resolver.openOutputStream(destination, "w")) {
-                if (output == null) {
-                    throw new IOException("无法写入文件");
-                }
-                copy(input, output);
-            }
-            VideoDownloader.ensureEnabled();
-            values.clear();
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            if (resolver.update(destination, values, null, null) != 1) {
-                throw new IOException("无法保存文件");
-            }
-            published = true;
-        } finally {
-            if (!published) {
-                resolver.delete(destination, null, null);
-            }
-        }
-    }
-
-    private static void copy(InputStream input, OutputStream output) throws IOException {
-        byte[] buffer = new byte[64 * 1024];
-        int read;
-        while ((read = input.read(buffer)) != -1) {
-            output.write(buffer, 0, read);
-        }
-        output.flush();
     }
 
     private static String describe(Throwable error) {

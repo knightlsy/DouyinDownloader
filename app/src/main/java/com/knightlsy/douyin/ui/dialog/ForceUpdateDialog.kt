@@ -122,7 +122,7 @@ fun ForceUpdateDialog(
     notesVersionCount: Int = 1,
     /** 测速/下载阶段取消：停下载回 Idle，页面不关。 */
     onCancelDownload: () -> Unit = {},
-    /** 三条线路测速结果，空 = 还没测完。 */
+    /** 全部候选线路测速结果（与自动竞速同一集合），空 = 还没测完。 */
     lines: List<UpdateLineUi> = emptyList(),
     probingLines: Boolean = false,
     /** 手动选中的线路 url，null = 自动。 */
@@ -133,6 +133,8 @@ fun ForceUpdateDialog(
     onAuthorize: () -> Unit = {},
     /** 授权引导：已授权，继续安装。 */
     onContinueInstall: () -> Unit = {},
+    /** 下载/安装反复失败时的浏览器兜底（无完整性校验，界面明说）。 */
+    onOpenBrowser: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     val busy = stage is UpdateStage.Probing ||
@@ -344,7 +346,7 @@ fun ForceUpdateDialog(
                                 onClick = { onSelectLine(null) },
                             )
                             if (lines.isEmpty()) {
-                                listOf("线路一", "线路二", "线路三").forEach { name ->
+                                listOf("线路一", "线路二", "线路三", "线路四").forEach { name ->
                                     BgHair()
                                     LineRow(
                                         name = name,
@@ -571,6 +573,16 @@ fun ForceUpdateDialog(
                             height = 54.dp,
                             loading = busy,
                             loadingText = buttonLabel,
+                        )
+                    }
+
+                    if (stage is UpdateStage.Failed) {
+                        Spacer(Modifier.height(10.dp))
+                        BgGhostButton(
+                            text = "用浏览器下载（无完整性校验）",
+                            onClick = onOpenBrowser,
+                            modifier = Modifier.fillMaxWidth(),
+                            height = 50.dp,
                         )
                     }
 

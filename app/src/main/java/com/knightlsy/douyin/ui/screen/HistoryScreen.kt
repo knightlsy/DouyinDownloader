@@ -55,6 +55,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -90,6 +91,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.SubcomposeAsyncImage
@@ -151,6 +155,7 @@ fun HistoryScreen(
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val hasAny by viewModel.hasAny.collectAsStateWithLifecycle()
     val hasMore by viewModel.hasMore.collectAsStateWithLifecycle()
+    val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
     val loadError by viewModel.loadError.collectAsStateWithLifecycle()
     val vmError by viewModel.error.collectAsStateWithLifecycle()
     val vmMessage by viewModel.message.collectAsStateWithLifecycle()
@@ -167,22 +172,51 @@ fun HistoryScreen(
     // 正在查看内容的历史记录（文件已确认存在的子集）
     var viewingItem by remember { mutableStateOf<DownloadHistoryItem?>(null) }
 
-    // 本地文件已不存在的条目 id（行内状态 + 详情按钮文案用）。
-    // 只查已加载条目、只查没查过的：resolve 会查 MediaStore，不能每帧查。
-    var missingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var checkedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    LaunchedEffect(items) {
-        val unchecked = items.filter {
-            it.downloadedFiles.isNotEmpty() && it.id !in checkedIds
+    // 本地文件状态（审查 H2）：id -> 缺失文件数（0 = 全在，
+    // == downloadedFiles.size = 全没了，中间值 = 图集部分缺失）。
+    // 以前只查没查过的 id、只往 missingIds 里加不删：文件被删后
+    // 状态不刷新，重下后「文件已不存在」还挂着，部分缺失不标记。
+    // 现在按条目签名（id+下载时间+文件清单）缓存：签名变了
+    // （重下/换文件）重查；回前台（ON_RESUME，如从相册删完回来）
+    // 强制全量重查已加载条目。resolve 查 MediaStore，只在 IO 跑。
+    var missingCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var checkedSignatures by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var fileCheckTick by remember { mutableStateOf(0) }
+    val lifecycleOwner = remember(context) {
+        generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<LifecycleOwner>()
+            .firstOrNull()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) fileCheckTick++
         }
-        if (unchecked.isEmpty()) return@LaunchedEffect
-        val missing = withContext(Dispatchers.IO) {
-            unchecked.filter { item ->
-                item.downloadedFiles.none { HistoryFiles.resolve(context, it) != null }
-            }.map { it.id }.toSet()
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+    LaunchedEffect(items, fileCheckTick) {
+        val force = fileCheckTick > 0
+        val targets = items.filter { item ->
+            item.downloadedFiles.isNotEmpty() &&
+                (force || checkedSignatures[item.id] != fileSignature(item))
         }
-        checkedIds = checkedIds + unchecked.map { it.id }
-        if (missing.isNotEmpty()) missingIds = missingIds + missing
+        if (targets.isEmpty()) return@LaunchedEffect
+        val results = withContext(Dispatchers.IO) {
+            targets.associate { item ->
+                item.id to item.downloadedFiles.count { entry ->
+                    HistoryFiles.resolve(context, entry) == null
+                }
+            }
+        }
+        // 结果按 id 合并回当前状态：查完期间列表已换（过滤/删除）
+        // 的条目不回写，避免给不存在的行留状态
+        val currentIds = items.mapTo(HashSet()) { it.id }
+        missingCounts = (missingCounts + results)
+            .filterKeys { it in currentIds }
+        checkedSignatures = (checkedSignatures +
+            targets.associate { it.id to fileSignature(it) })
+            .filterKeys { it in currentIds }
+        if (force) fileCheckTick = 0
     }
 
     LaunchedEffect(vmMessage) {
@@ -226,39 +260,67 @@ fun HistoryScreen(
         shrinkVertically(BgMotion.liquidSpring()) + fadeOut(tween(BgMotion.EXIT_MS))
     }
 
-    Box(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // 矮屏（横屏/键盘弹起）压缩固定头：大标题收成一行、
+        // 间距减半、底部清空条让位，保证列表至少露 3 行
+        // （行高约 82dp，3 行约 246dp）。未真机验，见报告。
+        val compact = maxHeight < 560.dp
         Column(Modifier.fillMaxSize()) {
             /* ── 大标题 + 总数 ── */
             Column(
                 Modifier.padding(
                     start = BgSpace.gutter,
                     end = BgSpace.gutter,
-                    top = 10.dp,
+                    top = if (compact) 4.dp else 10.dp,
                 )
             ) {
-                Text(
-                    text = "历史",
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.8).sp,
-                    color = scheme.onSurface,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = when {
-                        isSelectMode -> totalFiltered?.let {
-                            "已选 ${selectedIds.size} / $it"
-                        } ?: "已选 ${selectedIds.size}"
-                        totalCount != null -> "共 $totalCount 个"
-                        else -> " "
-                    },
-                    fontSize = 13.sp,
-                    color = scheme.onSurfaceVariant,
-                )
+                if (compact) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "历史",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.5).sp,
+                            color = scheme.onSurface,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                isSelectMode -> totalFiltered?.let {
+                                    "已选 ${selectedIds.size} / $it"
+                                } ?: "已选 ${selectedIds.size}"
+                                totalCount != null -> "共 $totalCount 个"
+                                else -> " "
+                            },
+                            fontSize = 12.sp,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "历史",
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-0.8).sp,
+                        color = scheme.onSurface,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = when {
+                            isSelectMode -> totalFiltered?.let {
+                                "已选 ${selectedIds.size} / $it"
+                            } ?: "已选 ${selectedIds.size}"
+                            totalCount != null -> "共 $totalCount 个"
+                            else -> " "
+                        },
+                        fontSize = 13.sp,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
             }
 
             if (hasAny) {
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(if (compact) 8.dp else 18.dp))
                 /* ── 搜索胶囊 ── */
                 Row(
                     Modifier
@@ -293,7 +355,7 @@ fun HistoryScreen(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 10.dp)
+                                .padding(vertical = if (compact) 6.dp else 10.dp)
                                 .semantics { contentDescription = "搜索历史记录" },
                         )
                     }
@@ -330,7 +392,7 @@ fun HistoryScreen(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
                 /* ── 筛选 chips + 选择 ── */
                 Row(
                     Modifier
@@ -493,7 +555,7 @@ fun HistoryScreen(
                                 item = item,
                                 isSelected = item.id in selectedIds,
                                 isSelectMode = isSelectMode,
-                                fileMissing = item.id in missingIds,
+                                missingCount = missingCounts[item.id] ?: 0,
                                 modifier = Modifier.animateItem(
                                     placementSpec = BgMotion.liquidSpring()
                                 ),
@@ -516,13 +578,38 @@ fun HistoryScreen(
                                 },
                             )
                         }
+                        // 分页尾部 loading 指示：取下一页时列表底部明示，
+                        // 不让用户对着静止列表猜是不是到底了
+                        if (isLoadingMore) {
+                            item(key = "loading-more") {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 14.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        color = scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "加载中…",
+                                        fontSize = 12.sp,
+                                        color = scheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
 
             /* ── 清空历史 ── */
             AnimatedVisibility(
-                visible = hasAny && !isSelectMode,
+                visible = hasAny && !isSelectMode && !compact,
                 enter = enterSpec,
                 exit = exitSpec,
             ) {
@@ -584,7 +671,7 @@ fun HistoryScreen(
                             HistoryDetailSheet(
                                 item = shown,
                                 sheetMaxHeight = maxHeight * 0.72f,
-                                fileMissing = shown.id in missingIds,
+                                missingCount = missingCounts[shown.id] ?: 0,
                                 confirmDelete = detailConfirmDelete,
                                 onConfirmDeleteChange = { detailConfirmDelete = it },
                                 onCopyLink = {
@@ -605,8 +692,11 @@ fun HistoryScreen(
                                                     HistoryFiles.resolve(context, entry)
                                                 }
                                             }
+                                            // 查看时顺手校准状态（全缺/部分缺）
+                                            missingCounts = missingCounts +
+                                                (shown.id to
+                                                    (shown.downloadedFiles.size - existing.size))
                                             if (existing.isEmpty()) {
-                                                missingIds = missingIds + shown.id
                                                 AppToast.show("本地文件已不存在")
                                             } else {
                                                 detailItem = null
@@ -709,6 +799,10 @@ fun HistoryScreen(
         }
     }
 }
+
+/** 文件状态缓存签名：重下（时间/文件清单变）后签名变，触发重查。 */
+private fun fileSignature(item: DownloadHistoryItem): String =
+    item.downloadTime.toString() + "|" + item.downloadedFiles.joinToString("\n")
 
 private fun typeLabelOf(type: ContentType?): String = when (type) {
     ContentType.VIDEO -> "视频"
@@ -912,7 +1006,8 @@ private fun HistoryItemRow(
     item: DownloadHistoryItem,
     isSelected: Boolean,
     isSelectMode: Boolean,
-    fileMissing: Boolean,
+    /** 缺失文件数：0 全在，== 文件总数 全没了，中间值部分缺失。 */
+    missingCount: Int,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -997,10 +1092,14 @@ private fun HistoryItemRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (fileMissing) {
+                if (missingCount > 0) {
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "文件已不存在",
+                        text = if (missingCount >= item.downloadedFiles.size) {
+                            "文件已不存在"
+                        } else {
+                            "部分文件已不存在（缺 $missingCount/${item.downloadedFiles.size}）"
+                        },
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = c.danger,
@@ -1118,7 +1217,8 @@ private fun HistoryDetailSheet(
     item: DownloadHistoryItem,
     /** 面板限高（屏高 72%，样机 .sheet max-height:72%），内部滚动。 */
     sheetMaxHeight: Dp,
-    fileMissing: Boolean,
+    /** 缺失文件数，语义同 HistoryItemRow。 */
+    missingCount: Int,
     confirmDelete: Boolean,
     onConfirmDeleteChange: (Boolean) -> Unit,
     onCopyLink: () -> Unit,
@@ -1132,6 +1232,8 @@ private fun HistoryDetailSheet(
     val typeLabel = typeLabelOf(item.contentType)
     val hasUrl = item.originalUrl.isNotBlank()
     val recordOnly = item.downloadedFiles.isEmpty()
+    val fileMissing = !recordOnly && missingCount >= item.downloadedFiles.size
+    val partiallyMissing = !recordOnly && missingCount in 1 until item.downloadedFiles.size
     var deleteFiles by remember(item.id, confirmDelete) { mutableStateOf(false) }
 
     Column(
@@ -1197,7 +1299,12 @@ private fun HistoryDetailSheet(
                     Text(
                         text = "@${item.author.ifBlank { "未知作者" }} · $typeLabel · " +
                             timeFormat.format(Date(item.downloadTime)) +
-                            if (fileMissing) " · 文件已不存在" else "",
+                            when {
+                                fileMissing -> " · 文件已不存在"
+                                partiallyMissing ->
+                                    " · 部分文件已不存在（缺 $missingCount/${item.downloadedFiles.size}）"
+                                else -> ""
+                            },
                         fontSize = 11.5.sp,
                         color = scheme.onSurfaceVariant,
                         maxLines = 1,

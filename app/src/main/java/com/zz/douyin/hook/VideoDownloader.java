@@ -2528,18 +2528,56 @@ final class VideoDownloader {
     }
 
     /**
-     * 点击完成通知打开文件：按文件名在各 MediaStore 集合里查 Uri
-     * （publishFile 按类型落 Movies/Pictures/Music，旧文件在 Download）；
-     * 查不到/低版本退回打开 Download 目录。
+     * 点击完成通知打开文件。入参有三种形态（与历史记录 downloadedFiles 一致）：
+     * content URI（publishFile 的返回值，图集/评论等新链路传的就是它）、
+     * 绝对路径（旧系统落盘）、裸文件名（旧链路）。
+     *
+     * <p>H5：旧实现一律拿入参当 DISPLAY_NAME 去查，传进来 content URI 时
+     * 必然查不到、落到 Download 目录 —— 文件明明在相册里，点通知却跳到
+     * 无关目录。现在 content URI 直接打开、绝对路径取文件名再查，
+     * 只有裸文件名查不到时才退回 Download 目录。
      */
     private static Intent buildOpenIntent(Context app, String fileName) {
-        if (fileName == null) {
-            // 失败/取消/评论媒体（落在 Pictures/Music）没有可打开的 Download 文件，
-            // 不挂意图，免得点通知跳到无关目录
+        if (fileName == null || fileName.isEmpty()) {
+            // 失败/取消没有可打开的文件，不挂意图，免得点通知跳到无关目录
             return null;
         }
         try {
-            if (fileName != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (fileName.startsWith("content://")) {
+                Uri uri = Uri.parse(fileName);
+                String mime = null;
+                try {
+                    mime = app.getContentResolver().getType(uri);
+                } catch (Throwable ignored) {
+                    // 查不到类型走下面的集合兜底
+                }
+                if (mime == null || mime.isEmpty()) {
+                    // MediaStore Uri 形如 .../images/media/123，按集合段兜底；
+                    // mimeOf 只认扩展名，对 Uri 无效
+                    String path = uri.getPath() == null ? "" : uri.getPath();
+                    if (path.contains("/video/")) {
+                        mime = "video/*";
+                    } else if (path.contains("/audio/")) {
+                        mime = "audio/*";
+                    } else if (path.contains("/images/")) {
+                        mime = "image/*";
+                    } else {
+                        mime = "*/*";
+                    }
+                }
+                Intent view = new Intent(Intent.ACTION_VIEW);
+                view.setDataAndType(uri, mime);
+                view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                return view;
+            }
+            // 绝对路径（旧系统）：DISPLAY_NAME 查的是裸名，先剥目录
+            String displayName = fileName;
+            int slash = displayName.lastIndexOf('/');
+            if (slash >= 0 && slash + 1 < displayName.length()) {
+                displayName = displayName.substring(slash + 1);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // 落点已按类型分到 Movies/Pictures/Music 相册目录，旧文件还在
                 // Download——四个集合都按文件名查一遍，哪个命中用哪个。
                 Uri[] collections = {
@@ -2553,14 +2591,14 @@ final class VideoDownloader {
                             collection,
                             new String[]{MediaStore.MediaColumns._ID},
                             MediaStore.MediaColumns.DISPLAY_NAME + "=?",
-                            new String[]{fileName},
+                            new String[]{displayName},
                             MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
                         if (cursor != null && cursor.moveToFirst()) {
                             Uri uri = Uri.withAppendedPath(
                                     collection,
                                     String.valueOf(cursor.getLong(0)));
                             Intent view = new Intent(Intent.ACTION_VIEW);
-                            view.setDataAndType(uri, mimeOf(fileName));
+                            view.setDataAndType(uri, mimeOf(displayName));
                             view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                                     | Intent.FLAG_ACTIVITY_NEW_TASK);
                             return view;

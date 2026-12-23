@@ -137,13 +137,12 @@ class PureFunctionsTest {
         )
 
     @Test
-    fun `历史合并同作品留较新且倒序`() {
+    fun `历史合并同作品不同来源不互吃`() {
         val merged = mergeHistory(
             local = listOf(item("app-1", "1", 100), item("app-2", "2", 300)),
             remote = listOf(item("xposed-1", "1", 200)),
         )
-        assertEquals(listOf("2", "1"), merged.map { it.contentId })
-        assertEquals("xposed-1", merged[1].id)
+        assertEquals(listOf("app-2", "xposed-1", "app-1"), merged.map { it.id })
     }
 
     @Test

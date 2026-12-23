@@ -49,7 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * ## 并发与安全
  *
- * - {@link #RUNNING} 保证同一时刻只有一轮在跑。执行中自动触发直接跳过，手动/手选/刷新排队等当前轮结束，绝不静默丢弃。
+ * - {@link #RUNNING} 保证同一时刻只有一轮在跑。执行中自动触发直接跳过，手动/手选/刷新进持久化队列等当前轮结束，绝不静默丢弃、绝不互相覆盖（合并策略见 {@link #enqueueLocked}）。
  * - 整轮在独立线程执行，绝不占用 Activity 生命周期回调的线程。
  * - 每个会话的失败都单独吞掉并计数，不会因为一个会话异常中断整轮。
  * - 连续失败达 maxFailures 立即中止 —— 宁可少续几个，不要在被限流的情况下
@@ -97,16 +97,40 @@ public final class SparkRunner {
     private static volatile boolean ledgerLoaded = false;
 
     private static final String LEDGER_FILE = "douxianren-spark-ledger.properties";
-    private static final Object LEDGER_LOCK = new Object();
 
     /**
-     * 被当前轮次挡住、排队等下一轮的手动请求（只保留最新一份）。
+     * 队列 + 账本 + RUNNING 状态转移共用一把锁。
      *
-     * 以前 dispatch 撞上 RUNNING 直接返回，而调用方已经先把请求标记为
-     * 「已处理」—— 用户点了「立即续一次」却被静默吞掉。现在改成排队：
-     * 当前轮结束时自动接上，标记也只在「已接受或已排队」后才写账本。
+     * 三者必须原子地一起变：入队与「标记已处理」要同一次落盘，
+     * 出队与「开始执行」之间不能让新请求插队抢跑。拆成两把锁只会
+     * 引入锁序问题，这里统一一把（synchronized 可重入，嵌套调用安全）。
      */
-    private static volatile PendingRun pendingRun;
+    private static final Object QUEUE_LOCK = new Object();
+
+    /**
+     * 被当前轮次挡住、排队等后续轮次的手动请求（FIFO，发送类优先于刷新）。
+     *
+     * 队列与去重账本写在同一个文件里、每一次变更都同步落盘：
+     * 以前是内存单槽 + 先写账本后执行，进程在排队期间被杀、或新请求
+     * 覆盖旧请求，请求就丢了而账本却记着「已处理」，永远不会补发。
+     * 现在进程死后重启能从账本文件恢复队列继续执行（太旧的丢弃，
+     * 见 {@link #QUEUE_RESTORE_TTL_MS}）；执行开始前先出队落盘，
+     * 执行中途被杀也不会重启重发 —— 宁可漏发，绝不重复发送。
+     *
+     * 访问必须持有 {@link #QUEUE_LOCK}。
+     */
+    private static final List<PendingRun> pendingQueue = new ArrayList<>();
+
+    /** 队列上限。用户连点也到不了这个数；满了就拒绝接受（不写账本，下次 onResume 重试）。 */
+    private static final int MAX_PENDING = 8;
+
+    /**
+     * 恢复队列时请求的最大年龄。排队期间进程被杀、用户隔天才打开抖音，
+     * 昨天的手选不该在今天毫无征兆地发出去；30 分钟内的恢复执行
+     * 符合「点了就该发」的预期。进程存活期间排队不受此限
+     * （长轮次本身就可能排队超过 30 分钟）。
+     */
+    private static final long QUEUE_RESTORE_TTL_MS = 30 * 60_000L;
 
     /** 自动轮全失败/熔断后的重试退避，避免每 60 秒切页就重跑一轮猛发。 */
     private static final long AUTO_FAIL_BACKOFF_MS = 30 * 60_000L;
@@ -161,28 +185,48 @@ public final class SparkRunner {
         SparkUserBridge.logChain(loader);
     }
 
-    /** 一份被排队的手动请求。config 在真正执行时现读，避免用过期规则。 */
+    /**
+     * 一份被排队的手动请求。config 在真正执行时现读，避免用过期规则。
+     *
+     * 字段可变：同类请求合并时原地更新（保住排队位置），见 {@link #enqueueLocked}。
+     */
     private static final class PendingRun {
-        final boolean refreshOnly;
-        final List<String> selected; // 非空 = 手选名单
-        final long forceAt;
+        boolean refreshOnly;
+        List<String> selected; // 非空 = 手选名单；null = 按规则
+        long forceAt;
+        long refreshAt;
+        long enqueuedAt;
 
-        PendingRun(boolean refreshOnly, List<String> selected, long forceAt) {
+        PendingRun(boolean refreshOnly, List<String> selected, long forceAt, long refreshAt) {
             this.refreshOnly = refreshOnly;
             this.selected = selected;
             this.forceAt = forceAt;
+            this.refreshAt = refreshAt;
+            this.enqueuedAt = System.currentTimeMillis();
+        }
+
+        /** 落盘用的类型标记。 */
+        String kind() {
+            if (refreshOnly) {
+                return "refresh";
+            }
+            return selected != null && !selected.isEmpty() ? "selected" : "run";
         }
     }
 
     /**
-     * 从宿主私有目录恢复去重账本。只恢复一次，取内存与磁盘的较大值，
+     * 从宿主私有目录恢复去重账本 + 待执行队列。只恢复一次，取内存与磁盘的较大值，
      * 避免恢复时机晚于某次标记时把新标记盖掉。
+     *
+     * 队列里太旧的请求（入队超过 {@link #QUEUE_RESTORE_TTL_MS}）直接丢弃并写日志：
+     * 那是上一个进程没来得及执行的请求，隔太久再发已经不是用户当时的意图。
+     * 丢弃后立即回写账本文件，免得下次重启又恢复一遍。
      */
     private static void loadLedger(Context ctx) {
         if (ledgerLoaded || ctx == null) {
             return;
         }
-        synchronized (LEDGER_LOCK) {
+        synchronized (QUEUE_LOCK) {
             if (ledgerLoaded) {
                 return;
             }
@@ -204,8 +248,41 @@ public final class SparkRunner {
                 if (day != null && day.compareTo(lastAutoRunDay) > 0) {
                     lastAutoRunDay = day;
                 }
+                int restored = 0;
+                int droppedStale = 0;
+                if (pendingQueue.isEmpty()) {
+                    long now = System.currentTimeMillis();
+                    int count = (int) parseLong(props.getProperty("queueSize"));
+                    for (int i = 0; i < count && i < MAX_PENDING; i++) {
+                        String prefix = "q" + i + ".";
+                        String kind = props.getProperty(prefix + "kind", "");
+                        PendingRun entry = new PendingRun(
+                                "refresh".equals(kind),
+                                "selected".equals(kind)
+                                        ? splitCsv(props.getProperty(prefix + "selected", ""))
+                                        : null,
+                                parseLong(props.getProperty(prefix + "forceAt")),
+                                parseLong(props.getProperty(prefix + "refreshAt")));
+                        entry.enqueuedAt = parseLong(props.getProperty(prefix + "enqueuedAt"));
+                        // 手选名单读出来是空的说明账本损坏：丢弃，绝不能退化成按规则全发
+                        boolean brokenSelected = "selected".equals(kind)
+                                && (entry.selected == null || entry.selected.isEmpty());
+                        if (brokenSelected || entry.enqueuedAt <= 0L
+                                || now - entry.enqueuedAt > QUEUE_RESTORE_TTL_MS) {
+                            droppedStale++;
+                            continue;
+                        }
+                        pendingQueue.add(entry);
+                        restored++;
+                    }
+                }
                 HookLog.i(TAG, "续火花账本已恢复：forceAt=" + handledForceRunAt
-                        + " autoDay=" + lastAutoRunDay);
+                        + " autoDay=" + lastAutoRunDay
+                        + " 恢复排队请求=" + restored
+                        + (droppedStale > 0 ? " 丢弃过期排队请求=" + droppedStale : ""));
+                if (droppedStale > 0) {
+                    persistLedger();
+                }
             } catch (Throwable t) {
                 // 账本读不出来就退回内存去重，不能因此把子系统拖挂
                 HookLog.w(TAG, "续火花账本恢复失败，退回内存去重: " + t);
@@ -213,21 +290,54 @@ public final class SparkRunner {
         }
     }
 
+    private static List<String> splitCsv(String raw) {
+        List<String> out = new ArrayList<>();
+        if (raw != null && !raw.isEmpty()) {
+            for (String part : raw.split(",")) {
+                String s = part.trim();
+                if (!s.isEmpty()) {
+                    out.add(s);
+                }
+            }
+        }
+        return out;
+    }
+
     /**
-     * 账本落盘。文件只有几行，同步写（先写临时文件再改名，防写一半被杀）。
-     * 必须在请求被接受/排队的当下调用 —— 晚一秒进程被杀，重启就会重发。
+     * 账本 + 队列落盘。文件只有几行，同步写（先写临时文件再改名，防写一半被杀）。
+     * 必须在请求被接受/排队/出队的当下调用 —— 晚一秒进程被杀，
+     * 重启就会重发（账本没记）或丢请求（队列没记）。
      */
     private static void persistLedger() {
         Context ctx = appContext;
         if (ctx == null) {
             return;
         }
-        synchronized (LEDGER_LOCK) {
+        synchronized (QUEUE_LOCK) {
             try {
                 Properties props = new Properties();
                 props.setProperty("handledForceRunAt", String.valueOf(handledForceRunAt));
                 props.setProperty("handledRefreshAt", String.valueOf(handledRefreshAt));
                 props.setProperty("lastAutoRunDay", lastAutoRunDay == null ? "" : lastAutoRunDay);
+                props.setProperty("queueSize", String.valueOf(pendingQueue.size()));
+                for (int i = 0; i < pendingQueue.size(); i++) {
+                    PendingRun entry = pendingQueue.get(i);
+                    String prefix = "q" + i + ".";
+                    props.setProperty(prefix + "kind", entry.kind());
+                    props.setProperty(prefix + "forceAt", String.valueOf(entry.forceAt));
+                    props.setProperty(prefix + "refreshAt", String.valueOf(entry.refreshAt));
+                    props.setProperty(prefix + "enqueuedAt", String.valueOf(entry.enqueuedAt));
+                    if (entry.selected != null && !entry.selected.isEmpty()) {
+                        StringBuilder sb = new StringBuilder();
+                        for (String id : entry.selected) {
+                            if (sb.length() > 0) {
+                                sb.append(',');
+                            }
+                            sb.append(id);
+                        }
+                        props.setProperty(prefix + "selected", sb.toString());
+                    }
+                }
                 File dir = ctx.getFilesDir();
                 File tmp = new File(dir, LEDGER_FILE + ".tmp");
                 try (FileOutputStream out = new FileOutputStream(tmp)) {
@@ -360,6 +470,9 @@ public final class SparkRunner {
             HookLog.init(appContext);
             loadLedger(appContext);
             maybeLogChain();
+            // 先接上恢复的/遗留的排队请求（它们被接受得更早），
+            // 再看新请求与自动触发；新手动请求会排在它们后面
+            drainPending();
             maybeAutoRun();
         } catch (Throwable t) {
             HookLog.e(TAG, "onResume 检查失败", t);
@@ -395,63 +508,75 @@ public final class SparkRunner {
         boolean refreshOnly = SparkPreferences.isFreshRequest(refreshAt)
                 && refreshAt > handledRefreshAt;
 
+        SparkPreferences.Config config = SparkPreferences.read(prefs);
+        boolean handledManual = false;
+
+        /* 发送类请求（手选 / 立即续一次）优先于「只刷新」。
+         *
+         * 以前刷新排在前面且处理完直接 return：两个请求同时新鲜时刷新先跑，
+         * 手动请求要等下一次 onResume 才被看见，可能拖到过期。
+         * 现在先处理发送、再处理刷新，刷新自然排在发送后面（队列里也一样，
+         * 见 enqueueLocked 的插入规则），绝不抢跑新鲜的手动请求。
+         *
+         * 总开关是硬门：关时一切不发，手选也一样 —— 这才对得上 App 里
+         * 总开关的标签。请求直接作废并写账本，否则会一直滞留到过期，
+         * 期间用户打开开关它又会突然执行。
+         *
+         * 账本标记在 dispatch 内部、请求被接受（立即执行或入队落盘）的
+         * 当下完成，调用方不再先标记后丢弃。
+         */
+        List<String> selected = SparkPreferences.readSelectedIds(prefs);
+        if (forced && !selected.isEmpty()) {
+            if (!config.enabled) {
+                voidForceRequest(forceAt);
+                HookLog.w(TAG, "收到手选名单请求但续火花总开关是关的，本次不发（请求已作废）");
+            } else {
+                HookLog.i(TAG, "收到手选名单请求 at=" + forceAt + "，共 " + selected.size()
+                        + " 个会话（手选绕过群聊不续/不续名单，总开关除外）");
+                if (!dispatchSelected(selected, forceAt)) {
+                    HookLog.w(TAG, "手选请求未被接受（上下文未就绪或队列满），下次切页重试");
+                }
+            }
+            handledManual = true;
+        } else if (forced) {
+            if (!config.enabled) {
+                voidForceRequest(forceAt);
+                HookLog.w(TAG, "收到手动请求但续火花总开关是关的，本次不执行（请求已作废）");
+            } else {
+                HookLog.i(TAG, "收到「立即续一次」请求 at=" + forceAt);
+                // auto=false：手动补一次之后，当天的自动触发仍然应该发生
+                if (!dispatch(config, false, forceAt)) {
+                    HookLog.w(TAG, "手动请求未被接受（上下文未就绪或队列满），下次切页重试");
+                }
+            }
+            handledManual = true;
+        }
+
         /* 「只刷新」不受开关限制，也不节流。
          *
          * 它不发任何消息，只是让 hook 去读一遍会话再把快照交回来 —— 用户点
          * 「刷新状态」就是想知道「现在能不能读到、读到什么」，如果这时候因为
          * 某个开关没开就什么都不做，点了等于没点。
+         * 但它排在发送请求之后：同批到达时先发后刷，刷到的还是发送后的新状态。
          */
         if (refreshOnly) {
-            HookLog.i(TAG, "收到「只刷新」请求 at=" + refreshAt + "，开始读取会话（不发消息）");
-            if (dispatchRefresh(refreshAt)) {
-                handledRefreshAt = refreshAt;
-                persistLedger();
+            HookLog.i(TAG, "收到「只刷新」请求 at=" + refreshAt + "，读取会话（不发消息）");
+            if (!dispatchRefresh(refreshAt)) {
+                HookLog.w(TAG, "刷新请求未被接受（上下文未就绪或队列满），下次切页重试");
             }
+            handledManual = true;
+        }
+
+        if (handledManual) {
             return;
         }
 
-        /* 用户手选的名单优先级最高。
-         *
-         * 手选不受开关、时段、节流限制 —— 用户在列表上一个个勾完再点按钮，
-         * 那一刻的意思就是「现在，就这些人」。
-         *
-         * 名单本身消费不掉（只读），所以和手动触发共用同一个时间戳去重：
-         * App 写名单时同时写了 force_run_at。
-         */
-        List<String> selected = SparkPreferences.readSelectedIds(prefs);
-        if (!selected.isEmpty() && forced) {
-            HookLog.i(TAG, "收到手选名单请求 at=" + forceAt + "，共 " + selected.size() + " 个会话");
-            // 先确认这一轮被接受（或已排队）再写账本：先标记后丢弃等于点了没反应
-            if (dispatchSelected(selected, forceAt)) {
-                handledForceRunAt = forceAt;
-                persistLedger();
-            }
-            return;
-        }
-
-        if (!forced && now - lastAutoCheckAt < AUTO_CHECK_INTERVAL_MS) {
+        if (now - lastAutoCheckAt < AUTO_CHECK_INTERVAL_MS) {
             return;
         }
         lastAutoCheckAt = now;
 
-        SparkPreferences.Config config = SparkPreferences.read(prefs);
         if (!config.enabled) {
-            // 开关关着时把手动请求标记为已处理，否则它会一直滞留到过期
-            if (forced) {
-                handledForceRunAt = forceAt;
-                persistLedger();
-                HookLog.w(TAG, "收到手动请求但续火花总开关是关的，本次不执行（请求已作废）");
-            }
-            return;
-        }
-
-        if (forced) {
-            HookLog.i(TAG, "收到「立即续一次」请求 at=" + forceAt);
-            // auto=false：手动补一次之后，当天的自动触发仍然应该发生
-            if (dispatch(config, false, forceAt)) {
-                handledForceRunAt = forceAt;
-                persistLedger();
-            }
             return;
         }
 
@@ -522,35 +647,134 @@ public final class SparkRunner {
     }
 
 
+    /** 作废一个手动请求：写账本防它滞留后突然执行。 */
+    private static void voidForceRequest(long forceAt) {
+        synchronized (QUEUE_LOCK) {
+            handledForceRunAt = Math.max(handledForceRunAt, forceAt);
+            persistLedger();
+        }
+    }
+
     /**
-     * 起一个后台线程跑一轮；已有一轮在跑时把手动请求排队，绝不静默丢弃。
+     * 把请求放进队列（调用方必须持有 {@link #QUEUE_LOCK}）。合并策略明确如下，
+     * 绝不覆盖丢失任何已接受的请求：
      *
-     * @param auto    true 表示自动触发（成功后要记「今天跑过了」）；false 是手动，
-     *                不写账本，否则用户手动跑一次之后当天的自动触发就被跳过了。
-     *                自动轮撞上 RUNNING 直接放弃即可（下次 onResume 还会检查），
-     *                手动/手选/刷新是用户显式动作，必须排队等当前轮结束。
-     * @param forceAt 这一轮消费掉的手动请求时间戳（0 = 不是手动触发），
-     *                随结果广播回 App 清一次性标记
-     * @return 是否已接受（立即执行或已排队）；false 时调用方不得标记已处理
+     * - 同类合并：队列里已有「只刷新」→ 只更新时间戳（一次刷新就够，
+     *   且排在发送后面刷到的状态更新）；已有「按规则续」→ 只更新时间戳
+     *   （规则执行时现读，跑两轮只会给必续名单重复发）；已有「手选」→
+     *   名单取并集。合并保住原排队位置。
+     * - 不同类共存：手选与按规则续是两次不同的明确点击，各自成轮，FIFO。
+     * - 发送优先于刷新：发送类请求插到队列中第一个刷新之前，
+     *   刷新永远排队尾 —— 刷新不抢跑新鲜的手动请求。
+     * - 队列满（{@link #MAX_PENDING}）且无可合并项 → 返回 false 拒绝接受，
+     *   调用方不写账本，请求在有效期内下次 onResume 还会被重新看见。
+     *
+     * @return 是否已入队（或已合并）
      */
-    private static boolean dispatch(final SparkPreferences.Config config,
-                                    final boolean auto,
-                                    final long forceAt) {
+    private static boolean enqueueLocked(PendingRun entry) {
+        for (PendingRun queued : pendingQueue) {
+            if (!queued.kind().equals(entry.kind())) {
+                continue;
+            }
+            // 同类合并：时间戳取新（结果广播要带最新的一次性标记），位置不变
+            queued.forceAt = Math.max(queued.forceAt, entry.forceAt);
+            queued.refreshAt = Math.max(queued.refreshAt, entry.refreshAt);
+            if ("selected".equals(entry.kind())) {
+                Set<String> union = new HashSet<>(queued.selected);
+                for (String id : entry.selected) {
+                    if (union.add(id)) {
+                        queued.selected.add(id);
+                    }
+                }
+                HookLog.i(TAG, "手选请求与排队中的手选合并，名单并集共 "
+                        + queued.selected.size() + " 个会话");
+            } else {
+                HookLog.i(TAG, "同类请求已在排队，合并为一轮（" + entry.kind() + "）");
+            }
+            return true;
+        }
+        if (pendingQueue.size() >= MAX_PENDING) {
+            HookLog.w(TAG, "排队请求已满（" + MAX_PENDING + "），本次请求不接受");
+            return false;
+        }
+        if (entry.refreshOnly) {
+            pendingQueue.add(entry);
+        } else {
+            int insertAt = pendingQueue.size();
+            for (int i = 0; i < pendingQueue.size(); i++) {
+                if (pendingQueue.get(i).refreshOnly) {
+                    insertAt = i;
+                    break;
+                }
+            }
+            pendingQueue.add(insertAt, entry);
+        }
+        HookLog.i(TAG, "请求已入队（" + entry.kind() + "），队列共 "
+                + pendingQueue.size() + " 个");
+        return true;
+    }
+
+    /**
+     * 接受一个手动请求：一律先入队落盘，再尝试出队执行。
+     *
+     * 不设「空闲就直接跑」的捷径：账本标记与入队在同一把锁内、同一份
+     * 文件里落盘，且都在 worker 启动之前。进程在任何时刻被杀，重启后
+     * 要么请求还在队列里等着执行，要么已经出队开始执行且账本记着
+     * 已处理 —— 绝不会出现「账本记了但请求丢了」，也不会「执行了但
+     * 账本没记、重启再发一遍」。配置在出队执行时现读。
+     *
+     * @return 是否已接受（已入队/合并）；false 时不写账本
+     */
+    private static boolean acceptManual(PendingRun entry) {
         if (appContext == null || hostLoader == null) {
             HookLog.w(TAG, "起不了这一轮：上下文或 ClassLoader 还没就绪");
             return false;
         }
-        if (!RUNNING.compareAndSet(false, true)) {
-            if (auto) {
-                HookLog.i(TAG, "已有一轮在执行，本次自动触发跳过");
+        synchronized (QUEUE_LOCK) {
+            if (!enqueueLocked(entry)) {
                 return false;
             }
-            pendingRun = new PendingRun(false, null, forceAt);
-            HookLog.i(TAG, "已有一轮在执行，手动请求已排队，当前轮结束后执行");
-            return true;
+            // 接受当下就写账本（与队列同一次落盘），先于任何发送
+            handledForceRunAt = Math.max(handledForceRunAt, entry.forceAt);
+            handledRefreshAt = Math.max(handledRefreshAt, entry.refreshAt);
+            persistLedger();
         }
-        HookLog.i(TAG, "开始一轮（" + (auto ? "自动" : "手动") + "）");
-        startWorker(config, auto, false, null, forceAt, "douyin-spark-runner");
+        // 空闲就立刻接上队首（可能是刚入队的这个，也可能是更早排队的发送请求）
+        drainPending();
+        return true;
+    }
+
+    /**
+     * 起一个后台线程跑一轮；已有一轮在跑时把手动请求排队，绝不静默丢弃。
+     *
+     * @param auto    true 表示自动触发（成功后要记「今天跑过了」）；false 是手动，
+     *                不写「今日已跑」账本，否则用户手动跑一次之后当天的自动触发
+     *                就被跳过了。自动轮撞上 RUNNING 或队列非空直接放弃即可
+     *                （下次 onResume 还会检查），手动/手选/刷新是用户显式动作，
+     *                必须排队等当前轮结束。
+     * @param forceAt 这一轮消费掉的手动请求时间戳（0 = 不是手动触发），
+     *                随结果广播回 App 清一次性标记
+     * @return 是否已接受（立即执行或已排队）；false 时不写账本
+     */
+    private static boolean dispatch(final SparkPreferences.Config config,
+                                    final boolean auto,
+                                    final long forceAt) {
+        if (!auto) {
+            return acceptManual(new PendingRun(false, null, forceAt, 0L));
+        }
+        if (appContext == null || hostLoader == null) {
+            HookLog.w(TAG, "起不了这一轮：上下文或 ClassLoader 还没就绪");
+            return false;
+        }
+        synchronized (QUEUE_LOCK) {
+            if (RUNNING.get() || !pendingQueue.isEmpty()) {
+                HookLog.i(TAG, "已有一轮在执行或有手动请求排队，本次自动触发跳过");
+                return false;
+            }
+            RUNNING.set(true);
+        }
+        HookLog.i(TAG, "开始一轮（自动）");
+        startWorker(config, true, false, null, 0L, "douyin-spark-runner");
         return true;
     }
 
@@ -564,44 +788,20 @@ public final class SparkRunner {
      * @return 是否已接受（立即执行或已排队）
      */
     private static boolean dispatchRefresh(long refreshAt) {
-        if (appContext == null || hostLoader == null) {
-            HookLog.w(TAG, "刷新起不来：上下文或 ClassLoader 还没就绪");
-            return false;
-        }
-        if (!RUNNING.compareAndSet(false, true)) {
-            // 排队槽里已有手动/手选请求时不覆盖它：发送比刷新重要
-            if (pendingRun == null) {
-                pendingRun = new PendingRun(true, null, 0L);
-            }
-            HookLog.i(TAG, "已有一轮在执行，本次刷新已排队");
-            return true;
-        }
-        startWorker(SparkPreferences.read(sparkPrefs()), false, true, null, 0L,
-                "douyin-spark-refresh");
-        return true;
+        return acceptManual(new PendingRun(true, null, 0L, refreshAt));
     }
 
     /**
      * 按用户手选的名单执行一轮。
      *
      * 和自动轮的区别：不写「今日已跑」账本（用户手点的一次不该顶掉当天的自动续），
-     * 也不受开关和时段限制。
+     * 不受时段限制；但总开关关时不发（maybeAutoRun 入口与 execute 执行层双重把关）。
+     * 群聊不续/不续名单对手选不生效，日志里如实标注（见 execute）。
      *
      * @return 是否已接受（立即执行或已排队）
      */
     private static boolean dispatchSelected(final List<String> selected, long forceAt) {
-        if (appContext == null || hostLoader == null) {
-            HookLog.w(TAG, "手选起不来：上下文或 ClassLoader 还没就绪");
-            return false;
-        }
-        if (!RUNNING.compareAndSet(false, true)) {
-            pendingRun = new PendingRun(false, new ArrayList<>(selected), forceAt);
-            HookLog.i(TAG, "已有一轮在执行，手选请求已排队，当前轮结束后执行");
-            return true;
-        }
-        startWorker(SparkPreferences.read(sparkPrefs()), false, false,
-                new ArrayList<>(selected), forceAt, "douyin-spark-selected");
-        return true;
+        return acceptManual(new PendingRun(false, new ArrayList<>(selected), forceAt, 0L));
     }
 
     /** 起 worker 线程；结束时先放 RUNNING，再接上排队的手动请求。 */
@@ -619,7 +819,9 @@ public final class SparkRunner {
             } catch (Throwable t) {
                 HookLog.e(TAG, "执行失败", t);
             } finally {
-                RUNNING.set(false);
+                synchronized (QUEUE_LOCK) {
+                    RUNNING.set(false);
+                }
                 drainPending();
             }
         }, threadName);
@@ -627,26 +829,38 @@ public final class SparkRunner {
         worker.start();
     }
 
-    /** 当前轮结束后执行排队的手动请求（配置现读，不用排队那一刻的旧快照）。 */
+    /**
+     * 执行队首的排队请求（配置现读，不用排队那一刻的旧快照）。
+     *
+     * 出队与落盘在 worker 启动之前完成：执行中途进程被杀，重启后这个请求
+     * 不在队列里、账本也记着已处理，不会重复发送。代价是出队后、真正发送前
+     * 被杀会漏发这一轮 —— 防重复发送是红线，漏发可以手动再点。
+     */
     private static void drainPending() {
-        PendingRun pending = pendingRun;
-        if (pending == null) {
+        if (appContext == null || hostLoader == null) {
             return;
         }
-        pendingRun = null;
-        try {
-            HookLog.i(TAG, "执行排队中的请求（refresh=" + pending.refreshOnly
-                    + " selected=" + (pending.selected == null ? 0 : pending.selected.size())
-                    + " forceAt=" + pending.forceAt + "）");
-            if (pending.refreshOnly) {
-                dispatchRefresh(0L);
-            } else if (pending.selected != null && !pending.selected.isEmpty()) {
-                dispatchSelected(pending.selected, pending.forceAt);
-            } else {
-                dispatch(SparkPreferences.read(sparkPrefs()), false, pending.forceAt);
+        final PendingRun next;
+        synchronized (QUEUE_LOCK) {
+            if (RUNNING.get() || pendingQueue.isEmpty()) {
+                return;
             }
+            next = pendingQueue.remove(0);
+            RUNNING.set(true);
+            persistLedger();
+        }
+        try {
+            HookLog.i(TAG, "执行排队中的请求（" + next.kind()
+                    + " selected=" + (next.selected == null ? 0 : next.selected.size())
+                    + " forceAt=" + next.forceAt + "）");
+            startWorker(SparkPreferences.read(sparkPrefs()), false, next.refreshOnly,
+                    next.selected, next.forceAt, "douyin-spark-" + next.kind());
         } catch (Throwable t) {
             HookLog.e(TAG, "排队请求执行失败", t);
+            synchronized (QUEUE_LOCK) {
+                RUNNING.set(false);
+            }
+            drainPending();
         }
     }
 
@@ -663,6 +877,26 @@ public final class SparkRunner {
         // 记账用轮次开始时刻的日期：23:59 启动的长轮次串到次日时，
         // 不能把次日的自动轮也误标成已跑
         final String runStartDay = todayKey();
+
+        /* 总开关硬门（执行层最后一道）。
+         *
+         * 入口处已经把关过，但请求可能排队很久、或从上一个进程恢复，
+         * 期间用户把总开关关了 —— 关时一切不发，手选也一样。
+         * 现读一份判断；远程偏好暂时读不到时退回本轮快照，
+         * 不能因为一次读取抖动把已接受的请求作废。
+         * 只刷新不受此限（不发消息）。
+         */
+        if (!refreshOnly) {
+            SharedPreferences freshPrefs = sparkPrefs();
+            boolean enabledNow = freshPrefs != null
+                    ? SparkPreferences.read(freshPrefs).enabled
+                    : config.enabled;
+            if (!enabledNow) {
+                HookLog.w(TAG, "总开关已关，本轮不发送（请求作废）");
+                SparkEvents.publishResult(ctx, 0, 0, 0, 0, false, "", consumedForceAt);
+                return;
+            }
+        }
 
         /* ── 1. 快照（带重试）──
          *
@@ -726,6 +960,28 @@ public final class SparkRunner {
                 : pick(sessions, config);
         HookLog.i(TAG, "扫描 " + sessions.size() + "，命中 " + candidates.size()
                 + (handPicked ? "（手选）" : "（规则）"));
+        if (handPicked) {
+            // 手选绕过群聊不续/不续名单是刻意的（逐个勾选即明确意图），
+            // 但必须在日志里如实说出来，不能让用户以为规则对一切生效
+            int groupCount = 0;
+            int skipCount = 0;
+            for (Session s : candidates) {
+                if (s.isGroup && config.skipGroups) {
+                    groupCount++;
+                }
+                if (config.forcedSkip.contains(s.id)) {
+                    skipCount++;
+                }
+            }
+            if (groupCount > 0) {
+                HookLog.i(TAG, "手选中含 " + groupCount
+                        + " 个群聊：群聊不续对手选不生效，按勾选发送");
+            }
+            if (skipCount > 0) {
+                HookLog.i(TAG, "手选中含 " + skipCount
+                        + " 个「不续」名单会话：手动勾选优先，按勾选发送");
+            }
+        }
 
         if (refreshOnly) {
             /* 只读不发。
@@ -839,7 +1095,8 @@ public final class SparkRunner {
     /**
      * 按用户手选的名单挑人。
      *
-     * 完全无视规则：不看状态门槛、不看群聊开关、也不看 forced_skip。
+     * 完全无视规则：不看状态门槛、不看群聊开关、也不看 forced_skip
+     * （总开关除外，见 execute 的硬门；绕过情况在日志里如实标注）。
      * 用户在列表上明确点了这个人，就是他要发 —— 再被规则拦回去等于点了没反应。
      *
      * 顺带解决了一个体验问题：跨天后会话的 state 会变（比如从「待发」变成
@@ -863,6 +1120,11 @@ public final class SparkRunner {
                 continue;
             }
             if (config.forcedRenew.contains(s.id)) {
+                // 必续是逐人明确指定，绕过群聊不续；日志如实标注
+                if (s.isGroup && config.skipGroups) {
+                    HookLog.i(TAG, "必续名单含群聊「" + s.name
+                            + "」：群聊不续对必续不生效，按指定发送");
+                }
                 out.add(s);
                 continue;
             }

@@ -48,7 +48,7 @@ class HistoryRepository(context: Context) {
         mergedCache?.let { if (it.first == key) return it.second }
         val likeQuery = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         val local = dao.getPage(likeQuery, type?.name, Int.MAX_VALUE, 0)
-            .map { it.toDownloadHistoryItem() }
+            .map { enrichStoredItem(it.toDownloadHistoryItem()) }
         val remote = remoteCached().filter { item ->
             (type == null || item.contentType == type) &&
                 (query.isEmpty() ||
@@ -83,7 +83,8 @@ class HistoryRepository(context: Context) {
     }
 
     /**
-     * 本应用的历史 + 模块在抖音里下载的历史，按 (contentId, contentType) 去重、时间倒序。
+     * 本应用的历史 + 模块在抖音里下载的历史，按
+     * (contentId, source, kind) 去重、时间倒序（见 [mergeHistory]）。
      *
      * 模块记录不进 Room：它是 hook 侧写的 JSONL，随时可能被裁剪（上限 2000 行），
      * 当作「外部数据源合并进来」比「复制一份进数据库」更容易保持一致。
@@ -95,11 +96,15 @@ class HistoryRepository(context: Context) {
         mergedCache = null
     }
 
-    /** 导入历史批量写入（同 id 覆盖）。返回写入条数。 */
+    /** 导入历史批量写入（同 id 覆盖）。返回实际落库的 distinct 条数。 */
     fun addAll(items: List<DownloadHistoryItem>): Int {
-        items.forEach { dao.insert(HistoryEntity.fromDownloadHistoryItem(it)) }
+        // 同一文件里同 id 多行时只留最新一行，计数与实际行数一致，
+        // 不报「导入 N 条」实际只落了 N-1 行。
+        val distinct = items.groupBy { it.id }.values
+            .map { group -> group.maxByOrNull { it.downloadTime }!! }
+        distinct.forEach { dao.insert(HistoryEntity.fromDownloadHistoryItem(it)) }
         mergedCache = null
-        return items.size
+        return distinct.size
     }
 
     /**
@@ -148,7 +153,7 @@ class HistoryRepository(context: Context) {
     private fun collectItems(ids: Set<String>): List<DownloadHistoryItem> {
         val (moduleIds, roomIds) = ids.partition { it.startsWith("xposed-") }
         val local = if (roomIds.isEmpty()) emptyList()
-        else dao.getByIds(roomIds).map { it.toDownloadHistoryItem() }
+        else dao.getByIds(roomIds).map { enrichStoredItem(it.toDownloadHistoryItem()) }
         val remote = if (moduleIds.isEmpty()) emptyList()
         else remoteCached().filter { it.id in moduleIds }
         return local + remote
@@ -169,15 +174,90 @@ data class HistoryPage(
 )
 
 /**
- * 两源合并去重（纯函数，单测覆盖）：按 (contentId, contentType) 去重，
- * 同一作品两来源只留 downloadTime 较新的一条，时间倒序。
+ * 两源合并去重（纯函数，单测覆盖）：按 (contentId, source, kind) 去重，
+ * 同键只留 downloadTime 较新的一条（并列时留文件多的一条），时间倒序。
+ *
+ * kind/source 必须进键：同一作品的视频 / 音频 / 封面是三份不同的文件，
+ * App 下载与模块下载也是两条独立记录，旧键 (contentId, contentType)
+ * 会让它们互相吃掉（App 音频/封面的 contentType 还是 VIDEO，与视频
+ * 记录同键，只剩最新一条，文件还在历史却没了）。
+ *
+ * 不给 Room 加 source/kind 列做迁移：两者的事实源已经编码在 id 里
+ * （`app-<cid>-<kind>` / `xposed-<cid>-<vid|img|aud|live>` /
+ * `imported-<source>-<cid>-<kind>`），读回时由 [enrichStoredItem] /
+ * [effectiveKind] / [effectiveSource] 推导，避免迁移风险与双写不一致。
  */
 internal fun mergeHistory(
     local: List<DownloadHistoryItem>,
     remote: List<DownloadHistoryItem>,
 ): List<DownloadHistoryItem> =
     (local + remote)
-        .groupBy { it.contentId to it.contentType }
+        .groupBy { Triple(it.contentId, effectiveSource(it), effectiveKind(it)) }
         .values
-        .mapNotNull { group -> group.maxByOrNull { it.downloadTime } }
+        .mapNotNull { group ->
+            group.maxWithOrNull(
+                compareBy<DownloadHistoryItem> { it.downloadTime }
+                    .thenBy { it.downloadedFiles.size }
+            )
+        }
         .sortedByDescending { it.downloadTime }
+
+/** kind 归一：模块 id 后缀 vid/img/aud 与契约名 video/image/audio 对齐。 */
+internal fun normalizeHistoryKind(raw: String): String = when (raw.lowercase()) {
+    "vid", "video" -> "video"
+    "img", "image" -> "image"
+    "aud", "audio" -> "audio"
+    "live" -> "live"
+    "cover" -> "cover"
+    else -> ""
+}
+
+/**
+ * 条目的有效 kind：优先契约字段，其次 id 后缀，最后按 contentType 兜底。
+ * Room 里没有 kind 列，App 记录读回时 kind 为空，全靠 id 后缀区分
+ * 视频/音频/封面（见 MainViewModel 写历史时的稳定键）。
+ */
+internal fun effectiveKind(item: DownloadHistoryItem): String {
+    normalizeHistoryKind(item.kind).takeIf { it.isNotEmpty() }?.let { return it }
+    val suffix = item.id.substringBefore("#").substringAfterLast("-", "")
+    normalizeHistoryKind(suffix).takeIf { it.isNotEmpty() }?.let { return it }
+    return when (item.contentType) {
+        ContentType.VIDEO -> "video"
+        ContentType.IMAGE_COLLECTION -> "image"
+        ContentType.AUDIO -> "audio"
+        ContentType.LIVE -> "live"
+    }
+}
+
+/**
+ * 条目的有效 source：id 前缀是事实源（Room 读回的 source 恒为默认 app，
+ * 导入的模块记录靠 `imported-xposed-` 前缀还原），其次契约字段。
+ */
+internal fun effectiveSource(item: DownloadHistoryItem): String = when {
+    item.id.startsWith("xposed-") || item.id.startsWith("imported-xposed-") ->
+        ModuleHistoryReader.SOURCE_XPOSED
+    item.id.startsWith("app-") || item.id.startsWith("imported-app-") ->
+        ModuleHistoryReader.SOURCE_APP
+    item.source == ModuleHistoryReader.SOURCE_XPOSED ->
+        ModuleHistoryReader.SOURCE_XPOSED
+    else -> ModuleHistoryReader.SOURCE_APP
+}
+
+/**
+ * Room 读回的条目补齐 source/kind（表里没这两列，见 [mergeHistory] 注释）。
+ * 旧版导入的模块记录 id 是 `imported-<aid>-vid|img|aud|live`（当时
+ * source 被丢弃），按模块后缀推断回 xposed；其余 imported 按 app。
+ */
+internal fun enrichStoredItem(item: DownloadHistoryItem): DownloadHistoryItem {
+    val legacyImportedModule = item.id.startsWith("imported-") &&
+        !item.id.startsWith("imported-app-") &&
+        !item.id.startsWith("imported-xposed-") &&
+        item.id.substringBefore("#").substringAfterLast("-", "") in
+        setOf("vid", "img", "aud", "live")
+    val source = if (legacyImportedModule) {
+        ModuleHistoryReader.SOURCE_XPOSED
+    } else {
+        effectiveSource(item)
+    }
+    return item.copy(source = source, kind = effectiveKind(item))
+}

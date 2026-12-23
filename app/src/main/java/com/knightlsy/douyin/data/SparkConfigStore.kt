@@ -42,6 +42,8 @@ object SparkConfigStore {
         val skipGroups: Boolean = true,
         val windowStartMin: Int = 0,
         val windowEndMin: Int = 0,
+        // 间隔默认值 20–60 必须与 hook 侧 SparkPreferences.Config 一致，
+        // 两边不一致时用户没打开过设置页就会连发无间隔
         val gapMinSec: Int = 20,
         val gapMaxSec: Int = 60,
         val maxFailures: Int = 2,
@@ -216,6 +218,9 @@ object SparkConfigStore {
      *
      * 写两个东西：手选名单 + 立即执行标记（同一个时间戳，hook 靠它去重 ——
      * hook 侧远程偏好只读，名单它清不掉，只能按请求时间戳认一次）。
+     *
+     * 总开关关时 hook 不执行手选（一切不发），UI 侧按钮也随之禁用；
+     * 群聊不续/不续名单对手选不生效，UI 文案与 hook 日志如实标注。
      *
      * @return false 表示 LSPosed 未连接
      */

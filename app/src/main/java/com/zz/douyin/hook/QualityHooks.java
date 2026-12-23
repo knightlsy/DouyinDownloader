@@ -4,6 +4,7 @@ import android.content.SharedPreferences;
 import android.util.Log;
 
 import com.zz.douyin.FilterPreferences;
+import com.zz.douyin.HookLog;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -14,6 +15,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -121,9 +123,32 @@ final class QualityHooks {
     /** 钉死过程的重入守卫：防止被钩方法在哈希表运算中递归触发。 */
     private static final ThreadLocal<Boolean> IN_SIM_PIN =
             ThreadLocal.withInitial(() -> Boolean.FALSE);
-    /** bitRate 等字段的按类与名字缓存，避免高频重试时反复反射。 */
+    /*
+     * 方法/字段查找的按类+名字缓存，含负结果（抄 FeedContentTracker 的
+     * FIELD_CACHE/METHOD_CACHE 模式）：探测回退链每个候选名只查一次，
+     * 不存在也缓存（containsKey 区分「没查过」和「查过但不存在」），
+     * 否则每次钉死计算都对每个缺失候选重新全表扫描一遍。
+     */
     private static final Map<Class<?>, Map<String, Field>> FIELD_CACHE =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Class<?>, Map<String, Method>> METHOD_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    /** 对象图遍历用的实例字段清单按类缓存（含父类），避免每节点重扫 declaredFields。 */
+    private static final Map<Class<?>, List<Field>> INSTANCE_FIELDS_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    /** 首次模型发现汇总只打一条（wMust 保底送达）。 */
+    private static final AtomicBoolean DISCOVERY_LOGGED = new AtomicBoolean(false);
+    /** 安装期真实结果，给 DouyinModule 的 subsystemFailure/HookHealth 复核用。 */
+    private static volatile boolean installedOk;
+    private static volatile String installFailure = "画质锁定未装载";
+
+    static boolean isInstalled() {
+        return installedOk;
+    }
+
+    static String installFailure() {
+        return installFailure;
+    }
     /** 入口钩子诊断样本：前若干次调用把方法名和参数类型打出来。 */
     private static volatile int entrySamples;
 
@@ -251,25 +276,43 @@ final class QualityHooks {
             }
         }
 
+        installedOk = false;
+        installFailure = "画质锁定装载未完成";
         int hooked = 0;
+        // 引擎候选类聚合：三个是同一引擎的版本变体，缺一两个是常态，
+        // 逐个记 W 只是噪音。三个全灭才一条固定键 W；部分命中一条 INFO 汇总。
+        int enginePresent = 0;
+        StringBuilder engineAbsent = new StringBuilder();
         for (String className : ENGINE_CLASSES) {
             try {
                 Class<?> type = Class.forName(className, false, loader);
+                enginePresent++;
                 hooked += hookEngineEntry(type);
             } catch (ClassNotFoundException ignored) {
                 host.log(Log.DEBUG, DouyinModule.TAG, "engine class absent: " + className);
-                HookFailure.record(HookFailure.TARGET_ABSENT, className + "#hook");
+                if (engineAbsent.length() > 0) {
+                    engineAbsent.append(',');
+                }
+                engineAbsent.append(className.substring(className.lastIndexOf('.') + 1));
             } catch (Throwable error) {
+                enginePresent++;
                 host.log(Log.WARN, DouyinModule.TAG,
                         "quality hook failed for " + className, error);
             }
+        }
+        if (enginePresent == 0) {
+            HookFailure.record(HookFailure.TARGET_ABSENT,
+                    "TTVideoEngine 候选类全部不存在（" + engineAbsent + "）");
+        } else if (engineAbsent.length() > 0) {
+            HookLog.i(DouyinModule.TAG, "引擎候选类部分命中: 在 " + enginePresent
+                    + "/" + ENGINE_CLASSES.length + "，缺 " + engineAbsent);
         }
 
         // 模型基类直接安装期挂钩：即使引擎入口换了方法名，只要引擎查询
         // VideoModel 的档位列表，钉死就会生效。
         try {
             Class<?> modelType = Class.forName(VIDEO_MODEL_CLASS, false, loader);
-            hookModelClass(modelType);
+            hooked += hookModelClass(modelType);
         } catch (ClassNotFoundException error) {
             host.log(Log.WARN, DouyinModule.TAG,
                     "video model class absent: " + VIDEO_MODEL_CLASS);
@@ -294,11 +337,14 @@ final class QualityHooks {
         host.log(Log.INFO, DouyinModule.TAG,
                 "installed " + hooked + " video-quality entry hooks (setting="
                         + qualitySetting + ")");
+        installedOk = hooked > 0;
+        installFailure = installedOk ? null
+                : "引擎/模型/Sim 全部入口未命中，清晰度钉死不会生效";
         if (hooked == 0) {
-            // 引擎与 Sim 层入口全部未命中：钉死完全不会生效，必须显式留痕。
+            // 全部入口未命中：钉死完全不会生效，必须显式留痕。
             host.log(Log.WARN, DouyinModule.TAG,
-                    "TTVideoEngine 全部入口未命中，清晰度钉死不会生效");
-            HookFailure.record(HookFailure.TARGET_ABSENT, "TTVideoEngine 全部入口未命中");
+                    "画质锁定全部入口未命中，清晰度钉死不会生效");
+            HookFailure.record(HookFailure.TARGET_ABSENT, "画质锁定全部入口未命中");
         }
         dumpLine("INSTALL setting=" + qualitySetting);
     }
@@ -557,7 +603,7 @@ final class QualityHooks {
             if (!field.getType().isInstance(candidate)) {
                 continue;
             }
-            Object value = invokeNoArg(candidate, "getBitRate");
+            Object value = invokeNoArgQuiet(candidate, "getBitRate");
             int bitrate = value instanceof Number number ? number.intValue() : Integer.MIN_VALUE;
             if (bitrate > bestBitrate) {
                 bestBitrate = bitrate;
@@ -577,7 +623,7 @@ final class QualityHooks {
         if (mediaTypeOf(entry) != 0) {
             return -1;
         }
-        Object value = invokeNoArg(entry, "getVideoHeight");
+        Object value = invokeNoArgQuiet(entry, "getVideoHeight");
         if (value instanceof Integer height && height > 0) {
             return height;
         }
@@ -594,7 +640,7 @@ final class QualityHooks {
         for (int index = 0; index < limit; index++) {
             Object entry = variants.get(index);
             entries.append(index).append(":cls=").append(entry.getClass().getName())
-                    .append(",br=").append(invokeNoArg(entry, "getBitRate"))
+                    .append(",br=").append(invokeNoArgQuiet(entry, "getBitRate"))
                     .append(",h=").append(simEntryHeight(entry)).append(' ');
         }
         Log.i(DouyinModule.TAG, "quality sim dump: model=" + model.getClass().getName()
@@ -604,7 +650,7 @@ final class QualityHooks {
                 + " hitDashAudioBitrate=" + describeRef(model, "hitDashAudioBitrate")
                 + " audioBitrate=" + describeRef(model, "audioBitrate")
                 + " dashVideoInfo=" + describeRef(model, "dashVideoInfo")
-                + " silentPlay=" + readField(model, "silentPlay"));
+                + " silentPlay=" + readFieldQuiet(model, "silentPlay"));
         dumpLine("SIM model=" + model.getClass().getName()
                 + " entries=[" + entries + "]"
                 + " hitBitrate=" + describeRef(model, "hitBitrate")
@@ -612,11 +658,11 @@ final class QualityHooks {
                 + " hitDashAudioBitrate=" + describeRef(model, "hitDashAudioBitrate")
                 + " audioBitrate=" + describeRef(model, "audioBitrate")
                 + " dashVideoInfo=" + describeRef(model, "dashVideoInfo")
-                + " silentPlay=" + readField(model, "silentPlay"));
+                + " silentPlay=" + readFieldQuiet(model, "silentPlay"));
     }
 
     private static String describeRef(Object model, String fieldName) {
-        Object value = readField(model, fieldName);
+        Object value = readFieldQuiet(model, fieldName);
         if (value == null) {
             return "null";
         }
@@ -627,27 +673,19 @@ final class QualityHooks {
         return value.getClass().getSimpleName() + "(" + text + ")";
     }
 
-    /** 按类与字段名缓存查找：键是 Class 对象，其 hashCode 不在挂钩范围内。 */
+    /** 按类与字段名缓存查找（findField 已含负结果缓存），这里只补 setAccessible。 */
     private static Field cachedField(Class<?> type, String name) {
-        synchronized (FIELD_CACHE) {
-            Map<String, Field> byName = FIELD_CACHE.get(type);
-            if (byName != null && byName.containsKey(name)) {
-                return byName.get(name);
-            }
-        }
         Field field = findField(type, name);
-        if (field != null) {
-            try {
-                field.setAccessible(true);
-            } catch (RuntimeException ignored) {
-                field = null;
-            }
+        if (field == null) {
+            return null;
         }
-        synchronized (FIELD_CACHE) {
-            FIELD_CACHE.computeIfAbsent(type, ignored -> new HashMap<>())
-                    .put(name, field);
+        try {
+            field.setAccessible(true);
+            return field;
+        } catch (RuntimeException ignored) {
+            // 不把「被拒」写进查找缓存冒充「不存在」：调用方按字段不可用处理。
+            return null;
         }
-        return field;
     }
 
     private static void readPreferences(SharedPreferences preferences) {
@@ -734,50 +772,63 @@ final class QualityHooks {
                 return;
             }
         }
+        Map<Object, Boolean> seen = java.util.Collections.synchronizedMap(
+                new java.util.IdentityHashMap<>());
+        Class<?> found = null;
         try {
-            discoverModels(player, 0, java.util.Collections.synchronizedMap(
-                    new java.util.IdentityHashMap<>()));
+            found = discoverModels(player, 0, seen);
         } catch (Throwable error) {
             Log.w(DouyinModule.TAG, "quality engine discovery failed", error);
         }
+        // 首次发现结束打一条汇总（wMust 保底）：没有它，「模型到底找没找到」
+        // 在统一日志里是空白，只能靠后续钉死日志反推。
+        if (DISCOVERY_LOGGED.compareAndSet(false, true)) {
+            HookLog.wMust(DouyinModule.TAG, "模型发现汇总：扫描 " + seen.size()
+                    + " 节点，模型=" + (found == null ? "未找到" : found.getName()));
+        }
     }
 
-    /** 沿对象图找出实现了 getVideoInfoList 的模型并挂钩，深度和数量都有限制。 */
-    private static void discoverModels(
+    /**
+     * 沿对象图找出实现了 getVideoInfoList 的模型并挂钩，深度和数量都有限制。
+     * 找到即逐层短路返回模型类（找不到返回 null）——原来找到后仍把整棵
+     * 对象图扫完，每个节点都白付一轮反射探测。
+     */
+    private static Class<?> discoverModels(
             Object node,
             int depth,
             Map<Object, Boolean> seen
     ) {
         if (node == null || depth > 3 || seen.size() > 120) {
-            return;
+            return null;
         }
         if (seen.put(node, Boolean.TRUE) != null) {
-            return;
+            return null;
         }
         Class<?> type = node.getClass();
         if (looksLikeVideoModel(node)) {
             hookModelClass(type);
-            return;
+            return type;
         }
-        Object model = invokeNoArg(node, "getVideoModel");
+        Object model = invokeNoArgQuiet(node, "getVideoModel");
         if (looksLikeVideoModel(model)) {
             hookModelClass(model.getClass());
+            return model.getClass();
         }
-        for (Class<?> current = type; current != null && current != Object.class;
-                current = current.getSuperclass()) {
-            for (Field field : current.getDeclaredFields()) {
-                if (Modifier.isStatic(field.getModifiers())
-                        || field.getType().isPrimitive()) {
-                    continue;
+        for (Field field : instanceFields(type)) {
+            if (field.getType().isPrimitive()) {
+                continue;
+            }
+            try {
+                field.setAccessible(true);
+                Class<?> found = discoverModels(field.get(node), depth + 1, seen);
+                if (found != null) {
+                    return found;
                 }
-                try {
-                    field.setAccessible(true);
-                    discoverModels(field.get(node), depth + 1, seen);
-                } catch (ReflectiveOperationException | RuntimeException ignored) {
-                    // 对象图随版本变化，读不出来的字段直接跳过。
-                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // 对象图随版本变化，读不出来的字段直接跳过。
             }
         }
+        return null;
     }
 
     /** PlayItem／PreloaderItem 这类包装对象会包一层 VideoModel，逐个尝试拆出真正的模型。 */
@@ -792,24 +843,19 @@ final class QualityHooks {
         if (container == null) {
             return null;
         }
-        Object nested = invokeNoArg(container, "getVideoModel");
+        Object nested = invokeNoArgQuiet(container, "getVideoModel");
         if (looksLikeVideoModel(nested)) {
             return nested;
         }
-        for (Class<?> type = container.getClass(); type != null; type = type.getSuperclass()) {
-            for (Field field : type.getDeclaredFields()) {
-                if (Modifier.isStatic(field.getModifiers())) {
-                    continue;
+        for (Field field : instanceFields(container.getClass())) {
+            try {
+                field.setAccessible(true);
+                Object value = field.get(container);
+                if (looksLikeVideoModel(value)) {
+                    return value;
                 }
-                try {
-                    field.setAccessible(true);
-                    Object value = field.get(container);
-                    if (looksLikeVideoModel(value)) {
-                        return value;
-                    }
-                } catch (ReflectiveOperationException | RuntimeException ignored) {
-                    // 包装结构随版本变化，字段读不出来就跳过。
-                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // 包装结构随版本变化，字段读不出来就跳过。
             }
         }
         return null;
@@ -819,21 +865,22 @@ final class QualityHooks {
         return value != null && findNoArgMethod(value.getClass(), "getVideoInfoList") != null;
     }
 
-    private static void hookModelClass(Class<?> type) {
+    /** @return 本次新挂上的钩子数（已挂过/挂不了返回 0），安装期并入 hooked 汇总。 */
+    private static int hookModelClass(Class<?> type) {
         DouyinModule host = module;
         if (host == null) {
-            return;
+            return 0;
         }
         Class<?> videoInfoType;
         try {
             videoInfoType = Class.forName(VIDEO_INFO_CLASS, false, type.getClassLoader());
         } catch (ClassNotFoundException error) {
-            return;
+            return 0;
         }
 
         synchronized (HOOKED_MODEL_CLASSES) {
             if (!HOOKED_MODEL_CLASSES.add(type)) {
-                return;
+                return 0;
             }
         }
 
@@ -873,6 +920,7 @@ final class QualityHooks {
         Log.i(DouyinModule.TAG,
                 "quality model hooks installed: " + type.getName() + " (" + count + ")"
                         + " methods=[" + names + "]");
+        return count;
     }
 
     /** 模型档位查询的样本数：前几次把可用档位打出来，便于实机诊断。 */
@@ -1202,7 +1250,7 @@ final class QualityHooks {
             if (isNonVideoStream(variant)) {
                 continue;
             }
-            Object resolution = readField(variant, "mResolution");
+            Object resolution = readFieldQuiet(variant, "mResolution");
             if (resolution == null || distinct.contains(resolution)) {
                 continue;
             }
@@ -1239,7 +1287,7 @@ final class QualityHooks {
 
     /** 媒体类型：0=视频，1=音轨（DASH）。读不出时按 0（视频）处理。 */
     private static int mediaTypeOf(Object variant) {
-        Object value = readField(variant, "mMediaType");
+        Object value = readFieldQuiet(variant, "mMediaType");
         if (value instanceof Number number) {
             return number.intValue();
         }
@@ -1338,7 +1386,7 @@ final class QualityHooks {
                 return parsed;
             }
         }
-        Object resolution = readField(variant, "mResolution");
+        Object resolution = readFieldQuiet(variant, "mResolution");
         if (resolution != null) {
             int parsed = parseHeight(stringField(resolution, "resolution"));
             if (parsed > 0) {
@@ -1393,7 +1441,7 @@ final class QualityHooks {
             return;
         }
         for (String refField : new String[]{"videoRef", "vodVideoRef"}) {
-            Object ref = readField(model, refField);
+            Object ref = readFieldQuiet(model, refField);
             if (ref == null) {
                 continue;
             }
@@ -1411,7 +1459,23 @@ final class QualityHooks {
 
     // ------------------------------------------------------------------ 反射工具
 
+    /** 按类+名字缓存的方法查找，含负结果。 */
     private static Method findNoArgMethod(Class<?> type, String name) {
+        synchronized (METHOD_CACHE) {
+            Map<String, Method> byName = METHOD_CACHE.get(type);
+            if (byName != null && byName.containsKey(name)) {
+                return byName.get(name);
+            }
+        }
+        Method resolved = lookupNoArgMethod(type, name);
+        synchronized (METHOD_CACHE) {
+            METHOD_CACHE.computeIfAbsent(type, ignored -> new HashMap<>())
+                    .put(name, resolved);
+        }
+        return resolved;
+    }
+
+    private static Method lookupNoArgMethod(Class<?> type, String name) {
         for (Class<?> current = type; current != null; current = current.getSuperclass()) {
             for (Method method : current.getDeclaredMethods()) {
                 if (method.getName().equals(name) && method.getParameterCount() == 0) {
@@ -1426,12 +1490,85 @@ final class QualityHooks {
         }
     }
 
+    /** 按类+名字缓存的字段查找，含负结果。 */
+    private static Field findField(Class<?> type, String name) {
+        synchronized (FIELD_CACHE) {
+            Map<String, Field> byName = FIELD_CACHE.get(type);
+            if (byName != null && byName.containsKey(name)) {
+                return byName.get(name);
+            }
+        }
+        Field resolved = null;
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            for (Field field : current.getDeclaredFields()) {
+                if (field.getName().equals(name)) {
+                    resolved = field;
+                    break;
+                }
+            }
+            if (resolved != null) {
+                break;
+            }
+        }
+        synchronized (FIELD_CACHE) {
+            FIELD_CACHE.computeIfAbsent(type, ignored -> new HashMap<>())
+                    .put(name, resolved);
+        }
+        return resolved;
+    }
+
+    /** 实例字段清单（含父类、去 static）按类缓存，供对象图遍历用。 */
+    private static List<Field> instanceFields(Class<?> type) {
+        synchronized (INSTANCE_FIELDS_CACHE) {
+            List<Field> cached = INSTANCE_FIELDS_CACHE.get(type);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        List<Field> fields = new ArrayList<>();
+        for (Class<?> current = type; current != null && current != Object.class;
+                current = current.getSuperclass()) {
+            for (Field field : current.getDeclaredFields()) {
+                if (!Modifier.isStatic(field.getModifiers())) {
+                    fields.add(field);
+                }
+            }
+        }
+        List<Field> resolved = Collections.unmodifiableList(fields);
+        synchronized (INSTANCE_FIELDS_CACHE) {
+            INSTANCE_FIELDS_CACHE.put(type, resolved);
+        }
+        return resolved;
+    }
+
+    /**
+     * 大声版：方法缺失也记 W。只留给「本该存在」的调用（getVideoInfoList）——
+     * 回退链探测一律走 {@link #invokeNoArgQuiet}，否则每个候选名缺失都是一条
+     * 拼运行时类名的 W，既刷屏又耗 HookFailure 的键上限与 HookLog 配额。
+     */
     private static Object invokeNoArg(Object instance, String name) {
+        return invokeNoArg(instance, name, false);
+    }
+
+    /**
+     * 静默探测版：方法不存在返回 null 不记（回退链的常态）；存在但调用被拒
+     * 才记 ACCESS_DENIED，键固定为「QualityHooks.invoke#方法名」，不拼运行时类名。
+     */
+    private static Object invokeNoArgQuiet(Object instance, String name) {
+        return invokeNoArg(instance, name, true);
+    }
+
+    private static Object invokeNoArg(Object instance, String name, boolean quiet) {
+        if (instance == null) {
+            return null;
+        }
         Method method = findNoArgMethod(instance.getClass(), name);
         if (method == null) {
-            // 返回 null 会被上层当成「值就是 null」，方法缺失必须留痕。
-            HookFailure.record(HookFailure.METHOD_ABSENT,
-                    instance.getClass().getName() + "#" + name);
+            if (!quiet) {
+                // 返回 null 会被上层当成「值就是 null」，方法缺失必须留痕。
+                HookFailure.record(HookFailure.METHOD_ABSENT,
+                        instance.getClass().getName() + "#" + name);
+            }
             return null;
         }
         try {
@@ -1439,16 +1576,26 @@ final class QualityHooks {
             return method.invoke(instance);
         } catch (ReflectiveOperationException | RuntimeException error) {
             HookFailure.record(HookFailure.ACCESS_DENIED,
-                    instance.getClass().getName() + "#" + name, error);
+                    quiet ? "QualityHooks.invoke#" + name
+                            : instance.getClass().getName() + "#" + name,
+                    error);
             return null;
         }
     }
 
-    private static Object readField(Object instance, String name) {
+    /**
+     * 静默探测版字段读取：字段不存在返回 null 不记（回退链的常态）；存在但
+     * 读取被拒才记 ACCESS_DENIED 固定键。全部字段回退链（mMediaType／
+     * mVHeight*／mResolution*／mQuality*／mCodecType／mBitrate*／videoRef／
+     * Sim 诊断字段等）都走这里；Sim bitRate 的缺失由 pinSimModelOnce 用
+     * 固定键单独记，不靠这里。
+     */
+    private static Object readFieldQuiet(Object instance, String name) {
+        if (instance == null) {
+            return null;
+        }
         Field field = findField(instance.getClass(), name);
         if (field == null) {
-            HookFailure.record(HookFailure.FIELD_ABSENT,
-                    instance.getClass().getName() + "#" + name);
             return null;
         }
         try {
@@ -1456,29 +1603,18 @@ final class QualityHooks {
             return field.get(instance);
         } catch (ReflectiveOperationException | RuntimeException error) {
             HookFailure.record(HookFailure.ACCESS_DENIED,
-                    instance.getClass().getName() + "#" + name, error);
+                    "QualityHooks.read#" + name, error);
             return null;
         }
     }
 
-    private static Field findField(Class<?> type, String name) {
-        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
-            for (Field field : current.getDeclaredFields()) {
-                if (field.getName().equals(name)) {
-                    return field;
-                }
-            }
-        }
-        return null;
-    }
-
     private static Integer intField(Object instance, String name) {
-        Object value = readField(instance, name);
+        Object value = readFieldQuiet(instance, name);
         return value instanceof Integer number ? number : null;
     }
 
     private static String stringField(Object instance, String name) {
-        Object value = readField(instance, name);
+        Object value = readFieldQuiet(instance, name);
         return value instanceof String text ? text : null;
     }
 

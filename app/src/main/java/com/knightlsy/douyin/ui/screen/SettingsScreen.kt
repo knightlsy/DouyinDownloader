@@ -50,6 +50,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -274,6 +277,24 @@ fun SettingsScreen(
         val listener = Runnable { reloadModulePrefs() }
         XposedServiceBridge.addListener(listener)
         onDispose { XposedServiceBridge.removeListener(listener) }
+    }
+
+    // 入口健康状态回设置页刷新（审查 S6）：healthLines 以前只
+    // remember(bridgeConnected)，去抖音里触发入口再回来，
+    // 连接状态没变就不重读，显示的还是旧状态。回前台递增
+    // tick 强制重读（同时让日志条数等现读值跟着刷新）。
+    var resumeTick by remember { mutableStateOf(0) }
+    val lifecycleOwner = remember(context) {
+        generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<LifecycleOwner>()
+            .firstOrNull()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
 
     /* 远程偏好写入统一 commit + 失败回滚 + Toast。 */
@@ -1125,7 +1146,7 @@ fun SettingsScreen(
                 StaggerItem(6, moduleExpanded) {
                     Column {
                         RowDivider()
-                        val healthLines = remember(bridgeConnected) {
+                        val healthLines = remember(bridgeConnected, resumeTick) {
                             com.zz.douyin.HookHealth.summaryLines(context)
                         }
                         Column(
@@ -1317,7 +1338,7 @@ fun SettingsScreen(
             BgConfirmSheet(
                 title = "清除缓存",
                 message = "将清除约 ${cacheSizeBytes?.let { formatBytes(it) } ?: "—"} " +
-                    "临时缓存，不影响下载的文件和设置。",
+                    "临时缓存，不影响下载的文件和设置；未完成下载的断点续传文件会保留。",
                 confirmText = "清除",
                 danger = true,
                 onConfirm = {
@@ -1942,15 +1963,31 @@ private fun wallpaperDiagDisplay(diag: String): String? {
 private fun cacheDirs(context: android.content.Context): List<File> =
     listOfNotNull(context.cacheDir, context.externalCacheDir)
 
+/**
+ * 断点续传目录（审查 S4）：VideoRepository 的 dd-downloads /
+ * dd-audio / dd-images 里放 .part/.meta 断点文件，清缓存把它们
+ * 删了，暂停/失败的任务就没法续传，只能从头下。清缓存与
+ * 缓存大小统计都排除 dd-* 目录（显示的数字 = 真能清掉的量）。
+ */
+private fun isResumeDir(file: File): Boolean =
+    file.isDirectory && file.name.startsWith("dd-")
+
+/** 散落在缓存里的断点文件同样不删（.part/.meta）。 */
+private fun isResumeFile(file: File): Boolean =
+    file.isFile && (file.name.endsWith(".part") || file.name.endsWith(".meta"))
+
 private fun dirSize(file: File): Long {
-    if (!file.exists()) return 0L
+    if (!file.exists() || isResumeDir(file) || isResumeFile(file)) return 0L
     if (file.isFile) return file.length()
     return file.listFiles()?.sumOf { dirSize(it) } ?: 0L
 }
 
 private fun clearDirContents(dir: File) {
     dir.listFiles()?.forEach { child ->
+        if (isResumeDir(child) || isResumeFile(child)) return@forEach
         if (child.isDirectory) clearDirContents(child)
+        // 目录里还留着断点子目录时 delete 会失败，留着即可，
+        // 不能为了删空目录把断点一起带走
         child.delete()
     }
 }

@@ -183,7 +183,8 @@ public final class DouyinModule extends XposedModule {
         com.zz.douyin.HookHealth.record("分享面板下载入口",
                 ShareFunctionEntry.isInstalled(), ShareFunctionEntry.installFailure());
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
-        HookLog.i(TAG, "全部 hook 装载流程结束");
+        // 安装汇总是一次性关键行：wMust 保底，不被启动期日志洪流限流丢掉。
+        HookLog.wMust(TAG, "全部 hook 装载流程结束");
         com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
     }
 
@@ -195,6 +196,8 @@ public final class DouyinModule extends XposedModule {
                         ? null : FeedLongPressPanelEntry.installFailure();
             case "comment media download":
                 return CommentHook.isAvailable() ? null : CommentHook.unavailableReason();
+            case "video quality guard":
+                return QualityHooks.isInstalled() ? null : QualityHooks.installFailure();
             default:
                 return null;
         }
@@ -230,7 +233,7 @@ public final class DouyinModule extends XposedModule {
             String failure = subsystemFailure(name);
             if (failure != null) {
                 log(Log.WARN, TAG, "hook subsystem degraded: " + name + " - " + failure);
-                HookLog.w(TAG, "子系统装载失败: " + display + " ← " + failure);
+                HookLog.wMust(TAG, "子系统装载失败: " + display + " ← " + failure);
                 com.zz.douyin.HookHealth.record(display, false, failure);
                 return;
             }
@@ -246,7 +249,8 @@ public final class DouyinModule extends XposedModule {
              * 所以「续火花没生效」这件事以前从 App 侧看永远是空白 ——
              * 连「哪个子系统失败、失败在哪一行」都拿不到。
              */
-            HookLog.e(TAG, "子系统装载失败: " + name, error);
+            // wMust 保底送达（一次性关键行）；异常详情拼进消息，logcat 里有完整栈。
+            HookLog.wMust(TAG, "子系统装载失败: " + name + " ← " + error);
         }
     }
 

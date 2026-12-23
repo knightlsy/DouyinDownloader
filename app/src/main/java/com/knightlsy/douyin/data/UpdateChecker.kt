@@ -12,8 +12,6 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -260,15 +258,52 @@ class UpdateChecker(private val context: Context) {
             registry.cancelAll()
         }
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
-        // 有新版的结果里取版本最高；都没有新版时取版本最高的有效结果（已是最新）
-        val winner = collected.maxWithOrNull { a, b ->
-            val byUpdate = a.hasUpdate.compareTo(b.hasUpdate)
-            if (byUpdate != 0) byUpdate
-            else ReleaseNotes.compareVersions(a.version, b.version)
+        // 胜者必须可下载：有新版但 downloadUrl 为空/非 http 的结果不能赢，
+        // 否则弹窗点下去无包可下；同版本时校验元数据（sha256/size）全的优先，
+        // 胜者缺元数据时从同版本其它线路的结果里补。
+        val downloadable = collected.filter { it.hasUpdate && it.downloadUrl.isDownloadableUrl() }
+        val winner = downloadable.maxWithOrNull { a, b ->
+            val byVersion = ReleaseNotes.compareVersions(a.version, b.version)
+            if (byVersion != 0) byVersion
+            else a.metadataScore().compareTo(b.metadataScore())
+        }?.let { best ->
+            val sameVersion = collected.filter {
+                ReleaseNotes.compareVersions(it.version, best.version) == 0
+            }
+            best.copy(
+                sha256 = best.sha256.ifBlank {
+                    sameVersion.firstOrNull { it.sha256.isNotBlank() }?.sha256 ?: ""
+                },
+                size = if (best.size > 0L) best.size
+                else sameVersion.firstOrNull { it.size > 0L }?.size ?: 0L,
+                releaseNotes = best.releaseNotes.ifBlank {
+                    sameVersion.firstOrNull { it.releaseNotes.isNotBlank() }
+                        ?.releaseNotes ?: ""
+                },
+            )
         }
-        winner?.copy(checkElapsedMs = elapsedMs)
-            ?.also { Log.d(TAG, "Update check adopted: ${it.sourceLine} v${it.version} ${elapsedMs}ms") }
-            ?: UpdateResult(hasUpdate = false, checkFailed = true, checkElapsedMs = elapsedMs)
+        when {
+            winner != null -> winner.copy(checkElapsedMs = elapsedMs)
+                .also { Log.d(TAG, "Update check adopted: ${it.sourceLine} v${it.version} ${elapsedMs}ms") }
+            // 已知有新版但所有线路都给不出可下载地址：报检查失败（可重试），
+            // 绝不能误报「已是最新」把真新版判没。
+            collected.any { it.undownloadable } -> UpdateResult(
+                hasUpdate = false,
+                version = collected.filter { it.undownloadable }
+                    .maxWithOrNull { a, b ->
+                        ReleaseNotes.compareVersions(a.version, b.version)
+                    }?.version ?: "",
+                checkFailed = true,
+                undownloadable = true,
+                checkElapsedMs = elapsedMs,
+            ).also { Log.w(TAG, "Update v${it.version} known but no downloadable URL") }
+            collected.isNotEmpty() -> collected.maxWithOrNull { a, b ->
+                ReleaseNotes.compareVersions(a.version, b.version)
+            }!!.copy(checkElapsedMs = elapsedMs)
+            else -> UpdateResult(
+                hasUpdate = false, checkFailed = true, checkElapsedMs = elapsedMs
+            )
+        }
     }
 
     /**
@@ -354,15 +389,20 @@ class UpdateChecker(private val context: Context) {
                 // 数值比较，不用 !=：
                 // 服务器若因缓存/回滚返回了更旧的版本号，!="" 会把它当成
                 // 「有新版本」，用户点下去反而装回旧版。
-                val hasNewer = apiResponse.hasUpdate &&
+                val newer = apiResponse.hasUpdate &&
                     compareVersions(apiResponse.version ?: "", currentVersion) > 0
+                val url = apiResponse.downloadUrl ?: ""
+                // 有新版但没给可下载地址：hasUpdate 不能为 true（弹窗无包可下），
+                // 用 undownloadable 标记，竞速定案时报检查失败而非已是最新。
+                val hasNewer = newer && url.isDownloadableUrl()
 
                 CheckOutcome.Valid(
                     UpdateResult(
                         hasUpdate = hasNewer,
+                        undownloadable = newer && !url.isDownloadableUrl(),
                         version = apiResponse.version ?: "",
                         // 不在检查阶段探测下载线路：点「立即更新」时再竞速选线
-                        downloadUrl = apiResponse.downloadUrl ?: "",
+                        downloadUrl = url,
                         // 这条路只有最新一版的内容，过一遍 markdown 清理，
                         // 和 GitHub 那条路显示出来的格式保持同一套
                         releaseNotes = ReleaseNotes.toPlainText(apiResponse.releaseNotes ?: ""),
@@ -380,10 +420,13 @@ class UpdateChecker(private val context: Context) {
 
     /** GitHub 列表结果转 UpdateResult。已是最新也返回有效结果（竞速先到先采纳）。 */
     private fun githubResult(info: GithubReleaseInfo, currentVersion: String): UpdateResult {
-        val hasNewer = info.downloadUrl.isNotBlank() &&
-            ReleaseNotes.compareVersions(info.latestVersion, currentVersion) > 0
+        val newer = ReleaseNotes.compareVersions(info.latestVersion, currentVersion) > 0
+        // 最新版没有 apk 资源/地址不可下载时同样标记 undownloadable，
+        // 不能因为 hasUpdate=false 就被当成「已是最新」。
+        val hasNewer = newer && info.downloadUrl.isDownloadableUrl()
         return UpdateResult(
             hasUpdate = hasNewer,
+            undownloadable = newer && !info.downloadUrl.isDownloadableUrl(),
             version = info.latestVersion,
             downloadUrl = info.downloadUrl,
             releaseNotes = info.notes.text,
@@ -490,12 +533,8 @@ class UpdateChecker(private val context: Context) {
             Log.w(TAG, "All endpoints excluded, falling back to original URL")
             return@coroutineScope DownloadEndpoint("原始地址", downloadUrl, -1L, false)
         }
-        if (candidates.size == 1) {
-            val one = candidates.first()
-            val kbps = withContext(Dispatchers.IO) { probeSpeed(one.url) }
-            return@coroutineScope DownloadEndpoint(one.name, one.url, kbps ?: -1L, one.isMirror)
-        }
-
+        // 单候选也走下面的竞速通道：probeSpeed 是阻塞 execute()，
+        // 只有登记进 registry 才能在协程取消时靠 call.cancel() 真断开。
         val registry = CallRegistry()
         val channel = Channel<DownloadEndpoint?>(Channel.UNLIMITED)
         val jobs = candidates.map { cand ->
@@ -527,8 +566,15 @@ class UpdateChecker(private val context: Context) {
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
         winner?.copy(elapsedMs = elapsedMs)
             ?.also { Log.d(TAG, "Download line adopted: ${it.name} ${it.speedKbps}KB/s ${elapsedMs}ms") }
-            ?: DownloadEndpoint("原始地址", downloadUrl, -1L, false).also {
-                Log.w(TAG, "No endpoint answered within ${PROBE_BUDGET_MS}ms, using original URL")
+            // 只剩一条候选且没测通：仍用它（原始地址可能正是已被排除的坏线）；
+            // 多候选全没测通才回退原始地址，不阻断用户。
+            ?: if (candidates.size == 1) {
+                val one = candidates.first()
+                DownloadEndpoint(one.name, one.url, -1L, one.isMirror, elapsedMs)
+            } else {
+                DownloadEndpoint("原始地址", downloadUrl, -1L, false).also {
+                    Log.w(TAG, "No endpoint answered within ${PROBE_BUDGET_MS}ms, using original URL")
+                }
             }
     }
 
@@ -536,7 +582,7 @@ class UpdateChecker(private val context: Context) {
      * 一条下载线路的测速结果，给更新页「下载线路」行显示与手动选线用。
      *
      * [latencyMs] / [speedKbps] 为 null = 这条线没测通（或本会话已失败被排除）。
-     * 名字是给用户看的「线路一/二/三」，[detail] 是它背后的实际通道。
+     * 名字是给用户看的「线路一/二/三/四」，[detail] 是它背后的实际通道。
      */
     data class LineProbe(
         val name: String,
@@ -549,50 +595,74 @@ class UpdateChecker(private val context: Context) {
     }
 
     /**
-     * 更新页展示的三条线路（自动竞速仍走 [resolveFastest] 的全部候选，不受这里影响）。
-     * 顺序固定：线路一自建代理、线路二 GitHub 直连、线路三公共镜像。
+     * 更新页展示的线路 = 自动竞速 [resolveFastest] 的全部候选，同一集合。
+     * 以前展示只取三条、竞速有四条（ghproxy.net 只竞速不展示），自动选线
+     * 可能选到界面上不存在的线路，用户也手动选不了它。现在四条全展示：
+     * 线路一自建代理、线路二 GitHub 直连、线路三 gh-proxy.com、
+     * 线路四 ghproxy.net（慢但作兜底，测速结果会如实显示）。
      */
     private fun displayCandidates(downloadUrl: String): List<Candidate> {
         val all = buildCandidates(extractGithubUrl(downloadUrl), downloadUrl)
         if (all.size <= 1) return all
-        val selfHosted = all.firstOrNull { it.name == SELF_HOSTED_NAME }
-        val direct = all.firstOrNull { !it.isMirror }
-        val mirror = all.firstOrNull { it.isMirror && it.name != SELF_HOSTED_NAME }
-        return listOfNotNull(selfHosted, direct, mirror)
+        val selfHosted = all.filter { it.name == SELF_HOSTED_NAME }
+        val direct = all.filter { !it.isMirror }
+        val mirrors = all.filter { it.isMirror && it.name != SELF_HOSTED_NAME }
+        return selfHosted + direct + mirrors
     }
 
-    /** 线路序号名：线路一/二/三。界面与下载中提示共用同一套叫法。 */
+    /** 线路序号名：线路一/二/三/四。界面与下载中提示共用同一套叫法。 */
     fun lineDisplayName(downloadUrl: String, endpointName: String): String {
         val idx = displayCandidates(downloadUrl).indexOfFirst { it.name == endpointName }
         return when (idx) {
             0 -> "线路一"
             1 -> "线路二"
             2 -> "线路三"
+            3 -> "线路四"
             else -> endpointName
         }
     }
 
     /**
-     * 并发测速三条展示线路，全部测完（或各自超时）才返回，顺序与展示一致。
-     * 复用选线竞速同一套 [probeSpeed] 样本探测；已失败被排除的线路不真测，
-     * 直接报不可用，免得用户手动又选回坏线。
+     * 并发测速全部展示线路（与自动竞速同一候选集），全部测完才返回，
+     * 顺序与展示一致。复用选线竞速同一套 [probeSpeed] 样本探测；
+     * 已失败被排除的线路不真测，直接报不可用，免得用户手动又选回坏线。
+     *
+     * 取消必须真断开底层 OkHttp call：probeSpeedTimed 是阻塞 execute()，
+     * 协程取消打不断它。沿用竞速的 channel 收集模式——收集端被取消时
+     * receive 抛 CancellationException，finally 里 registry.cancelAll()
+     * 把在途 call 全部断开，子任务随即抛错退出，不挂到 callTimeout。
      */
     suspend fun probeLines(
         downloadUrl: String,
         exclude: Set<String> = emptySet(),
     ): List<LineProbe> = coroutineScope {
-        val names = listOf("线路一", "线路二", "线路三")
-        displayCandidates(downloadUrl).mapIndexed { i, cand ->
-            async(Dispatchers.IO) {
+        val names = listOf("线路一", "线路二", "线路三", "线路四")
+        val candidates = displayCandidates(downloadUrl)
+        val registry = CallRegistry()
+        val channel = Channel<Pair<Int, LineProbe>>(Channel.UNLIMITED)
+        val jobs = candidates.mapIndexed { i, cand ->
+            launch(Dispatchers.IO) {
                 val name = names.getOrElse(i) { cand.name }
-                if (cand.url in exclude) {
+                val probe = if (cand.url in exclude) {
                     LineProbe(name, cand.name, cand.url, null, null)
                 } else {
-                    val timed = probeSpeedTimed(cand.url)
+                    val timed = probeSpeedTimed(cand.url, registry)
                     LineProbe(name, cand.name, cand.url, timed?.second, timed?.first)
                 }
+                channel.trySend(i to probe)
             }
-        }.awaitAll()
+        }
+        try {
+            val results = arrayOfNulls<LineProbe>(candidates.size)
+            repeat(candidates.size) {
+                val (i, probe) = channel.receive()
+                results[i] = probe
+            }
+            results.filterNotNull()
+        } finally {
+            jobs.forEach { it.cancel() }
+            registry.cancelAll()
+        }
     }
 
     /** 从代理地址里还原出 GitHub 直链；不是代理地址就原样返回。 */
@@ -651,13 +721,35 @@ class UpdateChecker(private val context: Context) {
                 .build()
             val t0 = System.nanoTime()
             newCall(probeClient, req, registry).execute().use { resp ->
-                if (resp.code != 206 && resp.code !in 200..299 && resp.code !in 300..399) {
+                // 只认 200/206：OkHttp 默认跟随重定向，最终还停在 3xx
+                // 说明没拿到文件本体，不能算这条线可用。
+                if (resp.code != 200 && resp.code != 206) {
                     Log.d(TAG, "probe fail ${resp.code}: ${url.take(60)}")
+                    return null
+                }
+                // 验内容不只验状态码：镜像劫持/失效最常见的形态是
+                // 200 + HTML 错误页，字节数不少、速度还快，不验内容就会
+                // 被选成「最快线路」，整包下完才在校验阶段被丢弃。
+                val contentType = resp.header("Content-Type")?.lowercase() ?: ""
+                if (contentType.startsWith("text/html") ||
+                    contentType.startsWith("application/json")
+                ) {
+                    Log.d(TAG, "probe reject content-type $contentType: ${url.take(60)}")
+                    return null
+                }
+                // 206 必须是从 0 开始的区间，否则样本头不是文件头，
+                // 下面的魔数校验无从谈起。
+                val contentRange = resp.header("Content-Range")
+                if (resp.code == 206 && contentRange != null &&
+                    !contentRange.startsWith("bytes 0-")
+                ) {
+                    Log.d(TAG, "probe reject range $contentRange: ${url.take(60)}")
                     return null
                 }
                 // 只读最多 128KB。有些镜像不认 Range（回 200 + 整个文件），
                 // 这时候 body.bytes() 会把 10MB 全读进内存，既费流量又拖慢测速 ——
                 // 所以这里手动截断，读够样本就断开。
+                var headPk = false
                 val bytes = resp.body?.byteStream()?.use { ins ->
                     val buf = ByteArray(131_072)
                     var total = 0
@@ -666,8 +758,17 @@ class UpdateChecker(private val context: Context) {
                         if (n < 0) break
                         total += n
                     }
+                    // APK 是 ZIP，文件头必须是 PK\x03\x04。HTML/JSON
+                    // 错误页过不了这一关（与 ApkUpdater.looksLikeApk 同口径）。
+                    headPk = total >= 4 &&
+                        buf[0] == 0x50.toByte() && buf[1] == 0x4B.toByte() &&
+                        buf[2] == 0x03.toByte() && buf[3] == 0x04.toByte()
                     total.toLong()
                 } ?: 0L
+                if (!headPk) {
+                    Log.d(TAG, "probe reject non-APK head: ${url.take(60)}")
+                    return null
+                }
                 // 计时必须在样本读完之后再取：t0 到这里包含握手 + 首包 + 128KB 传输，
                 // 才是注释里说的「真实传输速度」。旧版在读 body 前就取了 ms，
                 // 测的其实还是首字节延迟，「握手快、限速狠」的镜像照样会被误选。
@@ -689,6 +790,14 @@ class UpdateChecker(private val context: Context) {
      */
     private fun compareVersions(latest: String, current: String): Int =
         ReleaseNotes.compareVersions(latest, current)
+
+    /** 可下载地址：非空且是 http(s) 直链。相对路径/空串都下不了。 */
+    private fun String.isDownloadableUrl(): Boolean =
+        startsWith("https://") || startsWith("http://")
+
+    /** 校验元数据完整度：sha256 权重最高，其次 size。竞速同版本时比这个。 */
+    private fun UpdateResult.metadataScore(): Int =
+        (if (sha256.isNotBlank()) 2 else 0) + (if (size > 0L) 1 else 0)
 
 }
 
@@ -714,6 +823,12 @@ data class UpdateResult(
     val packagedAt: String = "",
     /** 三条线路全失败/超时。区别于「已是最新」，界面不能把失败显示成最新。 */
     val checkFailed: Boolean = false,
+    /**
+     * 已知有新版本，但所有线路都给不出可下载地址（无 apk 资源/地址为空）。
+     * 与 [checkFailed] 同时为 true：界面报「发现新版本但下载地址暂不可用，
+     * 请稍后重新检查」，不误报已是最新，也不弹无包可下的强制更新页。
+     */
+    val undownloadable: Boolean = false,
     /** 竞速总耗时（毫秒），界面显示采纳线路时带上。 */
     val checkElapsedMs: Long = 0L,
     /**

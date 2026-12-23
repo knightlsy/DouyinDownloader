@@ -166,12 +166,24 @@ final class CommentItemEntry {
 
     /** 最近一次成功注入的时刻（uptimeMillis）：悬浮按钮据此判断双入口是否重复。 */
     private static volatile long lastInjectedAt;
+    /** 最近一次成功注入的评论 id（采不到为空串）：双入口判定先认身份、再看时间窗。 */
+    private static volatile String lastInjectedCommentId = "";
     /** 已经 hook 过的方法：同一个方法重复 hook 会静默失效，必须记住。 */
     private static final Set<Method> HOOKED = new HashSet<>();
     /** 每个被宿主调用的方法只记一次，避免刷屏。 */
     private static final Set<String> LOGGED_METHODS = new HashSet<>();
-    /** 这个 PanelModel 实例已经处理过了：LIZ 每加一项都会进来一次。 */
-    private static final Map<Object, Boolean> PROCESSED =
+    /**
+     * 已注入记账（E2）：key 是 PanelModel 实例，value 是<b>为哪条评论</b>注入的。
+     *
+     * <p>旧实现只记 PanelModel 身份：宿主复用同一个 PanelModel 打开另一条
+     * 评论的面板时，新评论被误判「已处理」直接跳过，入口凭空消失。
+     * 反过来只记评论身份也不行：同一条评论的面板关掉重开时宿主多半造新
+     * PanelModel、评论对象却还是列表里那一个，只认评论会把重开也跳过。
+     * 所以记 (panel, 评论) 对：同 panel 换评论 → 重新注入；新 panel
+     * 同评论 → 重新注入；同 panel 同评论重复注册 → 跳过防双入口。
+     * value 用弱引用，不给宿主评论对象续命。
+     */
+    private static final Map<Object, WeakReference<Object>> PROCESSED =
             Collections.synchronizedMap(new WeakHashMap<>());
     /** 正在收集候选、还没注入的 panel：key 是 PanelModel 实例（弱引用，不泄漏）。 */
     private static final Map<Object, Pending> PENDING =
@@ -209,9 +221,11 @@ final class CommentItemEntry {
         }
     }
 
-    /** 一个还没注入的 panel：候选池 + 是否已经排期。 */
+    /** 一个还没注入的 panel：候选池 + 这批候选属于哪条评论 + 是否已经排期。 */
     private static final class Pending {
         final List<Candidate> candidates = new ArrayList<>();
+        /** 这批候选的评论对象（首个能解析出评论的候选定身份）；解析不到为 null。 */
+        Object comment;
         boolean scheduled;
     }
 
@@ -308,7 +322,9 @@ final class CommentItemEntry {
      * 先把这一批全记进 {@link #PENDING}，等宿主注册完再挑一个图标本来就搭的模板。
      */
     private static void onHostAddItem(Object panel, Object key, Object item) {
-        if (!ImmersiveUi.isModuleEnabled()) {
+        // 总开关现读（S3）：缓存标志的跨进程变更通知可能丢，
+        // 关了开关就不再往新面板里注入（已注入的靠点击检查拦截）
+        if (!CommentHook.masterEnabledNow()) {
             return;
         }
         if (!CommentHook.commentDownloadEnabled()) {
@@ -320,21 +336,44 @@ final class CommentItemEntry {
                     + "：不在主线程，本次不注入（避免和宿主并发）");
             return;
         }
-        if (Boolean.TRUE.equals(PROCESSED.get(panel))) {
+        // 先认评论身份再决定跳不跳（E2）：同 panel 已为这条评论注入过才跳过，
+        // 宿主复用 PanelModel 打开另一条评论时不能误杀。
+        Object comment = null;
+        try {
+            comment = resolveComment(item);
+        } catch (Throwable ignored) {
+            // 解析不到评论就按未知身份收集，注入时再从候选里解析
+        }
+        if (comment != null && alreadyInjected(panel, comment)) {
             return;
         }
 
+        Pending current = null;
         boolean schedule = false;
         try {
             synchronized (PENDING) {
                 Pending pending = PENDING.get(panel);
+                if (pending != null && pending.comment != null && comment != null
+                        && pending.comment != comment) {
+                    // panel 已被宿主复用到另一条评论，上一批候选还没注入：
+                    // 直接丢弃而不是补注入 —— 补注入的入口 params 指向旧评论，
+                    // 在新面板里点下去会下错评论的媒体。旧排期回调靠
+                    // Pending 实例身份识别，不会误注入新一批（见 onScheduled）。
+                    HostMenuInjector.log("评论面板复用到新评论，丢弃上一批未注入候选（"
+                            + pending.candidates.size() + " 项）");
+                    pending = null;
+                }
                 if (pending == null) {
                     pending = new Pending();
                     PENDING.put(panel, pending);
                 }
+                if (pending.comment == null) {
+                    pending.comment = comment;
+                }
                 if (pending.candidates.size() < MAX_CANDIDATES) {
                     pending.candidates.add(new Candidate(key, item, hostTitle(item)));
                 }
+                current = pending;
                 if (!pending.scheduled) {
                     pending.scheduled = true;
                     schedule = true;
@@ -342,12 +381,20 @@ final class CommentItemEntry {
             }
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板候选收集异常，退回立刻注入 ← " + error);
-            injectNow(panel, "候选收集失败");
+            if (current != null) {
+                injectNow(panel, current, "候选收集失败");
+            }
             return;
         }
         if (schedule) {
-            scheduleInject(panel);
+            scheduleInject(panel, current);
         }
+    }
+
+    /** 这个 panel 是否已经为这条评论注入过（(panel, 评论) 对记账，见 PROCESSED）。 */
+    private static boolean alreadyInjected(Object panel, Object comment) {
+        WeakReference<Object> done = PROCESSED.get(panel);
+        return done != null && done.get() == comment;
     }
 
     /**
@@ -363,32 +410,41 @@ final class CommentItemEntry {
      * <p>只排一次，不反复等：万一宿主把这一批拆成多条消息注册，我们这一轮拿到的候选
      * 池不完整，也照样注入（挑不到就退回第一项 = 现在的行为），绝不因为等而错过渲染。
      */
-    private static void scheduleInject(Object panel) {
+    private static void scheduleInject(Object panel, Pending pending) {
         Handler handler = mainHandler;
         if (handler == null) {
             // 拿不到 Handler：退回旧行为，立刻用第一个项当模板（图标照旧，但不会更差）
-            injectNow(panel, "没有主线程 Handler");
+            injectNow(panel, pending, "没有主线程 Handler");
             return;
         }
         try {
-            handler.postAtFrontOfQueue(() -> onScheduled(panel));
+            handler.postAtFrontOfQueue(() -> onScheduled(panel, pending));
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板注入排期失败，退回立刻注入 ← " + error);
-            injectNow(panel, "排期失败");
+            injectNow(panel, pending, "排期失败");
         }
     }
 
-    private static void onScheduled(Object panel) {
+    private static void onScheduled(Object panel, Pending pending) {
         try {
-            if (Boolean.TRUE.equals(PROCESSED.get(panel))) {
-                PENDING.remove(panel);
+            synchronized (PENDING) {
+                if (PENDING.get(panel) != pending) {
+                    // 这一批已被 panel 复用丢弃/替换：旧排期不能拿新一批
+                    // 候选提前注入（候选还没收全，模板挑选会退化）
+                    return;
+                }
+            }
+            if (pending.comment != null && alreadyInjected(panel, pending.comment)) {
+                synchronized (PENDING) {
+                    PENDING.remove(panel, pending);
+                }
                 return;
             }
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板排期回调异常 ← " + error);
             return;
         }
-        injectNow(panel, null);
+        injectNow(panel, pending, null);
     }
 
     /**
@@ -396,11 +452,12 @@ final class CommentItemEntry {
      *
      * @param deferNote 非 null 表示没能排期、退回「立刻注入」，只用于诊断
      */
-    private static void injectNow(Object panel, String deferNote) {
-        Pending pending;
+    private static void injectNow(Object panel, Pending pending, String deferNote) {
         try {
             synchronized (PENDING) {
-                pending = PENDING.remove(panel);
+                // 只摘自己这一批：panel 已复用到新评论时 PENDING 里是新一批，
+                // 不能顺手摘掉（新一批的排期回调还要靠它认身份）
+                PENDING.remove(panel, pending);
             }
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板候选池读取异常 ← " + error);
@@ -432,7 +489,11 @@ final class CommentItemEntry {
         Object comment;
         CommentHook.Media media;
         try {
-            comment = resolveComment(chosen.item);
+            // 身份以收集期认定的为准（E2）；没认到再从模板现解析
+            comment = pending.comment;
+            if (comment == null) {
+                comment = resolveComment(chosen.item);
+            }
             if (comment == null) {
                 comment = resolveComment(fallback.item);
             }
@@ -451,8 +512,6 @@ final class CommentItemEntry {
             return;
         }
 
-        PROCESSED.put(panel, Boolean.TRUE);
-
         int added = 0;
         if (media.hasImages() && injectWithFallback(
                 panel, chosen, fallback, true, media.imageCandidates.size())) {
@@ -462,7 +521,14 @@ final class CommentItemEntry {
             added++;
         }
         if (added > 0) {
+            // 注入真的成功了才记账（E2）：旧实现注入前就标记，一次克隆/注册
+            // 失败这个 panel 就永远没入口了。全部失败（added==0）不标记，
+            // 宿主后续再注册项/重开面板时还能重试；部分成功（图片进了、
+            // 语音没进）照样标记 —— 重试会把已进的那项再注入一份成双入口，
+            // 比少一个语音入口更糟，失败原因已在日志里。
+            PROCESSED.put(panel, new WeakReference<>(comment));
             lastInjectedAt = SystemClock.uptimeMillis();
+            lastInjectedCommentId = media.commentId == null ? "" : media.commentId;
         }
         HostMenuInjector.log("评论面板注入" + (added > 0 ? "成功" : "失败")
                 + "：模板=" + chosen.item.getClass().getName()
@@ -990,6 +1056,16 @@ final class CommentItemEntry {
         }
         Object params = paramsOf(self);
         try {
+            // S3 运行时急停：入口注入后撤不回来，点击时现读总开关。
+            // 放在探测之前，关着就直接提示，不先弹「没有可下载」误导用户；
+            // startDownload 里还有同一道检查兜底（拿不到 Activity 时）。
+            Activity early = activityOf(params);
+            if (early == null) {
+                early = ImmersiveUi.currentActivity();
+            }
+            if (early != null && CommentHook.masterSwitchBlocks(early)) {
+                return;
+            }
             Object comment = params == null ? null : fieldOfType(params, commentClass);
             CommentHook.Media media = null;
             if (comment != null) {
@@ -1171,16 +1247,30 @@ final class CommentItemEntry {
     }
 
     /**
-     * 注入入口在 {@code sinceUptimeMs} 之后是否成功注入过。
+     * 本次长按的这条评论，注入入口是否已经成功注入过。
      *
      * <p>悬浮按钮用（审查条目 36 双入口）：本次长按的面板里已经有注入项时
      * 不再显示悬浮圆按钮；注入没挂上/没成功时悬浮按钮照常兜底。
-     * 留 300ms 余量：主线程卡顿时宿主注册面板可能略早于我们的长按抓取时刻；
-     * 余量再大就会误认上一个面板的注入、把兜底按钮也抑制掉。
+     *
+     * <p>E2 收紧：旧实现只看时间窗（抓取时刻往前 300ms），上一条评论的
+     * 面板刚注入完、用户立刻长按另一条评论且这次注入失败时，悬浮按钮被
+     * 上一个面板的注入误抑制，两个入口全没。现在先认评论 id 身份，
+     * id 对上才看时间；id 采不到时退回纯时间窗，但余量从 300ms 收紧到
+     * 100ms —— 我们的长按阈值（450ms）本就早于宿主（~500ms），注入
+     * 正常发生在抓取时刻之后，往前余量只为兜主线程卡顿下两个定时器
+     * 的先后抖动，100ms 足够，窗口越小误抑制概率越低。代价：极端卡顿
+     * 下注入早于抓取 100ms 以上会双入口并存（悬浮按钮 + 面板项），
+     * 只是多一个入口，比误抑制丢全部入口轻。
      */
-    static boolean injectedSince(long sinceUptimeMs) {
+    static boolean injectedFor(String commentId, long sinceUptimeMs) {
         long at = lastInjectedAt;
-        return at != 0 && at >= sinceUptimeMs - 300L;
+        if (at == 0 || at < sinceUptimeMs - 100L) {
+            return false;
+        }
+        if (commentId != null && !commentId.isEmpty()) {
+            return commentId.equals(lastInjectedCommentId);
+        }
+        return true;
     }
 
     private static Entry entryOf(Object candidate) {

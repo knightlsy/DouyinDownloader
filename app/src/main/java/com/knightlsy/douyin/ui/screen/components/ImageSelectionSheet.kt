@@ -232,13 +232,16 @@ fun ImageSelectionSheet(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        // 返回键也走 dismissAnimated 退场（以前直调 onDismiss 硬切消失，
+        // 与遮罩/取消的反向 materialize 不一致）。点外关闭由全屏遮罩
+        // pressable 接管，故 dismissOnClickOutside 关掉防双路关闭。
+        onDismissRequest = { dismissAnimated() },
         properties = DialogProperties(
             // 关掉默认的窄宽度，否则底部面板只有屏幕中间一小块
             usePlatformDefaultWidth = false,
             // 全屏到边，面板内部 navigationBarsPadding/displayCutoutPadding 自行避让
             decorFitsSystemWindows = false,
-            dismissOnClickOutside = true,
+            dismissOnClickOutside = false,
         ),
     ) {
         BoxWithConstraints(

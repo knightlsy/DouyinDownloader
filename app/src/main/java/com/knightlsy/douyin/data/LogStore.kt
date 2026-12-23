@@ -80,6 +80,7 @@ object LogStore {
 
     private const val PREFS = "log_store_prefs"
     private const val KEY_ENABLED = "log_enabled"
+    private const val KEY_DETAIL_ENABLED = "log_detail_enabled"
 
     private const val DIR = "logs"
     private const val FILE = "app.log"
@@ -134,6 +135,30 @@ object LogStore {
     var enabled: Boolean = false
         private set
 
+    /**
+     * 详细日志开关（审查 S1：以前日志页这个开关只过滤列表显示，
+     * 关了照样记录，名实不符）。关 = 不记录 DEBUG 与 HOOK 来源的
+     * 详细条目；WARN/ERROR 恒记（与总开关同一原则，出问题时不能
+     * 因为关了详细就连错误都没了）。默认开 = 改动前行为。
+     * hook 侧仍会发广播过来，App 侧在这里丢弃不落盘。
+     */
+    @Volatile
+    var detailEnabled: Boolean = true
+        private set
+
+    /**
+     * 清空代次（审查 L3）：clear() 在调用线程同步递增并清内存，
+     * 删盘排队到 io 线程。启动加载（io 线程）合并回内存前核对
+     * 代次，期间清过就丢弃读到的旧条目，不让已清空的日志复活；
+     * dump 读盘前同样核对（见 [diskStale]）。
+     */
+    @Volatile
+    private var generation: Long = 0L
+
+    /** 盘上还是清空前的内容（删除任务还没在 io 队列里跑到）。 */
+    @Volatile
+    private var diskStale: Boolean = false
+
     /** 在 Application.onCreate 里调用一次，之后 log() 才真正落日志。 */
     fun init(context: Context) {
         if (prefs != null) return
@@ -144,6 +169,7 @@ object LogStore {
         // 先读本地开关再同步。旧写法先把默认值 false 写出去、再读真值，
         // 每次冷启动都把 hook 侧开关冲成关（审查条目 11）。
         enabled = p.getBoolean(KEY_ENABLED, false)
+        detailEnabled = p.getBoolean(KEY_DETAIL_ENABLED, true)
         syncToRemote()
         val d = File(app.filesDir, DIR)
         if (!d.isDirectory() && !d.mkdirs()) {
@@ -151,7 +177,8 @@ object LogStore {
             return
         }
         dir = d
-        submit { loadFromDisk() }
+        val gen = generation
+        submit { loadFromDisk(gen) }
     }
 
     fun setEnabled(value: Boolean) {
@@ -178,6 +205,34 @@ object LogStore {
     }
 
     fun isEnabled(): Boolean = enabled
+
+    fun isDetailEnabled(): Boolean = detailEnabled
+
+    /** 详细日志真开关（见 [detailEnabled]）。只影响之后的记录，不清已有。 */
+    fun setDetailEnabled(value: Boolean) {
+        if (detailEnabled == value) return
+        detailEnabled = value
+        prefs?.edit()?.putBoolean(KEY_DETAIL_ENABLED, value)?.apply()
+        // 这条本身是 INFO/APP，关详细时也过得了门，用户能看出分界点
+        log(
+            "log",
+            if (value) "详细日志已开启（记录调试与抖音进程日志）"
+            else "详细日志已关闭（不再记录调试与抖音进程日志，警告/错误仍记录）",
+        )
+    }
+
+    /**
+     * 记录门：WARN/ERROR 恒记；总开关关时丢 D/I；
+     * 详细关时再丢 DEBUG 与 HOOK 来源（INFO/APP 保留）。
+     */
+    private fun shouldRecord(level: Level, source: Source): Boolean {
+        if (level >= Level.WARN) return true
+        if (!enabled) return false
+        if (!detailEnabled && (level == Level.DEBUG || source == Source.HOOK)) {
+            return false
+        }
+        return true
+    }
 
     /**
      * 把本地开关写进 LSPosed 远程偏好（hook 侧读的那份）。
@@ -213,7 +268,7 @@ object LogStore {
          * 警告和错误正常使用几乎不产生，留着它们等于自带一个「最近出过什么问题」
          * 的记录，成本极低。
          */
-        if (!enabled && level < Level.WARN) return
+        if (!shouldRecord(level, source)) return
         append(level, source, tag, msg)
     }
 
@@ -246,13 +301,12 @@ object LogStore {
         logAt(at, Level.of(level), Source.HOOK, tag, msg)
 
     /**
-     * 通用入口（可指定时间）。开关语义与 [log] 统一：开关只管详细日志
-     * （D/I），W/E 始终记录。旧写法这里 `if (!enabled) return` 一刀切，
-     * hook 转发过来的 W/E 在 App 侧被丢弃，与 App 侧 W/E 始终落盘不一致。
+     * 通用入口（可指定时间）。开关语义与 [log] 统一（见 [shouldRecord]）：
+     * 总开关管 D/I、详细开关管 DEBUG/HOOK，W/E 始终记录。
      */
     @JvmStatic
     fun logAt(at: Long, level: Level, source: Source, tag: String, msg: String) {
-        if (!enabled && level < Level.WARN) return
+        if (!shouldRecord(level, source)) return
         append(at, level, source, tag, msg)
     }
 
@@ -269,27 +323,128 @@ object LogStore {
         submit { writeLine(target, entry.format()) }
     }
 
-    /** 导出日志（时间正序，换行分隔）。[maxLines] 只取最近多少条。 */
+    /**
+     * 导出日志（时间正序，换行分隔）。默认全量（含轮转备份，
+     * 总量受磁盘 1MB 上限约束）；[maxLines] 可只取最近多少条。
+     *
+     * 含轮转备份 app.log.1（审查 L2）：内存只保留最近 [MAX_MEMORY] 条，
+     * 只导内存会把已轮转到备份文件的旧日志漏掉。做法是盘上
+     * （备份 + 当前）与内存按行做多重集并集：盘上有而内存已淘汰的
+     * 补回来，内存里还没落盘的也带上，重复行按计数抵扣不翻倍。
+     * 清空后删盘任务还没跑完时（[diskStale]）只导内存，
+     * 不把刚清掉的内容从盘上读回来（审查 L3）。
+     */
     @JvmOverloads
-    fun dump(maxLines: Int = MAX_MEMORY): String = synchronized(lock) {
-        val all = memory.toList()
-        val from = (all.size - maxLines).coerceAtLeast(0)
-        all.subList(from, all.size).joinToString("\n") { it.format() }
+    fun dump(maxLines: Int = Int.MAX_VALUE): String {
+        val gen = generation
+        val memoryLines = synchronized(lock) { memory.map { it.format() } }
+        val target = dir
+        val diskLines = if (target == null || diskStale) {
+            emptyList()
+        } else {
+            runCatching {
+                val backup = File(target, FILE + BACKUP_SUFFIX)
+                val current = File(target, FILE)
+                val lines = mutableListOf<String>()
+                if (backup.isFile) lines += readAllLines(backup)
+                if (current.isFile) lines += readAllLines(current)
+                lines
+            }.getOrDefault(emptyList())
+        }
+        // 读盘期间被清空：盘上读到的是旧内容，作废，只用清空后的内存
+        val merged = if (generation != gen || diskLines.isEmpty()) {
+            memoryLines
+        } else {
+            val onDisk = diskLines.groupingBy { it }.eachCount().toMutableMap()
+            val notYetOnDisk = memoryLines.filter { line ->
+                val count = onDisk[line] ?: 0
+                if (count > 0) {
+                    onDisk[line] = count - 1
+                    false
+                } else {
+                    true
+                }
+            }
+            diskLines + notYetOnDisk
+        }
+        val from = (merged.size - maxLines.coerceAtLeast(0)).coerceAtLeast(0)
+        return merged.subList(from, merged.size).joinToString("\n")
     }
+
+    /** 读整文件行（单文件上限 512KB，导出时读一次可接受）。 */
+    private fun readAllLines(file: File): List<String> =
+        file.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
 
     /**
      * 脱敏导出：日志可能含作品标题、昵称、链接、会话 ID 片段（审查条目 11）。
      * 抹掉 URL、长数字 ID、长 token 串，保留时间/级别/tag 与事件骨架，
      * 排查结构还在，但发给别人时不带个人内容。
      */
-    fun dumpRedacted(maxLines: Int = MAX_MEMORY): String =
+    fun dumpRedacted(maxLines: Int = Int.MAX_VALUE): String =
         redact(dump(maxLines))
 
-    /** 纯函数脱敏，单测覆盖。 */
-    internal fun redact(text: String): String = text
-        .replace(Regex("https?://\\S+"), "<url>")
-        .replace(Regex("\\b\\d{7,}\\b"), "<id>")
-        .replace(Regex("\\b[A-Za-z0-9_\\-]{24,}\\b"), "<token>")
+    /**
+     * 纯函数脱敏，单测覆盖（审查 L1 加强）。
+     *
+     * 顺序即优先级：先抹 URL/URI/路径/文件名，再抹标题/昵称等
+     * 个人内容，最后抹数字与字母数字 ID。保留时间/级别/tag 与
+     * 事件骨架（「开始下载: <title>」仍看得出发生了什么）。
+     * 短 ID 也抹：5 位以上纯数字、8 位以上含数字的字母数字串
+     * （任务 id 片段、短链码、会话 id）；纯字母词（app_parse 等
+     * 枚举）不含数字，不误伤。标题按已知日志句式抹：
+     * 「开始下载/解析成功/成功/失败/异常: 标题（…）/ → …」。
+     */
+    internal fun redact(text: String): String {
+        var out = text
+        // 链接与 Uri（含短链、content:// 媒体 Uri）
+        out = out.replace(Regex("https?://\\S+"), "<url>")
+        out = out.replace(Regex("content://\\S+"), "<uri>")
+        out = out.replace(
+            Regex("\\b[\\w-]+\\.(?:com|cn|net|org)(?:/\\S*)?"),
+            "<url>",
+        )
+        // 本地路径（/storage/...、/data/... 等）与裸媒体文件名
+        out = out.replace(
+            Regex("/(?:storage|data|sdcard|mnt|home|Users)/\\S*"),
+            "<path>",
+        )
+        out = out.replace(
+            Regex("[^\\s\\[\\]()（）]+\\.(?:mp4|mp3|m4a|mov|jpg|jpeg|png|webp|gif)\\b"),
+            "<file>",
+        )
+        // 昵称：@昵称、作者/昵称字段
+        out = out.replace(Regex("@[^\\s,，;；:：)）]+"), "@<name>")
+        out = out.replace(
+            Regex("(作者|昵称|author|nickname)(\\s*[:：=]\\s*)[^\\s,，;；)）]+"),
+            "$1$2<name>",
+        )
+        // 标题：显式字段、《书名号》、已知句式冒号后的标题段
+        out = out.replace(
+            Regex("(标题|title)(\\s*[:：=]\\s*).+?(?=\\s*[（(]|\\s*→|\\n|$)"),
+            "$1$2<title>",
+        )
+        out = out.replace(Regex("《[^》]+》"), "《<title>》")
+        out = out.replace(
+            Regex(
+                "(?<![\\u4e00-\\u9fff])(开始下载|解析成功|部分成功|成功|失败|异常)(\\s*[:：]\\s*)" +
+                    ".+?(?=\\s*[（(]|\\s*→|\\n|$)"
+            ),
+            "$1$2<title>",
+        )
+        // 带标签的 ID（作品/会话/aid/uid/id 后面的短串也抹）
+        out = out.replace(
+            Regex("(作品|会话|aid|uid|id)(\\s*[:：=]?\\s*)[A-Za-z0-9_-]{4,}"),
+            "$1$2<id>",
+        )
+        // 长 token、含数字的字母数字 ID、5 位以上纯数字（作品/会话/手机号）
+        out = out.replace(Regex("\\b[A-Za-z0-9_\\-]{24,}\\b"), "<token>")
+        out = out.replace(
+            Regex("\\b(?=[A-Za-z0-9_-]*\\d)[A-Za-z0-9_-]{8,}\\b"),
+            "<id>",
+        )
+        out = out.replace(Regex("\\b\\d{5,}\\b"), "<id>")
+        return out
+    }
 
     /**
      * 取某个 tag 在 [since] 之后的日志文本。
@@ -308,15 +463,29 @@ object LogStore {
     /** 内存里的全部条目（第二批的按 tag 过滤 / 搜索直接用它）。 */
     fun entries(): List<Entry> = synchronized(lock) { memory.toList() }
 
-    /** 清空内存与磁盘上的全部日志。 */
+    /**
+     * 清空内存与磁盘上的全部日志（审查 L3 顺序化）。
+     *
+     * 代次在调用线程同步递增：启动加载若还没合并，先到的旧条目
+     * 会因代次不符被丢弃；dump 在删盘完成前只读内存。
+     * 删盘本身仍排 io 队列，与写行/加载同线程串行，不竞态。
+     */
     fun clear() {
-        synchronized(lock) { memory.clear() }
+        val gen: Long
+        synchronized(lock) {
+            generation++
+            gen = generation
+            memory.clear()
+        }
         val target = dir ?: return
+        diskStale = true
         submit {
             closeWriter()
             File(target, FILE).delete()
             File(target, FILE + BACKUP_SUFFIX).delete()
             writtenBytes = 0L
+            // 期间又清过一次时，更新的那次删除任务负责复位
+            if (generation == gen) diskStale = false
         }
     }
 
@@ -385,20 +554,42 @@ object LogStore {
         out = null
     }
 
-    /** 启动时把盘上尾部读回内存。读到的都是更早的条目，所以插到队首。 */
-    private fun loadFromDisk() {
+    /**
+     * 启动时把盘上尾部读回内存：轮转备份 app.log.1 + 当前文件
+     * 合并（审查 L2，以前只读当前文件，备份里的旧日志重启后
+     * 界面与导出都看不到）。读到的都是更早的条目，插到队首；
+     * init 后新写的条目若已落盘会同时出现在两边，按格式化行
+     * 多重集抵扣去重。期间被清空（代次变化）则整批丢弃（L3）。
+     */
+    private fun loadFromDisk(gen: Long) {
         val target = dir ?: return
-        val file = File(target, FILE)
-        if (!file.isFile) return
         val parsed = try {
-            readTailLines(file).mapNotNull { parseLine(it) }
+            val backup = File(target, FILE + BACKUP_SUFFIX)
+            val current = File(target, FILE)
+            val lines = mutableListOf<String>()
+            if (backup.isFile) lines += readTailLines(backup)
+            if (current.isFile) lines += readTailLines(current)
+            lines.mapNotNull { parseLine(it) }
         } catch (_: Throwable) {
             return
         }
         if (parsed.isEmpty()) return
         synchronized(lock) {
+            if (generation != gen) return
+            val inMemory = memory.map { it.format() }
+                .groupingBy { it }.eachCount().toMutableMap()
+            val fromDisk = parsed.filter { entry ->
+                val line = entry.format()
+                val count = inMemory[line] ?: 0
+                if (count > 0) {
+                    inMemory[line] = count - 1
+                    false
+                } else {
+                    true
+                }
+            }
             val merged = ArrayDeque<Entry>(MAX_MEMORY + 16)
-            merged.addAll(parsed)
+            merged.addAll(fromDisk)
             // init 之后、读盘完成之前新写的条目已经在内存里，时间上更晚，排在后面
             merged.addAll(memory)
             while (merged.size > MAX_MEMORY) merged.removeFirst()
