@@ -4,6 +4,8 @@ sealed class ContentInfo {
     abstract val id: String
     abstract val title: String
     abstract val author: String
+    /** 作者 sec_uid（主页链接用）；采不到/老路径为空串。 */
+    abstract val authorSecUid: String
     abstract val coverUrl: String
     abstract val createTime: Long
 
@@ -20,7 +22,8 @@ sealed class ContentInfo {
          * 用户不再选择画质，下载时按此列表依次尝试，首个成功的即采用
          * （避免某个档位不可用导致下载直接失败）。
          */
-        val candidateUrls: List<String> = emptyList()
+        val candidateUrls: List<String> = emptyList(),
+        override val authorSecUid: String = ""
     ) : ContentInfo()
 
     data class ImageCollection(
@@ -28,7 +31,8 @@ sealed class ContentInfo {
         override val coverUrl: String, val imageUrls: List<String>,
         override val createTime: Long = 0,
         /** 与 imageUrls 一一对应: 实况图(Live Photo)的视频地址, null=纯静图 */
-        val animatedUrls: List<String?> = List(imageUrls.size) { null }
+        val animatedUrls: List<String?> = List(imageUrls.size) { null },
+        override val authorSecUid: String = ""
     ) : ContentInfo()
 }
 
@@ -93,7 +97,7 @@ data class AwemeDetail(
     val image_post_info: ImagePostInfo? = null, val statistics: Statistics? = null,
     val create_time: Long = 0, val aweme_type: Int = 0
 )
-data class Author(val uid: String = "", val nickname: String = "", val avatar: String = "")
+data class Author(val uid: String = "", val nickname: String = "", val avatar: String = "", val sec_uid: String = "")
 data class VideoData(
     val play_addr: UrlInfo? = null, val download_addr: UrlInfo? = null,
     val cover: UrlInfo? = null, val duration: Long = 0, val width: Int = 0,

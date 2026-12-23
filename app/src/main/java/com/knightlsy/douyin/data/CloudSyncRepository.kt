@@ -119,5 +119,7 @@ data class ParseRecord(
      * 下载入口：feed_longpress / comment_longpress / share_panel /
      * app_parse / unknown。同上，只能用白名单值。
      */
-    val entry: String = "unknown"
+    val entry: String = "unknown",
+    /** 作者 sec_uid，后台拼作者主页链接用；采不到（模块路径等）为空串。 */
+    @SerializedName("author_sec_uid") val authorSecUid: String = ""
 )

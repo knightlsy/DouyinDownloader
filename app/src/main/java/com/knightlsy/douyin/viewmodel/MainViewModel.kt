@@ -930,6 +930,7 @@ class MainViewModel @JvmOverloads constructor(
                     .put("contentType", contentType.name)
                     .put("title", contentInfo.title)
                     .put("author", contentInfo.author)
+                    .put("authorSecUid", contentInfo.authorSecUid)
                     .put("coverUrl", contentInfo.coverUrl)
                     .put("originalUrl", url)
                     .put("source", "share")

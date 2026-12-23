@@ -199,7 +199,7 @@ class ContentMapperTest {
 
     private val videoItemJson = """
         {"aweme_id":"7361000000000000000","desc":"测试视频标题","create_time":1730000000,
-         "author":{"nickname":"测试作者"},
+         "author":{"nickname":"测试作者","sec_uid":"MS4wLjABAAAAtestsecuid"},
          "video":{"duration":15000,"width":1080,"height":1920,
            "play_addr":{"url_list":["https://www.douyin.com/aweme/v1/play/?video_id=v7361000&ratio=720p&line=0"],"data_size":2890000},
            "download_addr":{"url_list":["https://www.douyin.com/aweme/v1/play/?video_id=v7361000&ratio=720p&line=0&watermark=1"]},
@@ -215,6 +215,7 @@ class ContentMapperTest {
         assertEquals("7361000000000000000", v.id)
         assertEquals("测试视频标题", v.title)
         assertEquals("测试作者", v.author)
+        assertEquals("MS4wLjABAAAAtestsecuid", v.authorSecUid)
         assertEquals("https://p3-sign.douyinpic.com/cover/c7361000.jpeg", v.coverUrl)
         assertEquals(15000L, v.duration)
         assertEquals(1730000000L, v.createTime)
@@ -242,11 +243,20 @@ class ContentMapperTest {
         val v = gson.fromJson(json, ItemObj::class.java).toContentInfo() as ContentInfo.Video
         assertEquals("未命名", v.title)
         assertEquals("未知", v.author)
+        assertEquals("", v.authorSecUid)
+    }
+
+    @Test
+    fun `sec_uid显式null时authorSecUid回退空串不崩`() {
+        // Gson 显式 null 绕过非空声明（见 DouyinModels 注释），消费处必须降级
+        val json = """{"aweme_id":"2","desc":"x","author":{"nickname":"作者","sec_uid":null},"video":{"play_addr":{"url_list":["https://www.douyin.com/aweme/v1/play/?video_id=x&ratio=720p"]}}}"""
+        val v = gson.fromJson(json, ItemObj::class.java).toContentInfo() as ContentInfo.Video
+        assertEquals("", v.authorSecUid)
     }
 
     private val liveImageItemJson = """
         {"aweme_id":"7412345678901234567","desc":"实况图集测试","create_time":1730000100,
-         "author":{"nickname":"图集作者"},
+         "author":{"nickname":"图集作者","sec_uid":"MS4wLjABAAAAimgsecuid"},
          "images":[
            {"url_list":["https://p3-sign.douyinpic.com/tos/i/a1.webp?tplv=dg=x","https://p3-sign.douyinpic.com/tos/i/a1.jpeg?tplv=dg=x"],
             "download_url_list":["https://p3-sign.douyinpic.com/watermark/a1.jpeg"],
@@ -266,6 +276,7 @@ class ContentMapperTest {
         assertEquals("7412345678901234567", img.id)
         assertEquals("实况图集测试", img.title)
         assertEquals("图集作者", img.author)
+        assertEquals("MS4wLjABAAAAimgsecuid", img.authorSecUid)
         assertEquals(1730000100L, img.createTime)
         // 第一张：jpeg 胜出（webp 在前也不行）；第二张：只有 webp 回退第一个
         assertEquals("https://p3-sign.douyinpic.com/tos/i/a1.jpeg?tplv=dg=x", img.imageUrls[0])

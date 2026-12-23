@@ -20,7 +20,7 @@ data class ItemObj(
     val images: List<ImageObj>? = null, val create_time: Long = 0,
     val statistics: StatisticsObj? = null
 )
-data class AuthorObj(val nickname: String = "")
+data class AuthorObj(val nickname: String = "", val sec_uid: String = "")
 data class VideoObj(val play_addr: UrlObj? = null, val download_addr: UrlObj? = null, val cover: UrlObj? = null, val duration: Long = 0, val width: Int = 0, val height: Int = 0, val bit_rate: List<BitRateObj>? = null)
 data class UrlObj(val url_list: List<String> = emptyList(), val data_size: Long = 0)
 
