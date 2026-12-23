@@ -117,16 +117,35 @@ final class ShareFunctionEntry {
     /** 拦截器里「这个方法我们不管，转发给模板」的哨兵。 */
     private static final Object NOT_HANDLED = new Object();
 
-    /** 最多记多少个我们自己的实例（面板是低频事件，够用；防止无限增长）。 */
-    private static final int MAX_TRACKED = 24;
-
     private static DouyinModule module;
     private static ClassLoader hostLoader;
     private static Class<?> functionClass;
     private static volatile boolean installed;
 
-    /** 我们自己造出来的 IShareFunction 实例（弱引用 + 身份比较，不泄漏、不误判）。 */
-    private static final List<WeakReference<Object>> OURS = new ArrayList<>();
+    /**
+     * 我们自己造出来的 IShareFunction 实例（弱引用 + 身份比较，不泄漏、不误判）。
+     *
+     * <p>身份表只淘汰弱引用已失效的条目，活条目不设硬上限（审查条目 16）：
+     * 旧实现上限 24 且满了 remove(0)，早期面板还留在返回栈时点下去身份判定
+     * 失败、走宿主模板动作。活条目数量受宿主面板本身约束，弱引用不憋住实例。
+     */
+    private static final List<Entry> OURS = new ArrayList<>();
+
+    /** 我们自己的一个项：克隆自哪个模板实例、注入时绑定的是哪个作品。 */
+    private static final class Entry {
+        final WeakReference<Object> ref;
+        /** delegate 按实例取模板（审查条目 46），不用 hook 时闭包捕获的旧模板。 */
+        final WeakReference<Object> template;
+        /** 注入时占屏作品的 aid；点击时对不上就拒绝下载（审查条目 2）。 */
+        final String boundAid;
+
+        Entry(Object instance, Object template, String boundAid) {
+            this.ref = new WeakReference<>(instance);
+            this.template = new WeakReference<>(template);
+            this.boundAid = boundAid;
+        }
+    }
+
     /** 已经 hook 过的方法：同一个方法重复 hook 会静默失效，必须记住。 */
     private static final Set<Method> HOOKED = new HashSet<>();
     /** 每个被宿主调用的方法只记一次，避免刷屏。 */
@@ -135,11 +154,17 @@ final class ShareFunctionEntry {
     private ShareFunctionEntry() {
     }
 
+    private static volatile String installFailure;
+
+    static boolean isInstalled() { return installed; }
+    static String installFailure() { return installFailure; }
+
     /** 装载：只 hook 一个 setData。任何失败都只记日志。 */
     static void install(DouyinModule mod, ClassLoader loader) {
         if (installed) {
             return;
         }
+        installFailure = null;
         module = mod;
         hostLoader = loader;
         Class<?> adapter;
@@ -148,6 +173,7 @@ final class ShareFunctionEntry {
             functionClass = Class.forName(FUNCTION_CLASS, false, loader);
         } catch (Throwable absent) {
             HostMenuInjector.log("分享面板数据注入不可用：宿主类不存在 ← " + absent);
+            installFailure = "宿主分享面板类不存在（抖音改版？）";
             return;
         }
 
@@ -155,6 +181,7 @@ final class ShareFunctionEntry {
                 adapter, "setData", new Class<?>[]{List.class});
         if (setData == null) {
             HostMenuInjector.log("分享面板数据注入不可用：ShareFunctionAdapter 没有 setData(List)");
+            installFailure = "分享面板 setData 方法不存在";
             return;
         }
         try {
@@ -175,6 +202,7 @@ final class ShareFunctionEntry {
                     + "（往 adapter 自己的 List 里加一项，不碰 View 树）");
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板数据注入挂钩失败 ← " + error);
+            installFailure = "分享面板挂钩失败: " + error;
             return;
         }
         hookClickGuard(adapter);
@@ -269,6 +297,17 @@ final class ShareFunctionEntry {
             return;
         }
 
+        /* 场景判断（审查条目 2）：这个 Adapter 被所有分享面板共用，旧实现无条件
+         * 注入，点击按「当前占屏作品」下载 —— 个人页/搜索页/直播间打开分享面板
+         * 也会出现入口，点下去下的是后台 Feed 的视频。现在注入前必须确认当前
+         * 有占屏作品并绑定它的 aid，确认不了就不注入；点击时再比对一次 aid，
+         * 面板过期/作品已切换就拒绝。 */
+        String boundAid = SharePanelInjector.currentWorkAid();
+        if (boundAid == null) {
+            logOnce("setData：当前没有可确认的占屏作品（非 Feed/详情场景），本次不注入");
+            return;
+        }
+
         Object templateItem = pickTemplate(list);
         if (templateItem == null) {
             logOnce("setData：列表里没有能当模板的项（拿不到 IShareFunction），本次不注入");
@@ -280,7 +319,7 @@ final class ShareFunctionEntry {
             return;
         }
 
-        Object ours = cloneFunction(templateFunction);
+        Object ours = cloneFunction(templateFunction, boundAid);
         if (ours == null) {
             return;
         }
@@ -433,7 +472,7 @@ final class ShareFunctionEntry {
     // ---------------------------------------------------------------- 造我们自己的项
 
     /** 用模板的 Class 无参构造器造一个新实例，并把模板的字段全抄过来。 */
-    private static Object cloneFunction(Object template) {
+    private static Object cloneFunction(Object template, String boundAid) {
         Object ours;
         try {
             Constructor<?> constructor = template.getClass().getDeclaredConstructor();
@@ -445,7 +484,7 @@ final class ShareFunctionEntry {
             return null;
         }
         int copied = copyFields(template, ours);
-        remember(ours);
+        remember(ours, template, boundAid);
         installFunctionHooks(template);
         HostMenuInjector.log("已克隆宿主项：" + template.getClass().getName()
                 + "，抄到字段 " + copied + " 个");
@@ -565,15 +604,27 @@ final class ShareFunctionEntry {
             for (Method method : methods) {
                 int modifiers = method.getModifiers();
                 if (Modifier.isStatic(modifiers) || Modifier.isAbstract(modifiers)
-                        || method.isSynthetic()) {
+                        || method.isSynthetic() || isObjectMethod(method)) {
+                    // hashCode/equals/toString 不 hook（审查条目 46）：转发给模板会让
+                    // 克隆项与模板同 hash/相等，污染宿主的集合与去重逻辑
                     continue;
                 }
-                hookOnce(mod, method, template);
+                hookOnce(mod, method);
             }
         }
     }
 
-    private static void hookOnce(DouyinModule mod, Method method, Object template) {
+    /** Object 的三个方法（子类覆写版）：身份语义必须留给克隆体自己。 */
+    private static boolean isObjectMethod(Method method) {
+        String name = method.getName();
+        if ("hashCode".equals(name) || "toString".equals(name)) {
+            return method.getParameterCount() == 0;
+        }
+        return "equals".equals(name) && method.getParameterCount() == 1
+                && method.getParameterTypes()[0] == Object.class;
+    }
+
+    private static void hookOnce(DouyinModule mod, Method method) {
         synchronized (HOOKED) {
             if (!HOOKED.add(method)) {
                 return;
@@ -591,20 +642,35 @@ final class ShareFunctionEntry {
                         } catch (Throwable error) {
                             return chain.proceed();
                         }
-                        if (!isOurs(self)) {
+                        Entry entry = entryOf(self);
+                        if (entry == null) {
                             // 宿主自己的项：一个字节都不改
                             return chain.proceed();
                         }
                         try {
                             logMethodOnce(method);
-                            Object value = ourValue(method, chain.getArgs());
+                            Object value = ourValue(method, chain.getArgs(), entry);
                             if (value != NOT_HANDLED) {
                                 return value;
+                            }
+                            /* delegate 按实例取模板（审查条目 46）：这个方法只会被
+                             * hook 一次，闭包捕获的模板是第一次注入时的、早就过期，
+                             * 后续面板未覆写方法会转发给旧模板。模板已被回收时
+                             * 在克隆体自己身上跑原实现（字段已从模板抄齐）。 */
+                            Object template = entry.template.get();
+                            if (template == null) {
+                                return chain.proceed();
                             }
                             return delegate(method, template, chain.getArgs());
                         } catch (Throwable error) {
                             HostMenuInjector.log("分享面板入口代理异常 " + method.getName()
                                     + " ← " + error);
+                            // 点击方法异常时吃掉，绝不 proceed 走宿主模板的下载动作
+                            if ("LJIILIIL".equals(method.getName())
+                                    && method.getParameterCount() == 0
+                                    && booleanOrBoolean(method.getReturnType())) {
+                                return Boolean.TRUE;
+                            }
                             try {
                                 return chain.proceed();
                             } catch (Throwable ignored) {
@@ -619,7 +685,7 @@ final class ShareFunctionEntry {
     }
 
     /** 我们自己定的返回值；不归我们管的方法返回 {@link #NOT_HANDLED}。 */
-    private static Object ourValue(Method method, List<Object> args) {
+    private static Object ourValue(Method method, List<Object> args, Entry entry) {
         Class<?> returnType = method.getReturnType();
         boolean noArg = method.getParameterCount() == 0;
         switch (method.getName()) {
@@ -637,7 +703,8 @@ final class ShareFunctionEntry {
                 // 点击动作（41.6.0 实测）：名字+无参+boolean 返回三重校验。
                 // 旧代码认的 LJIILJJIL()Z 不存在，点下去走的是模板的宿主动作。
                 if (noArg && booleanOrBoolean(returnType)) {
-                    SharePanelInjector.startDownload(null);
+                    // 只下注入时绑定的作品，aid 对不上拒绝（审查条目 2）
+                    SharePanelInjector.startDownloadBound(entry.boundAid);
                     return Boolean.TRUE;
                 }
                 return NOT_HANDLED;
@@ -697,38 +764,41 @@ final class ShareFunctionEntry {
 
     // ---------------------------------------------------------------- 身份登记
 
-    private static void remember(Object ours) {
+    private static void remember(Object ours, Object template, String boundAid) {
         synchronized (OURS) {
             pruneTracked();
-            if (OURS.size() >= MAX_TRACKED) {
-                OURS.remove(0);
-            }
-            OURS.add(new WeakReference<>(ours));
+            // 活条目不淘汰（审查条目 16）：上限淘汰会让还活着的注入项点击走模板动作
+            OURS.add(new Entry(ours, template, boundAid));
         }
     }
 
-    private static boolean isOurs(Object candidate) {
+    private static Entry entryOf(Object candidate) {
         if (candidate == null) {
-            return false;
+            return null;
         }
         synchronized (OURS) {
             for (int i = OURS.size() - 1; i >= 0; i--) {
-                Object value = OURS.get(i).get();
+                Entry entry = OURS.get(i);
+                Object value = entry.ref.get();
                 if (value == null) {
                     OURS.remove(i);
                     continue;
                 }
                 if (value == candidate) {
-                    return true;
+                    return entry;
                 }
             }
         }
-        return false;
+        return null;
+    }
+
+    private static boolean isOurs(Object candidate) {
+        return entryOf(candidate) != null;
     }
 
     private static void pruneTracked() {
         for (int i = OURS.size() - 1; i >= 0; i--) {
-            if (OURS.get(i).get() == null) {
+            if (OURS.get(i).ref.get() == null) {
                 OURS.remove(i);
             }
         }

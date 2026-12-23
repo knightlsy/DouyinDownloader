@@ -7,7 +7,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Box
@@ -54,6 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knightlsy.douyin.data.ContentInfo
 import com.knightlsy.douyin.data.DownloadHistoryItem
+import com.knightlsy.douyin.data.HistoryFiles
 import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.ui.components.BgMonoLabel
@@ -66,6 +70,7 @@ import com.knightlsy.douyin.ui.screen.components.LinkInputCard
 import com.knightlsy.douyin.ui.screen.components.TaskCard
 import com.knightlsy.douyin.ui.screen.components.VideoPlayerDialog
 import com.knightlsy.douyin.ui.screen.components.VideoPreviewCard
+import com.knightlsy.douyin.ui.components.pressFeedbackOnly
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
@@ -84,6 +89,7 @@ import com.knightlsy.douyin.data.DownloadStatus
 import coil.compose.SubcomposeAsyncImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -96,7 +102,7 @@ import kotlinx.coroutines.withContext
  *     顶栏只留身份信息：6dp 圆点 +
  *     应用名 + 副标题，并改成玻璃悬浮条（16dp 圆角 + 白 4.2% 底 + 1dp 白 13% 边）。
  *  2. 信息顺序按「打开 App 是为了粘贴链接」重排：链接解析 → 预览 →
- *     空态/最近解析 → 任务 → 统计（弱化）。统计仍保留三个读数，只是
+ *     空态/最近下载 → 任务 → 统计（弱化）。统计仍保留三个读数，只是
  *     从主角降为参考：位置移到任务之后，字号降一档、颜色统一 ink3。
  *  3. Tab 栏在顶栏下方、链接解析上方，是页面的一部分；底部不再需要让位。
  *
@@ -134,6 +140,9 @@ fun MainScreen(
     var showClearCompletedDialog by remember { mutableStateOf(false) }
     // 看图：图片列表 + 起始序号（null = 没在看）
     var viewer by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
+    // 最近下载打开的本地文件：播放器/看图器的「下载」不能拿本地地址建任务，
+    // 要走原链接重新解析（条目 44）
+    var recentViewing by remember { mutableStateOf<DownloadHistoryItem?>(null) }
 
     /**
      * 正在选图的图集。null = 没在选。
@@ -154,11 +163,12 @@ fun MainScreen(
         mutableStateOf<Set<Int>?>(null)
     }
 
-    // 空状态填充：无解析内容时，首次显示引导、有历史则显示最近解析。
+    // 空状态填充：无解析内容时，首次显示引导、有历史则显示最近下载。
     // recentLoaded 区分「还没读完」和「真的没有历史」——原来初始空列表
-    // 会先闪一帧「开始使用」引导卡再换成最近解析。
+    // 会先闪一帧「开始使用」引导卡再换成最近下载。
     // 只走分页取 3 条（getPage），不再 getAll() 全量读完只取 3 条；
-    // 有任务完成时重新取，刚下完的作品立刻出现在最近解析里（不再过期）。
+    // 有任务完成时重新取，刚下完的作品立刻出现在最近下载里（不再过期）。
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var recentHistory by remember { mutableStateOf<List<DownloadHistoryItem>>(emptyList()) }
     var recentLoaded by remember { mutableStateOf(false) }
     val completedCount = tasks.count { it.status == DownloadStatus.COMPLETED }
@@ -213,6 +223,17 @@ fun MainScreen(
     // composition 不重建，LaunchedEffect(Unit) 早就跑完了，剪贴板不会被重读。
     // （放在 Activity 里而不是这里，是因为 lifecycle-runtime-compose 只有 2.6.2，
     //   androidx.lifecycle.compose.LocalLifecycleOwner 要 2.8+ 才有。）
+
+    // 第一次有下载任务时才申请通知权限（条目 18：不在冷启动弹）
+    val hasActiveTask = tasks.any {
+        it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING
+    }
+    LaunchedEffect(hasActiveTask) {
+        if (hasActiveTask) {
+            (context as? com.knightlsy.douyin.MainActivity)
+                ?.requestNotificationPermissionIfNeeded()
+        }
+    }
 
     // 成功提示
     LaunchedEffect(uiState.successMessage) {
@@ -342,14 +363,62 @@ fun MainScreen(
                 ) {
                     Column {
                         Spacer(Modifier.height(20.dp))
+                        // 重复下载提示（审查 26）
+                        uiState.alreadyDownloadedFile?.let { downloaded ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = BgSpace.gutter)
+                                    .clip(RoundedCornerShape(BgRadius.r2))
+                                    .background(c.accent.copy(alpha = 0.10f))
+                                    .border(1.dp, c.accent.copy(alpha = 0.35f), RoundedCornerShape(BgRadius.r2))
+                                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "这个作品已下载过，重新下载会多一份文件",
+                                    fontSize = 12.sp,
+                                    color = c.ink2,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = {
+                                    val uri = if (downloaded.startsWith("content://")) {
+                                        android.net.Uri.parse(downloaded)
+                                    } else null
+                                    if (uri != null) {
+                                        runCatching {
+                                            context.startActivity(
+                                                android.content.Intent.createChooser(
+                                                    android.content.Intent(
+                                                        android.content.Intent.ACTION_VIEW
+                                                    ).apply {
+                                                        setDataAndType(uri, "*/*")
+                                                        addFlags(
+                                                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                                        )
+                                                    },
+                                                    "打开已下载文件",
+                                                )
+                                            )
+                                        }
+                                    }
+                                }) {
+                                    Text("打开已下载", fontSize = 12.sp, color = c.accent)
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                        }
                         when (val info = uiState.contentInfo) {
                             is ContentInfo.Video -> VideoPreviewCard(
                                 video = info,
                                 onPlay = {
-                                    // web 接口给的 videoUrl 有时为空，退回候选列表第一个
-                                    val url = info.videoUrl.ifBlank {
-                                        info.candidateUrls.firstOrNull().orEmpty()
-                                    }
+                                    // 预览降档（条目 45）：候选列表高→低（1080/720/540），
+                                    // 预览用 720p 省流量；下载仍按候选列表从最高档试，
+                                    // 不受预览档位影响。videoUrl 为空时退回候选。
+                                    val url = info.candidateUrls.getOrNull(1)
+                                        ?: info.videoUrl.ifBlank {
+                                            info.candidateUrls.firstOrNull().orEmpty()
+                                        }
                                     if (url.isNotBlank()) {
                                         playingUrl = url
                                     } else {
@@ -363,6 +432,16 @@ fun MainScreen(
                                     }
                                 },
                                 onDownload = { viewModel.startDownload() },
+                                qualityOptions = (info.candidateUrls.ifEmpty {
+                                    listOf(info.videoUrl)
+                                }).mapIndexed { index, url ->
+                                    viewModel.qualityLabel(url, index) to
+                                        uiState.qualitySizes[index]?.let { formatBytes(it) }
+                                },
+                                selectedQuality = uiState.selectedQualityIndex,
+                                onQualityChange = { viewModel.selectQuality(it) },
+                                onDownloadAudio = { viewModel.startDownloadAudio() },
+                                onDownloadCover = { viewModel.startDownloadCover() },
                             )
 
                             is ContentInfo.ImageCollection -> CollectionPreviewCard(
@@ -380,7 +459,7 @@ fun MainScreen(
                 }
             }
 
-            // 空状态填充：首次引导 / 最近解析
+            // 空状态填充：首次引导 / 最近下载
             if (uiState.contentInfo == null && tasks.isEmpty() && recentLoaded) {
                 item {
                     Spacer(Modifier.height(20.dp))
@@ -389,6 +468,40 @@ fun MainScreen(
                     } else {
                         RecentParsesCard(
                             items = recentHistory,
+                            onOpen = { item ->
+                                // 点击打开本地文件（条目 44）；文件不在了明确提示，
+                                // 长按才是重新解析。
+                                scope.launch {
+                                    val existing = withContext(Dispatchers.IO) {
+                                        item.downloadedFiles.mapNotNull { entry ->
+                                            HistoryFiles.resolve(context, entry)
+                                        }
+                                    }
+                                    when {
+                                        existing.isEmpty() -> Toast.makeText(
+                                            context,
+                                            "本地文件已不存在，长按可重新解析下载",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        item.contentType == ContentType.IMAGE_COLLECTION ||
+                                            item.contentType == ContentType.LIVE -> {
+                                            recentViewing = item
+                                            viewer = existing to 0
+                                        }
+                                        else -> {
+                                            recentViewing = item
+                                            val file = existing.first()
+                                            playingUrl = if (file.startsWith("/")) {
+                                                android.net.Uri.fromFile(
+                                                    java.io.File(file)
+                                                ).toString()
+                                            } else {
+                                                file
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                             onReparse = { item -> viewModel.downloadFromUrl(item.originalUrl) },
                         )
                     }
@@ -414,15 +527,18 @@ fun MainScreen(
                             // 触控目标：原来裸 clickable 热区只有约 14dp（全 App 最小）。
                             // heightIn(min = 44.dp) 把热区补到标准 44dp；文字本身不加
                             // 粗不变色，视觉上只是行内多了上下留白，不是按钮变大。
-                            BgMonoLabel(
-                                text = "清空已完成",
-                                color = c.ink3,
-                                modifier = Modifier
+                            // Box 居中（布局审查 L20）：原来 heightIn 直接加 Text 上，
+                            // 文字顶对齐与同行标签错位、热区大半在文字下方
+                            Box(
+                                Modifier
                                     .heightIn(min = 44.dp)
                                     .clip(RoundedCornerShape(BgRadius.r1))
                                     .pressable(onClick = { showClearCompletedDialog = true })
                                     .padding(horizontal = 8.dp),
-                            )
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                BgMonoLabel(text = "清空已完成", color = c.ink3, maxLines = 1)
+                            }
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -442,6 +558,7 @@ fun MainScreen(
                             onCancel = { viewModel.cancelDownload(task.id) },
                             onRetry = { viewModel.retryDownload(task.id) },
                             onRemove = { viewModel.removeTask(task.id) },
+                            onPause = { viewModel.pauseDownload(task.id) },
                         )
                     }
                 }
@@ -477,14 +594,33 @@ fun MainScreen(
         VideoPlayerDialog(
             videoUrl = url,
             onDownload = { downloadUrl ->
-                // 用正在播放的那个地址直接建任务。
-                // 注意不能调 downloadFromUrl() —— 那个是历史页「重新解析」用的，
-                // 它会把 inputUrl 覆盖成视频直链再重新解析，而直链不是分享链接，
-                // 解析必然失败，用户看到的就是「输入框被换成了一个下不了的链接」。
-                playingUrl = null
-                viewModel.startDownloadWithUrl(downloadUrl)
+                val recent = recentViewing
+                if (recent != null) {
+                    // 本地文件：按原链接重新解析下载，不能拿本地地址建任务
+                    playingUrl = null
+                    recentViewing = null
+                    if (recent.originalUrl.isNotBlank()) {
+                        viewModel.downloadFromUrl(recent.originalUrl)
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "这条记录没有原链接，无法重新下载",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } else {
+                    // 用正在播放的那个地址直接建任务。
+                    // 注意不能调 downloadFromUrl() —— 那个是历史页「重新解析」用的，
+                    // 它会把 inputUrl 覆盖成视频直链再重新解析，而直链不是分享链接，
+                    // 解析必然失败，用户看到的就是「输入框被换成了一个下不了的链接」。
+                    playingUrl = null
+                    viewModel.startDownloadWithUrl(downloadUrl)
+                }
             },
-            onDismiss = { playingUrl = null },
+            onDismiss = {
+                playingUrl = null
+                recentViewing = null
+            },
         )
     }
 
@@ -493,10 +629,27 @@ fun MainScreen(
         ImageViewerDialog(
             urls = urls,
             initialIndex = idx,
-            onDismiss = { viewer = null },
-            onDownloadCurrent = { url ->
+            onDismiss = {
                 viewer = null
-                viewModel.startDownloadSelected(listOf(url))
+                recentViewing = null
+            },
+            onDownloadCurrent = { url ->
+                val recent = recentViewing
+                viewer = null
+                recentViewing = null
+                if (recent != null) {
+                    if (recent.originalUrl.isNotBlank()) {
+                        viewModel.downloadFromUrl(recent.originalUrl)
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "这条记录没有原链接，无法重新下载",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } else {
+                    viewModel.startDownloadSelected(listOf(url))
+                }
             },
         )
     }
@@ -517,6 +670,40 @@ fun MainScreen(
             },
             // 浮层里增减实时回写卡片状态，关掉浮层两边一致
             onSelectionChange = { collectionSelection = it },
+        )
+    }
+
+    /* ── 多链接确认（审查 22）── */
+    uiState.multiLinkPrompt?.let { urls ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissMultiLinkPrompt() },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text("检测到 ${urls.size} 条链接", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+            },
+            text = {
+                Text(
+                    "要全部解析并加入下载队列吗？解析失败的会单独标记，不影响其余。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.confirmBatchDownload() }) {
+                    Text("全部下载", color = c.accent)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { viewModel.parseFirstLinkOnly() }) {
+                        Text("只解析第一条", color = c.ink2)
+                    }
+                    TextButton(onClick = { viewModel.dismissMultiLinkPrompt() }) {
+                        Text("取消", color = c.ink3)
+                    }
+                }
+            },
         )
     }
 
@@ -573,9 +760,8 @@ private fun SubduedStats(stats: DownloadStats, modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .padding(horizontal = BgSpace.gutter)
     ) {
-        // 标签原本写「今日」，但 stats 只在内存里、重启即归零；
-        // 「本次」单独看不懂指什么，写全「本次任务」。
-        SubduedStatCell("本次任务", stats.totalDownloads.toString(), Modifier.weight(1f))
+        // 累计统计落盘（条目 44），重启不清零，标签写「累计任务」
+        SubduedStatCell("累计任务", stats.totalDownloads.toString(), Modifier.weight(1f))
         SubduedStatCell("成功", stats.successDownloads.toString(), Modifier.weight(1f))
         SubduedStatCell("失败", stats.failedDownloads.toString(), Modifier.weight(1f))
     }
@@ -671,13 +857,15 @@ private fun GuideStep(index: String, title: String, desc: String) {
 }
 
 /**
- * 最近解析卡：有历史但当前无解析内容时显示最近 3 条，
- * 点击直接重新解析那条链接。没有原链接的记录标「仅记录」，
- * 点击给明确提示而不是拿空链接去解析报「无法识别」。
+ * 最近下载卡（条目 44：原名「最近下载」名不副实，实为最近下载）。
+ * 点击打开本地文件，长按重新解析。没有本地文件的记录标「仅记录」，
+ * 点击给明确提示。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RecentParsesCard(
     items: List<DownloadHistoryItem>,
+    onOpen: (DownloadHistoryItem) -> Unit,
     onReparse: (DownloadHistoryItem) -> Unit,
 ) {
     val c = LocalBgColors.current
@@ -685,8 +873,8 @@ private fun RecentParsesCard(
     val fmt = remember { java.text.SimpleDateFormat("MM-dd", java.util.Locale.getDefault()) }
     Column {
         BgSectionLabel(
-            "最近解析",
-            accent = "RECENT · 点击重新解析",
+            "最近下载",
+            accent = "RECENT · 点击打开 · 长按重新解析",
             modifier = Modifier.padding(horizontal = BgSpace.gutter),
         )
         Spacer(Modifier.height(10.dp))
@@ -698,13 +886,16 @@ private fun RecentParsesCard(
         ) {
             items.forEachIndexed { i, item ->
                 val hasUrl = item.originalUrl.isNotBlank()
+                val rowInteraction = remember(item.id) { MutableInteractionSource() }
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        // 整行可点（重新解析）：按下缩放用 0.985 —— 大面积卡片
-                        // 缩太狠会晃，苹果规范 §1 的反馈要轻、要即时。
-                        .pressable(
-                            onClick = {
+                        // 点击打开本地文件、长按重新解析（条目 44）
+                        .combinedClickable(
+                            interactionSource = rowInteraction,
+                            indication = null,
+                            onClick = { onOpen(item) },
+                            onLongClick = {
                                 if (hasUrl) onReparse(item)
                                 else Toast.makeText(
                                     context,
@@ -712,8 +903,8 @@ private fun RecentParsesCard(
                                     Toast.LENGTH_SHORT,
                                 ).show()
                             },
-                            pressedScale = 0.985f,
                         )
+                        .pressFeedbackOnly(rowInteraction, pressedScale = 0.985f)
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -735,7 +926,12 @@ private fun RecentParsesCard(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = if (item.contentType == ContentType.VIDEO) "视频" else "图集",
+                                        text = when (item.contentType) {
+                                            ContentType.VIDEO -> "视频"
+                                            ContentType.IMAGE_COLLECTION -> "图集"
+                                            ContentType.AUDIO -> "音频"
+                                            ContentType.LIVE -> "实况"
+                                        },
                                         fontSize = 10.5.sp,
                                         color = c.ink3,
                                     )
@@ -757,8 +953,15 @@ private fun RecentParsesCard(
                         Text(
                             text = buildString {
                                 append("@${item.author.ifBlank { "未知作者" }} · ")
-                                append(if (item.contentType == ContentType.VIDEO) "视频" else "图集")
-                                if (!hasUrl) append(" · 仅记录")
+                                append(
+                                    when (item.contentType) {
+                                        ContentType.VIDEO -> "视频"
+                                        ContentType.IMAGE_COLLECTION -> "图集"
+                                        ContentType.AUDIO -> "音频"
+                                        ContentType.LIVE -> "实况"
+                                    }
+                                )
+                                if (item.downloadedFiles.isEmpty()) append(" · 仅记录")
                             },
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.5.sp,
@@ -865,6 +1068,8 @@ private fun ClipboardCandidateBanner(
     Row(
         Modifier
             .fillMaxWidth()
+            // 与输入卡同 gutter（布局审查 L14）：原来贴屏边、圆角被屏边切
+            .padding(horizontal = BgSpace.gutter)
             .clip(RoundedCornerShape(BgRadius.r2))
             .background(c.accent.copy(alpha = 0.10f))
             .border(1.dp, c.accent.copy(alpha = 0.35f), RoundedCornerShape(BgRadius.r2))
@@ -915,6 +1120,7 @@ private fun ErrorBanner(
     Column(
         Modifier
             .fillMaxWidth()
+            .padding(horizontal = BgSpace.gutter)
             .clip(RoundedCornerShape(BgRadius.r2))
             .background(c.danger.copy(alpha = 0.08f))
             .border(1.dp, c.danger.copy(alpha = 0.35f), RoundedCornerShape(BgRadius.r2))
@@ -941,6 +1147,23 @@ private fun ErrorBanner(
                     Text("复制诊断", fontSize = 12.sp, color = c.ink3)
                 }
             }
+            // 解析失败自救（审查 30）：在浏览器打开原链接确认作品还在
+            if (error.kind == MainErrorKind.PARSE_FAILED && !error.retryUrl.isNullOrBlank()) {
+                TextButton(onClick = {
+                    runCatching {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(error.retryUrl),
+                            )
+                        )
+                    }.onFailure {
+                        Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
+                    }
+                }) {
+                    Text("浏览器打开", fontSize = 12.sp, color = c.ink3)
+                }
+            }
             if (retryLabel != null) {
                 TextButton(onClick = onRetry) {
                     Text(retryLabel, fontSize = 12.sp, color = c.accent)
@@ -951,4 +1174,12 @@ private fun ErrorBanner(
             }
         }
     }
+}
+
+
+/** 画质大小文案，如「12.3 MB」。 */
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024 -> String.format("%.1f MB", bytes / 1048576.0)
+    bytes >= 1024 -> String.format("%.0f KB", bytes / 1024.0)
+    else -> "$bytes B"
 }

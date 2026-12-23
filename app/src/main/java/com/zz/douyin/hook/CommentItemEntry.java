@@ -3,6 +3,7 @@ package com.zz.douyin.hook;
 import android.app.Activity;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
@@ -142,8 +143,6 @@ final class CommentItemEntry {
     /** 拦截器里「放行宿主原实现、在我们自己的实例上执行」的哨兵（setter/曝光回调）。 */
     private static final Object PROCEED = new Object();
 
-    /** 最多记多少个我们自己的实例（面板是低频事件，够用；防止无限增长）。 */
-    private static final int MAX_TRACKED = 24;
     /** 构造器参数上限：面板项都是 2~3 参，超过就是认错类了。 */
     private static final int MAX_CTOR_ARGS = 4;
 
@@ -156,8 +155,17 @@ final class CommentItemEntry {
     private static Handler mainHandler;
     private static volatile boolean installed;
 
-    /** 我们自己造出来的项（弱引用 + 身份比较，不泄漏、不误判）。 */
+    /**
+     * 我们自己造出来的项（弱引用 + 身份比较，不泄漏、不误判）。
+     *
+     * <p>身份表只淘汰弱引用已失效的条目，活条目不设硬上限（审查条目 16）：
+     * 旧实现上限 24（每面板占 2 条，12 个面板即满），早期面板还留在返回栈时
+     * 点「无水印下载图片」身份判定失败、走模板的举报/收藏动作。
+     */
     private static final List<Entry> OURS = new ArrayList<>();
+
+    /** 最近一次成功注入的时刻（uptimeMillis）：悬浮按钮据此判断双入口是否重复。 */
+    private static volatile long lastInjectedAt;
     /** 已经 hook 过的方法：同一个方法重复 hook 会静默失效，必须记住。 */
     private static final Set<Method> HOOKED = new HashSet<>();
     /** 每个被宿主调用的方法只记一次，避免刷屏。 */
@@ -209,11 +217,17 @@ final class CommentItemEntry {
 
     // ---------------------------------------------------------------- 装载
 
+    private static volatile String installFailure;
+
+    static boolean isInstalled() { return installed; }
+    static String installFailure() { return installFailure; }
+
     /** 装载：只 hook 一个 PanelModel.LIZIZ（旧版 LIZ）。任何失败都只记日志。 */
     static void install(DouyinModule mod, ClassLoader loader) {
         if (installed) {
             return;
         }
+        installFailure = null;
         module = mod;
         try {
             panelModelClass = Class.forName(PANEL_MODEL_CLASS, false, loader);
@@ -221,6 +235,7 @@ final class CommentItemEntry {
             itemModelClass = Class.forName(ITEM_MODEL_CLASS, false, loader);
         } catch (Throwable absent) {
             HostMenuInjector.log("评论面板数据注入不可用：宿主类不存在 ← " + absent);
+            installFailure = "宿主评论面板类不存在（抖音改版？）";
             return;
         }
         try {
@@ -240,6 +255,7 @@ final class CommentItemEntry {
         if (problem != null) {
             HostMenuInjector.log("评论面板数据注入不可用：PanelModel.LIZIZ/LIZ(int,ChannelModel) "
                     + problem);
+            installFailure = "评论面板注册方法不可用: " + problem;
             return;
         }
         addMethod = add;
@@ -278,6 +294,7 @@ final class CommentItemEntry {
                     + "(int,ChannelModel)（往宿主自己的 SparseArray 槽位里加一项，不碰 View 树）");
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板数据注入挂钩失败 ← " + error);
+            installFailure = "评论面板挂钩失败: " + error;
         }
     }
 
@@ -443,6 +460,9 @@ final class CommentItemEntry {
         }
         if (media.hasAudio() && injectWithFallback(panel, chosen, fallback, false, 0)) {
             added++;
+        }
+        if (added > 0) {
+            lastInjectedAt = SystemClock.uptimeMillis();
         }
         HostMenuInjector.log("评论面板注入" + (added > 0 ? "成功" : "失败")
                 + "：模板=" + chosen.item.getClass().getName()
@@ -793,15 +813,27 @@ final class CommentItemEntry {
             for (Method method : methods) {
                 int modifiers = method.getModifiers();
                 if (Modifier.isStatic(modifiers) || Modifier.isAbstract(modifiers)
-                        || method.isSynthetic()) {
+                        || method.isSynthetic() || isObjectMethod(method)) {
+                    // hashCode/equals/toString 不 hook（审查条目 46）：转发模板会让
+                    // 克隆项与模板同 hash/相等，污染宿主集合与去重
                     continue;
                 }
-                hookOnce(mod, method, template);
+                hookOnce(mod, method);
             }
         }
     }
 
-    private static void hookOnce(DouyinModule mod, Method method, Object template) {
+    /** Object 的三个方法（子类覆写版）：身份语义必须留给克隆体自己。 */
+    private static boolean isObjectMethod(Method method) {
+        String name = method.getName();
+        if ("hashCode".equals(name) || "toString".equals(name)) {
+            return method.getParameterCount() == 0;
+        }
+        return "equals".equals(name) && method.getParameterCount() == 1
+                && method.getParameterTypes()[0] == Object.class;
+    }
+
+    private static void hookOnce(DouyinModule mod, Method method) {
         synchronized (HOOKED) {
             if (!HOOKED.add(method)) {
                 return;
@@ -819,26 +851,39 @@ final class CommentItemEntry {
                         } catch (Throwable error) {
                             return chain.proceed();
                         }
-                        if (!isOurs(self)) {
+                        Entry entry = entryOf(self);
+                        if (entry == null) {
                             // 宿主自己的项：一个字节都不改
                             return chain.proceed();
                         }
                         try {
                             logMethodOnce(method);
-                            Object value = ourValue(method, self,
-                                    templateOf(self, template), chain.getArgs());
+                            Object template = entry.template.get();
+                            Object value = ourValue(method, self, template, chain.getArgs());
                             if (value == PROCEED) {
                                 return chain.proceed();
                             }
                             if (value != NOT_HANDLED) {
                                 return value;
                             }
-                            // 模板按**实例**取：这个方法只会被 hook 一次（HOOKED 去重），
-                            // 闭包里那个模板是第一次注入时的，早就过期了。
-                            return delegate(method, templateOf(self, template), chain.getArgs());
+                            /* 模板按**实例**取（审查条目 46）：这个方法只会被 hook 一次
+                             * （HOOKED 去重），闭包捕获的模板是第一次注入时的、早就过期。
+                             * 模板已被回收时在克隆体自己身上跑原实现（字段已抄齐）。 */
+                            if (template == null) {
+                                return chain.proceed();
+                            }
+                            return delegate(method, template, chain.getArgs());
                         } catch (Throwable error) {
                             HostMenuInjector.log("评论面板入口代理异常 " + method.getName()
                                     + " ← " + error);
+                            // 点击方法异常时吃掉，绝不 proceed 走模板的举报/收藏动作
+                            if (method.getReturnType() == void.class
+                                    && method.getParameterCount() == 1
+                                    && method.getParameterTypes()[0] == int.class
+                                    && ("LJJ".equals(method.getName())
+                                            || "LJJI".equals(method.getName()))) {
+                                return null;
+                            }
                             try {
                                 return chain.proceed();
                             } catch (Throwable ignored) {
@@ -1120,23 +1165,22 @@ final class CommentItemEntry {
     private static void remember(Object ours, Object template, boolean images, int count) {
         synchronized (OURS) {
             pruneTracked();
-            if (OURS.size() >= MAX_TRACKED) {
-                OURS.remove(0);
-            }
+            // 活条目不淘汰（审查条目 16）
             OURS.add(new Entry(ours, template, images, count));
         }
     }
 
-    /** 这一项克隆自哪个模板实例；拿不到就退回 hook 时捕获的那个。 */
-    private static Object templateOf(Object self, Object captured) {
-        Entry entry = entryOf(self);
-        if (entry != null) {
-            Object template = entry.template.get();
-            if (template != null) {
-                return template;
-            }
-        }
-        return captured;
+    /**
+     * 注入入口在 {@code sinceUptimeMs} 之后是否成功注入过。
+     *
+     * <p>悬浮按钮用（审查条目 36 双入口）：本次长按的面板里已经有注入项时
+     * 不再显示悬浮圆按钮；注入没挂上/没成功时悬浮按钮照常兜底。
+     * 留 300ms 余量：主线程卡顿时宿主注册面板可能略早于我们的长按抓取时刻；
+     * 余量再大就会误认上一个面板的注入、把兜底按钮也抑制掉。
+     */
+    static boolean injectedSince(long sinceUptimeMs) {
+        long at = lastInjectedAt;
+        return at != 0 && at >= sinceUptimeMs - 300L;
     }
 
     private static Entry entryOf(Object candidate) {
