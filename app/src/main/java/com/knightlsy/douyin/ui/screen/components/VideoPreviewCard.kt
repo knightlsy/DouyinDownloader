@@ -1,7 +1,13 @@
 package com.knightlsy.douyin.ui.screen.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +27,15 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.SubcomposeAsyncImage
 import com.knightlsy.douyin.data.ContentInfo
+import com.knightlsy.douyin.ui.components.AppToast
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.BgPrimaryButton
 import com.knightlsy.douyin.ui.components.bgGlassSurface
@@ -53,6 +64,7 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * [qualityOptions]/[selectedQuality]/[onQualityChange] 参数保留兼容
  * 调用方，[selectedQuality] 指向的标签即当前档位展示。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun VideoPreviewCard(
     video: ContentInfo.Video,
@@ -68,8 +80,12 @@ fun VideoPreviewCard(
     downloadLabel: String = "下载视频",
     /** 点元信息里的画质文字打开保存画质 sheet；不传则画质只是展示。 */
     onQualityClick: (() -> Unit)? = null,
+    /** 原分享链接（解析快照）；长按标题复制「标题 + 原链接」用，空则只复制标题。 */
+    originalUrl: String = "",
 ) {
     val c = LocalBgColors.current
+    val context = LocalContext.current
+    val titleInteraction = remember { MutableInteractionSource() }
     val qualityClick = onQualityClick
     val quality = qualityOptions.getOrNull(selectedQuality)
     val qualityLabel = quality?.first
@@ -147,6 +163,7 @@ fun VideoPreviewCard(
             Spacer(Modifier.width(13.dp))
 
             Column(Modifier.weight(1f)) {
+                // 长按标题复制「标题 + 原链接」（无可见按钮，隐藏入口）
                 Text(
                     text = video.title.ifBlank { "无标题" },
                     fontFamily = FontFamily.SansSerif,
@@ -156,6 +173,22 @@ fun VideoPreviewCard(
                     color = c.ink,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .semantics {
+                            contentDescription = "标题，长按复制标题和原链接"
+                        }
+                        .combinedClickable(
+                            interactionSource = titleInteraction,
+                            indication = null,
+                            onClick = {},
+                            onLongClick = {
+                                copyTitleAndLink(
+                                    context,
+                                    video.title.ifBlank { "无标题" },
+                                    originalUrl,
+                                )
+                            },
+                        ),
                 )
                 Spacer(Modifier.height(5.dp))
                 // 画质文字可点打开保存画质 sheet（与统计条同一入口）；
@@ -267,4 +300,12 @@ private fun MiniAction(text: String, modifier: Modifier, onClick: () -> Unit) {
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+/** 长按标题复制「标题 + 原链接」；原链接为空只复制标题。 */
+private fun copyTitleAndLink(context: Context, title: String, originalUrl: String) {
+    val text = if (originalUrl.isBlank()) title else "$title\n$originalUrl"
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText("douyin-title-link", text))
+    AppToast.show("已复制")
 }

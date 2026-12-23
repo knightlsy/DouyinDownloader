@@ -161,8 +161,10 @@ class MainViewModel @JvmOverloads constructor(
         // 启动恢复：残留的 pending 记录 = 上次进程死亡时未完成的下载。
         // 协程早已不存在，不能也不该恢复成「下载中」—— 只提示用户，然后清表，
         // 保证下一次启动不会重复弹同一条提示。
-        // 通知栏「取消下载」Action 回到这里（审查 27）
+        // 通知栏「取消下载」/「重试」Action 回到这里（审查 27）；
+        // retryDownload 自带状态守卫，非失败态任务点重试会被忽略。
         DownloadActionReceiver.cancelHandler = { taskId -> cancelDownload(taskId) }
+        DownloadActionReceiver.retryHandler = { taskId -> retryDownload(taskId) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val leftover = pendingTaskDao.getAll()
@@ -1407,6 +1409,7 @@ class MainViewModel @JvmOverloads constructor(
                         notificationHelper.showCompleted(
                             taskId, contentInfo.title, result.filePaths.size,
                             firstFile = result.filePaths.firstOrNull(),
+                            allFiles = result.filePaths,
                             mimeType = when (kind) {
                                 DownloadKind.AUDIO -> "audio/mpeg"
                                 DownloadKind.COVER -> "image/*"

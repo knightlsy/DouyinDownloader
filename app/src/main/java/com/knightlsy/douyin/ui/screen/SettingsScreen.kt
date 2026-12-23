@@ -550,7 +550,9 @@ fun SettingsScreen(
                 StaggerItem(1, downloadMoreOpen) {
                     SegmentedRow(
                         title = "移动网络下载",
-                        options = listOf("允许", "询问", "仅 WiFi"),
+                        // WARN 档行为是 toast 提醒后照常下载（不拦截确认），
+                        // 叫「提醒」才名实相符，原「询问」会误导以为要等确认。
+                        options = listOf("允许", "提醒", "仅 WiFi"),
                         selectedIndex = when (mobilePolicy) {
                             MobilePolicy.ALLOW -> 0
                             MobilePolicy.WARN -> 1
@@ -1367,6 +1369,16 @@ fun SettingsScreen(
                             MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
                         )
                         .padding(12.dp),
+                )
+                // 实时路径预览：按保存时同一套 sanitizeAlbum 清洗后展示，
+                // 输入带 / 等非法字符或清空时看到的就是实际落盘目录。
+                Spacer(Modifier.height(8.dp))
+                val previewAlbum = DownloadSettings.sanitizeAlbum(albumDraft)
+                Text(
+                    text = "Movies/$previewAlbum · Pictures/$previewAlbum",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
                 Spacer(Modifier.height(14.dp))
                 Row(Modifier.fillMaxWidth()) {

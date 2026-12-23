@@ -466,6 +466,10 @@ fun MainScreen(
                                     "下载视频"
                                 },
                                 onQualityClick = { showQualitySheet = true },
+                                // 原链接取解析快照 parsedUrl（contentInfo 无此字段；
+                                // 输入框可能已被改动），同 ViewModel 建任务的取法
+                                originalUrl = uiState.parsedUrl
+                                    ?: uiState.inputUrl.trim(),
                             )
 
                             is ContentInfo.ImageCollection -> CollectionPreviewCard(
@@ -488,6 +492,8 @@ fun MainScreen(
                                 },
                                 alreadyDownloaded =
                                     uiState.alreadyDownloadedFile != null,
+                                originalUrl = uiState.parsedUrl
+                                    ?: uiState.inputUrl.trim(),
                             )
 
                             else -> Unit

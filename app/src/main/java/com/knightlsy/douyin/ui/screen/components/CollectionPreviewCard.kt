@@ -1,7 +1,13 @@
 package com.knightlsy.douyin.ui.screen.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.knightlsy.douyin.data.ContentInfo
+import com.knightlsy.douyin.ui.components.AppToast
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.BgDisclosure
 import com.knightlsy.douyin.ui.components.BgGlassTier
@@ -58,6 +68,7 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * 网格不用 LazyVerticalGrid：本卡在 LazyColumn 里，嵌套滚动会崩，
  * 用 Column + 手动 chunked(3)。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CollectionPreviewCard(
     collection: ContentInfo.ImageCollection,
@@ -78,8 +89,12 @@ fun CollectionPreviewCard(
     onDownloadSelected: (() -> Unit)? = null,
     /** 已下载过时主按钮文案改「再下载一份」。 */
     alreadyDownloaded: Boolean = false,
+    /** 原分享链接（解析快照）；长按标题复制「标题 + 原链接」用，空则只复制标题。 */
+    originalUrl: String = "",
 ) {
     val c = LocalBgColors.current
+    val context = LocalContext.current
+    val titleInteraction = remember { MutableInteractionSource() }
     val downloadSelected = onDownloadSelected
     val total = collection.imageUrls.size
     var expanded by rememberSaveable(collection.id) { mutableStateOf(false) }
@@ -93,7 +108,7 @@ fun CollectionPreviewCard(
             .bgGlassSurface(BgRadius.r3, BgGlassTier.INTERACTIVE)
             .padding(14.dp),
     ) {
-        // 标题 + 作者
+        // 标题 + 作者（长按标题复制「标题 + 原链接」，无可见按钮）
         Text(
             text = collection.title.ifBlank { "无标题" },
             fontFamily = FontFamily.SansSerif,
@@ -103,6 +118,22 @@ fun CollectionPreviewCard(
             color = c.ink,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .semantics {
+                    contentDescription = "标题，长按复制标题和原链接"
+                }
+                .combinedClickable(
+                    interactionSource = titleInteraction,
+                    indication = null,
+                    onClick = {},
+                    onLongClick = {
+                        copyTitleAndLink(
+                            context,
+                            collection.title.ifBlank { "无标题" },
+                            originalUrl,
+                        )
+                    },
+                ),
         )
         Spacer(Modifier.height(5.dp))
         Text(
@@ -386,4 +417,12 @@ private fun GridCell(
             modifier = Modifier.align(Alignment.TopEnd),
         )
     }
+}
+
+/** 长按标题复制「标题 + 原链接」；原链接为空只复制标题。 */
+private fun copyTitleAndLink(context: Context, title: String, originalUrl: String) {
+    val text = if (originalUrl.isBlank()) title else "$title\n$originalUrl"
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText("douyin-title-link", text))
+    AppToast.show("已复制")
 }

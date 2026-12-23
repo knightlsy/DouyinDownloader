@@ -42,6 +42,8 @@ import com.knightlsy.douyin.data.DownloadKind
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.data.HistoryFiles
+import com.knightlsy.douyin.data.humanizeError
+import com.knightlsy.douyin.ui.formatBytes
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.BgProgressLine
 import com.knightlsy.douyin.ui.components.bgGlassSurface
@@ -177,6 +179,15 @@ fun TaskCard(
                                 append("/")
                                 append(task.totalFiles)
                             }
+                            // 失败/部分完成带重试次数：用户能看出已经试过几次，
+                            // 不会无休止点重试（retryCount 由 retryDownload 累加）。
+                            if ((task.status == DownloadStatus.FAILED || isPartial) &&
+                                task.retryCount > 0
+                            ) {
+                                append(" · 已重试 ")
+                                append(task.retryCount)
+                                append(" 次")
+                            }
                         },
                         fontSize = 11.5.sp,
                         color = c.ink3,
@@ -190,7 +201,14 @@ fun TaskCard(
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "已保存到 $location · ${task.downloadedFiles.size} 个文件",
+                        text = buildString {
+                            append("已保存到 $location · ${task.downloadedFiles.size} 个文件")
+                            // totalBytes 来自下载进度上报，总大小未知时为 0 不显示。
+                            if (task.totalBytes > 0) {
+                                append(" · ")
+                                append(formatBytes(task.totalBytes))
+                            }
+                        },
                         fontSize = 11.5.sp,
                         color = c.ink3,
                         maxLines = 1,
@@ -363,32 +381,7 @@ private fun CoverFallbackLabel(type: ContentType) {
     }
 }
 
-/**
- * 把常见错误码翻译成一句处置建议。
- *
- * 不编造原因 —— 只在能确定的情形下给建议，其余情况让原文说话。
- */
-private fun humanizeError(raw: String?): String {
-    if (raw.isNullOrBlank()) return "下载失败"
-    // 已是中文处置文案（仅 WiFi/权限/空间等上游写好的人话）直接透传，
-    // 不再被吞成「下载失败，可重试一次」——处置办法就在原文里。
-    if (raw.any { it in '\u4e00'..'\u9fff' }) return raw
-    val m = raw.lowercase()
-    return when {
-        // 403/404 也可能是限流/地址过期，文案留余地；图集也走这里，说「作品」
-        "403" in raw -> "下载地址可能已失效（HTTP 403），可重试一次；仍失败可能是作品已删除、设为私密或访问受限"
-        "404" in raw -> "内容可能不存在（HTTP 404），也可能是地址已失效，可重试一次"
-        "timeout" in m || "timed out" in m -> "请求超时，检查网络后重试"
-        "space" in m || "enospc" in m -> "存储空间不足，清理后重试"
-        "permission" in m || "eacces" in m ->
-            "没有存储权限，文件无法保存到相册。请在系统设置里允许「存储」权限后重试"
-        "unable to resolve host" in m || "unknownhost" in m || "network" in m ||
-            "connect" in m || "socket" in m ->
-            "网络连接失败，检查 WiFi 或流量后重试"
-        else -> "下载失败，可重试一次"
-    }
-}
-
+// humanizeError 已提为 data 包 internal，与失败通知共用一份（见 DownloadNotificationHelper.kt）。
 
 private fun formatSpeed(bytesPerSec: Long): String = when {
     bytesPerSec >= 1024 * 1024 -> String.format("%.1f MB/s", bytesPerSec / 1048576.0)
@@ -402,16 +395,17 @@ private fun openTaskFile(
     task: DownloadTask,
     share: Boolean,
 ) {
-    val first = task.downloadedFiles.firstOrNull() ?: return
-    val uri = when {
-        first.startsWith("content://") -> android.net.Uri.parse(first)
-        first.startsWith("/") -> runCatching {
+    fun fileUri(path: String): android.net.Uri? = when {
+        path.startsWith("content://") -> android.net.Uri.parse(path)
+        path.startsWith("/") -> runCatching {
             androidx.core.content.FileProvider.getUriForFile(
-                context, "${context.packageName}.fileprovider", java.io.File(first)
+                context, "${context.packageName}.fileprovider", java.io.File(path)
             )
         }.getOrNull()
         else -> null
     }
+    val first = task.downloadedFiles.firstOrNull() ?: return
+    val uri = fileUri(first)
     if (uri == null) {
         AppToast.show("文件位置不可用")
         return
@@ -422,7 +416,30 @@ private fun openTaskFile(
         DownloadKind.CONTENT ->
             if (task.type == ContentType.IMAGE_COLLECTION) "image/*" else "video/mp4"
     }
-    val intent = if (share) {
+    // 图集分享带全部文件（SEND_MULTIPLE），单文件保持 SEND；
+    // 打开仍只打开第一张。
+    val shareUris = if (share) {
+        task.downloadedFiles.mapNotNull { fileUri(it) }.ifEmpty { listOf(uri) }
+    } else {
+        listOf(uri)
+    }
+    val intent = if (share && shareUris.size > 1) {
+        android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mime
+            putParcelableArrayListExtra(
+                android.content.Intent.EXTRA_STREAM, ArrayList(shareUris)
+            )
+            // 多 Uri 的读权限靠 ClipData 逐个授权，只挂 FLAG 只会放行第一个。
+            clipData = android.content.ClipData(
+                "分享", arrayOf(mime), android.content.ClipData.Item(shareUris.first()),
+            ).apply {
+                shareUris.drop(1).forEach {
+                    addItem(android.content.ClipData.Item(it))
+                }
+            }
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    } else if (share) {
         android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = mime
             putExtra(android.content.Intent.EXTRA_STREAM, uri)

@@ -83,10 +83,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -240,6 +245,51 @@ fun HistoryScreen(
         if (searchQuery == viewModel.query.value) return@LaunchedEffect
         delay(300)
         viewModel.setFilter(searchQuery, viewModel.typeFilter.value)
+    }
+
+    // 查看/分享共用：先 IO resolve 出尚存文件并校准缺失数，
+    // 全缺时只提示不打开空查看器/空分享（详情 pill 与行封面直达共用）。
+    val viewHistoryItem: (DownloadHistoryItem) -> Unit = { shown ->
+        scope.launch {
+            try {
+                val existing = withContext(Dispatchers.IO) {
+                    shown.downloadedFiles.mapNotNull { entry ->
+                        HistoryFiles.resolve(context, entry)
+                    }
+                }
+                missingCounts = missingCounts +
+                    (shown.id to (shown.downloadedFiles.size - existing.size))
+                if (existing.isEmpty()) {
+                    AppToast.show("本地文件已不存在")
+                } else {
+                    detailItem = null
+                    viewingItem = shown.copy(downloadedFiles = existing)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+    val shareHistoryItem: (DownloadHistoryItem) -> Unit = { shown ->
+        scope.launch {
+            try {
+                val existing = withContext(Dispatchers.IO) {
+                    shown.downloadedFiles.mapNotNull { entry ->
+                        HistoryFiles.resolve(context, entry)
+                    }
+                }
+                missingCounts = missingCounts +
+                    (shown.id to (shown.downloadedFiles.size - existing.size))
+                if (existing.isEmpty()) {
+                    AppToast.show("本地文件已不存在，无法分享")
+                } else {
+                    // 部分缺失只分享尚存的；不关详情，分享面板返回后还在
+                    shareHistoryFiles(context, shown, existing)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
     }
 
     // 滚动接近底部（还剩 10 条）时取下一页
@@ -572,6 +622,7 @@ fun HistoryScreen(
                         items(items, key = { it.id }) { item ->
                             HistoryItemRow(
                                 item = item,
+                                query = searchQuery,
                                 isSelected = item.id in selectedIds,
                                 isSelectMode = isSelectMode,
                                 missingCount = missingCounts[item.id] ?: 0,
@@ -593,6 +644,22 @@ fun HistoryScreen(
                                         viewModel.toggleSelect(item.id)
                                     } else {
                                         viewModel.toggleSelect(item.id)
+                                    }
+                                },
+                                onCoverClick = {
+                                    val missing = missingCounts[item.id] ?: 0
+                                    when {
+                                        // 多选时封面点击仍是勾选，不直达查看
+                                        isSelectMode -> viewModel.toggleSelect(item.id)
+                                        // 已知无本地文件：开详情看说明/重下，
+                                        // 不直达一个必然空的查看器
+                                        item.downloadedFiles.isEmpty() ||
+                                            missing >= item.downloadedFiles.size -> {
+                                            detailConfirmDelete = false
+                                            detailItem = item
+                                            lastDetailItem = item
+                                        }
+                                        else -> viewHistoryItem(item)
                                     }
                                 },
                             )
@@ -703,29 +770,12 @@ fun HistoryScreen(
                                     viewModel.exitSelectMode()
                                     onReparse(shown.originalUrl)
                                 },
-                                onView = {
-                                    scope.launch {
-                                        try {
-                                            val existing = withContext(Dispatchers.IO) {
-                                                shown.downloadedFiles.mapNotNull { entry ->
-                                                    HistoryFiles.resolve(context, entry)
-                                                }
-                                            }
-                                            // 查看时顺手校准状态（全缺/部分缺）
-                                            missingCounts = missingCounts +
-                                                (shown.id to
-                                                    (shown.downloadedFiles.size - existing.size))
-                                            if (existing.isEmpty()) {
-                                                AppToast.show("本地文件已不存在")
-                                            } else {
-                                                detailItem = null
-                                                viewingItem =
-                                                    shown.copy(downloadedFiles = existing)
-                                            }
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        }
-                                    }
+                                onView = { viewHistoryItem(shown) },
+                                onShare = { shareHistoryItem(shown) },
+                                onAuthorClick = {
+                                    // 作者名填入搜索框，复用防抖过滤；关详情
+                                    searchQuery = shown.author
+                                    detailItem = null
                                 },
                                 onDelete = { deleteFiles ->
                                     detailItem = null
@@ -834,6 +884,101 @@ private fun typeLabelOf(type: ContentType?): String = when (type) {
 private fun copyToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("douyin-link", text))
+}
+
+/**
+ * 搜索高亮：标题/作者行里与 query 匹配的片段（不分大小写、全量出现）
+ * 用主题 accent 色 + 淡底 + 加粗标出；无 query 原样返回。
+ * accent 是黑白主色，只换字色与正文几乎无差，故叠淡底才看得见。
+ */
+private fun highlightedText(text: String, query: String, accent: Color): AnnotatedString {
+    val q = query.trim()
+    if (q.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        var start = 0
+        while (true) {
+            val idx = text.indexOf(q, start, ignoreCase = true)
+            if (idx < 0) {
+                append(text.substring(start))
+                break
+            }
+            append(text.substring(start, idx))
+            withStyle(
+                SpanStyle(
+                    color = accent,
+                    background = accent.copy(alpha = 0.14f),
+                    fontWeight = FontWeight.ExtraBold,
+                )
+            ) {
+                append(text.substring(idx, idx + q.length))
+            }
+            start = idx + q.length
+        }
+    }
+}
+
+/**
+ * 分享历史文件（同 TaskCard.openTaskFile 的 Uri 逻辑）：
+ * content:// 直用，旧式路径经 FileProvider；单文件 SEND、多文件
+ * SEND_MULTIPLE。[files] 是已 resolve 的尚存文件（部分缺失只分享这些）。
+ */
+private fun shareHistoryFiles(
+    context: Context,
+    item: DownloadHistoryItem,
+    files: List<String>,
+) {
+    val uris = files.mapNotNull { entry ->
+        when {
+            entry.startsWith("content://") -> android.net.Uri.parse(entry)
+            entry.startsWith("/") -> runCatching {
+                androidx.core.content.FileProvider.getUriForFile(
+                    context, "${context.packageName}.fileprovider", java.io.File(entry)
+                )
+            }.getOrNull()
+            else -> null
+        }
+    }
+    if (uris.isEmpty()) {
+        AppToast.show("文件位置不可用")
+        return
+    }
+    val mime = when (item.contentType) {
+        ContentType.VIDEO -> "video/*"
+        ContentType.IMAGE_COLLECTION -> "image/*"
+        ContentType.AUDIO -> "audio/*"
+        // 实况可能是图+视频混合，多文件不写死 image/* 免得目标应用拒收
+        ContentType.LIVE -> if (uris.size > 1) "*/*" else "image/*"
+    }
+    val intent = if (uris.size == 1) {
+        android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(android.content.Intent.EXTRA_STREAM, uris.first())
+        }
+    } else {
+        android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mime
+            putParcelableArrayListExtra(
+                android.content.Intent.EXTRA_STREAM,
+                ArrayList(uris),
+            )
+        }
+    }
+    intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    // 多文件时 FLAG 只覆盖 data，EXTRA_STREAM 里的每个 Uri 靠 ClipData 授权
+    intent.clipData = ClipData(
+        "分享文件",
+        arrayOf(mime),
+        ClipData.Item(uris.first()),
+    ).apply {
+        uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+    }
+    runCatching {
+        context.startActivity(
+            android.content.Intent.createChooser(intent, "分享")
+        )
+    }.onFailure {
+        AppToast.show("没有可用的应用分享这个文件")
+    }
 }
 
 /** 搜索放大镜（图标包只有核心集，自绘避免引 extended）。 */
@@ -1023,18 +1168,23 @@ private fun SelectCircle(checked: Boolean) {
 @Composable
 private fun HistoryItemRow(
     item: DownloadHistoryItem,
+    /** 当前搜索词，标题/作者行高亮匹配片段；空 = 不高亮。 */
+    query: String,
     isSelected: Boolean,
     isSelectMode: Boolean,
     /** 缺失文件数：0 全在，== 文件总数 全没了，中间值部分缺失。 */
     missingCount: Int,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    /** 封面单击：非多选直达查看内容，多选仍勾选（调用方分流）。 */
+    onCoverClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
     val c = LocalBgColors.current
     val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     val rowInteraction = remember { MutableInteractionSource() }
+    val coverInteraction = remember { MutableInteractionSource() }
     val typeLabel = typeLabelOf(item.contentType)
 
     // 选择圈宽度 0→24dp 平滑撑开（样机 .check 的 width 过渡），行内容不跳
@@ -1076,14 +1226,33 @@ private fun HistoryItemRow(
                 }
             }
 
-            HistoryCover(item = item, typeLabel = typeLabel)
+            // 封面单独可点（46×58 触控区够大）：单击直达查看，
+            // 长按仍走行长按进多选，不被封面吞掉
+            Box(
+                Modifier
+                    .semantics {
+                        contentDescription =
+                            if (isSelectMode) "选择这条记录" else "查看内容"
+                    }
+                    .combinedClickable(
+                        interactionSource = coverInteraction,
+                        indication = null,
+                        onClick = onCoverClick,
+                        onLongClick = onLongClick,
+                    )
+                    .pressFeedbackOnly(coverInteraction, pressedScale = 0.96f)
+            ) {
+                HistoryCover(item = item, typeLabel = typeLabel)
+            }
 
             Spacer(Modifier.width(13.dp))
 
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = item.title.ifBlank { "无标题" },
+                        text = highlightedText(
+                            item.title.ifBlank { "无标题" }, query, c.accent,
+                        ),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         color = scheme.onSurface,
@@ -1102,10 +1271,14 @@ private fun HistoryItemRow(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = buildString {
-                        append("@${item.author.ifBlank { "未知作者" }} · $typeLabel · ")
-                        append(timeFormat.format(Date(item.downloadTime)))
-                    },
+                    text = highlightedText(
+                        buildString {
+                            append("@${item.author.ifBlank { "未知作者" }} · $typeLabel · ")
+                            append(timeFormat.format(Date(item.downloadTime)))
+                        },
+                        query,
+                        c.accent,
+                    ),
                     fontSize = 11.5.sp,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1243,6 +1416,9 @@ private fun HistoryDetailSheet(
     onCopyLink: () -> Unit,
     onResave: () -> Unit,
     onView: () -> Unit,
+    onShare: () -> Unit,
+    /** 作者名点击：以作者名搜索（作者为空时不触发）。 */
+    onAuthorClick: () -> Unit,
     onDelete: (deleteFiles: Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1315,31 +1491,77 @@ private fun HistoryDetailSheet(
                         }
                     }
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "@${item.author.ifBlank { "未知作者" }} · $typeLabel · " +
-                            timeFormat.format(Date(item.downloadTime)) +
-                            when {
-                                fileMissing -> " · 文件已不存在"
-                                partiallyMissing ->
-                                    " · 部分文件已不存在（缺 $missingCount/${item.downloadedFiles.size}）"
-                                else -> ""
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // 作者名可点 → 以作者名搜索；为空只展示「未知作者」
+                        if (item.author.isNotBlank()) {
+                            Text(
+                                text = "@${item.author}",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = c.accent,
+                                textDecoration = TextDecoration.Underline,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .pressable(onClick = onAuthorClick)
+                                    .padding(horizontal = 2.dp, vertical = 6.dp),
+                            )
+                        } else {
+                            Text(
+                                text = "@未知作者",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        Text(
+                            text = " · $typeLabel · " +
+                                timeFormat.format(Date(item.downloadTime)),
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    if (fileMissing || partiallyMissing) {
+                        // 缺失说明独占一行不被省略号截掉；分享 pill 也
+                        // 因此不显示（全缺）/只分享尚存（部分缺）
+                        Text(
+                            text = if (fileMissing) {
+                                "文件已不存在"
+                            } else {
+                                "部分文件已不存在（缺 $missingCount/${item.downloadedFiles.size}）"
                             },
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                        color = scheme.onSurfaceVariant,
-                        // 元信息允许换行：「文件已不存在」被省略号截掉
-                        // 等于没提示，宁可多占一行
-                    )
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 
+            // 查看 + 分享并排（原查看整宽一行拆两半，不新增行高）；
+            // 仅记录/文件全缺时整行不显示，元信息已说明原因
             if (!recordOnly && !fileMissing) {
                 Spacer(Modifier.height(14.dp))
-                HistoryPillButton(
-                    text = "查看内容",
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = onView,
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HistoryPillButton(
+                        text = "查看内容",
+                        modifier = Modifier.weight(1f),
+                        onClick = onView,
+                    )
+                    HistoryPillButton(
+                        text = "分享",
+                        modifier = Modifier.weight(1f),
+                        onClick = onShare,
+                    )
+                }
             }
 
             Spacer(Modifier.height(10.dp))

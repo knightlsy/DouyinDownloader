@@ -11,9 +11,10 @@ import com.knightlsy.douyin.MainActivity
  * 下载通知的接收器（审查 27 + 完成通知点开文件）。
  *
  * 通知的 PendingIntent 只能发广播/启动 Activity，够不到 ViewModel；
- * 取消动作经进程内 handler 转交：MainViewModel 初始化时注册
- * [cancelHandler]，接收器把 taskId 交给它。进程被杀后 handler 为空，
- * 点取消无操作（任务本就不在了），不崩。
+ * 取消/重试动作经进程内 handler 转交：MainViewModel 初始化时注册
+ * [cancelHandler] / [retryHandler]，接收器把 taskId 交给它。进程被杀后
+ * handler 为空：点取消无操作（任务本就不在了）；点重试回退打开 App，
+ * 让用户在任务列表里手动重试，不崩也不点了没反应。
  *
  * 打开文件走广播中转而不是 PendingIntent 直达 ACTION_VIEW：
  * 设备上没有能打开该类型的应用时，直达会静默失败（点了没反应），
@@ -23,6 +24,7 @@ import com.knightlsy.douyin.MainActivity
 class DownloadActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_CANCEL = "com.knightlsy.douyin.action.CANCEL_DOWNLOAD"
+        const val ACTION_RETRY = "com.knightlsy.douyin.action.RETRY_DOWNLOAD"
         const val ACTION_OPEN_FILE = "com.knightlsy.douyin.action.OPEN_DOWNLOADED_FILE"
         const val EXTRA_TASK_ID = "task_id"
         const val EXTRA_FILE_URI = "file_uri"
@@ -30,6 +32,9 @@ class DownloadActionReceiver : BroadcastReceiver() {
 
         @Volatile
         var cancelHandler: ((String) -> Unit)? = null
+
+        @Volatile
+        var retryHandler: ((String) -> Unit)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -37,6 +42,14 @@ class DownloadActionReceiver : BroadcastReceiver() {
             ACTION_CANCEL -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
                 cancelHandler?.invoke(taskId)
+            }
+            ACTION_RETRY -> {
+                val taskId = intent.getStringExtra(EXTRA_TASK_ID)
+                val handler = retryHandler
+                // 进程被杀后 handler 为空、任务也不在内存里：回退打开 App，
+                // 不静默吞掉这次点击。
+                if (taskId == null || handler == null) openApp(context)
+                else handler.invoke(taskId)
             }
             ACTION_OPEN_FILE -> openFile(context, intent)
         }
