@@ -36,14 +36,15 @@ import kotlin.math.sin
  * 不用全屏 RenderEffect 模糊（API 31+ 才有且每帧全屏模糊功耗高，
  * 柔边渐变在所有版本上视觉等价、成本只有 4 次径向填充）。
  *
- * 深浅两套独立参数（颜色 / 透明度 / 漂移路径 / 周期都不同）：
- *  - 浅色：暖橙 / 天蓝 / 薄荷 / 淡紫，Multiply 叠加，像光透过毛玻璃；
- *  - 深色：石墨底上橙 / 蓝 / 绿 / 紫发光，Screen 叠加。
+ * 深浅两套独立参数（颜色 / 透明度 / 漂移路径 / 周期都不同），同色相同族：
+ *  - 浅色粉彩：蜜桃橙 / 雾蓝 / 薄荷（高明度低饱和），Multiply 叠加；
+ *  - 深色深邃：熔橙 / 钴蓝 / 翡翠（低明度高饱和），Screen 发光。
+ * 一眼是同一套光效的昼夜两面，不是换配色。
  * 切换时用 420ms 的 mix 因子在两套参数间插值，与主题补间同步，不闪。
  *
- * 流动：位置是多频正弦组合（主频周期 10–14s，肉眼能看出实时流动；
- * 叠加慢频漂移与色相 A→B 缓变，轨迹不机械往复）。相位种子取墙钟，
- * 每次打开、不同时段光晕构图都不同。
+ * 流动：位置是多频正弦组合（主频周期 7.5–9s，位移跨大半屏，
+ * 肉眼明确看出实时流动；叠加慢频漂移与色相 A→B 缓变，轨迹不机械往复）。
+ * 相位种子取墙钟，每次打开、不同时段光晕构图都不同。
  *
  * 功耗：帧率节流到约 30fps（光晕慢速运动足够）；时间状态只在 drawBehind
  * 里读，重绘不触发重组，列表滚动不受影响；切后台暂停；系统减少动态
@@ -67,33 +68,27 @@ private data class AuroraBlob(
 )
 
 private val LightBlobs = listOf(
-    // 暖橙：左上，漂移幅度最大
-    AuroraBlob(0.16f, 0.08f, 0.17f, 0.10f, 11f, 13f, 0.0f, 0.95f, 8f,
-        Color(0xFFFFB37A), Color(0xFFFF9E8A), 0.62f),
-    // 天蓝：右侧中部
-    AuroraBlob(0.90f, 0.34f, 0.14f, 0.16f, 12.5f, 10.5f, 2.1f, 1.05f, 9f,
-        Color(0xFF8EC5FF), Color(0xFF7AD0E8), 0.55f),
+    // 蜜桃橙：左上，大范围漂移
+    AuroraBlob(0.18f, 0.12f, 0.30f, 0.20f, 8f, 9f, 0.0f, 0.95f, 6f,
+        Color(0xFFFFC49B), Color(0xFFFFB8A8), 0.70f),
+    // 雾蓝：右侧
+    AuroraBlob(0.86f, 0.36f, 0.28f, 0.26f, 8.5f, 7.5f, 2.1f, 1.05f, 6.5f,
+        Color(0xFFA8D4F5), Color(0xFFA8E4F0), 0.65f),
     // 薄荷：左下
-    AuroraBlob(0.28f, 0.90f, 0.18f, 0.09f, 13.5f, 11.5f, 4.2f, 0.85f, 7.5f,
-        Color(0xFF9FE8C4), Color(0xFFB8F0D0), 0.50f),
-    // 淡紫：右下，最淡，补构图演化
-    AuroraBlob(0.80f, 0.84f, 0.12f, 0.12f, 10f, 14f, 1.3f, 0.80f, 8.5f,
-        Color(0xFFC9B8FF), Color(0xFFFFB8D9), 0.40f),
+    AuroraBlob(0.30f, 0.88f, 0.32f, 0.18f, 9f, 8f, 4.2f, 0.85f, 5.5f,
+        Color(0xFFB5ECD2), Color(0xFFC8F0DC), 0.60f),
 )
 
 private val DarkBlobs = listOf(
-    // 橙光：左上，比浅色更靠边、周期更短
-    AuroraBlob(0.10f, 0.04f, 0.15f, 0.09f, 10f, 12f, 0.7f, 0.90f, 7f,
-        Color(0xFFFF8A3D), Color(0xFFFF6B4A), 0.38f),
-    // 蓝光：右侧
-    AuroraBlob(0.94f, 0.28f, 0.12f, 0.15f, 11.5f, 9.5f, 2.8f, 1.00f, 8f,
-        Color(0xFF3D7BFF), Color(0xFF2FB8E8), 0.40f),
-    // 绿光：左下
-    AuroraBlob(0.22f, 0.94f, 0.16f, 0.08f, 12.5f, 10.5f, 4.9f, 0.80f, 7f,
-        Color(0xFF1FD68A), Color(0xFF22B573), 0.30f),
-    // 紫光：右下
-    AuroraBlob(0.86f, 0.88f, 0.11f, 0.11f, 9.5f, 13f, 1.9f, 0.78f, 8f,
-        Color(0xFF7A5CFF), Color(0xFFB44AFF), 0.32f),
+    // 熔橙：与蜜桃橙同色相的深邃发光版
+    AuroraBlob(0.14f, 0.08f, 0.30f, 0.20f, 7.5f, 8.5f, 0.7f, 0.90f, 5.5f,
+        Color(0xFFE85D04), Color(0xFFDC2F02), 0.45f),
+    // 钴蓝：与雾蓝同色相
+    AuroraBlob(0.90f, 0.32f, 0.28f, 0.26f, 8f, 7.5f, 2.8f, 1.00f, 6f,
+        Color(0xFF1D4ED8), Color(0xFF0284C7), 0.48f),
+    // 翡翠：与薄荷同色相
+    AuroraBlob(0.26f, 0.92f, 0.32f, 0.18f, 8.5f, 8f, 4.9f, 0.80f, 5.5f,
+        Color(0xFF059669), Color(0xFF0D9488), 0.40f),
 )
 
 /** 玻璃层不透明度：浅色压雾更重保对比度，深色轻压保发光感。 */
