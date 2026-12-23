@@ -60,6 +60,15 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     private val _hasAny = MutableStateFlow(false)
     val hasAny: StateFlow<Boolean> = _hasAny.asStateFlow()
 
+    /**
+     * 全部历史总数（不受搜索/类型过滤影响），大标题下「共 N 个」与
+     * 清空确认的条数用。null = 还没读到。Repository 没有 count 接口，
+     * loadHistory 时用 getAll().size 取（合并结果有缓存，代价一次合并）；
+     * 删除/清空成功后按结果条数增减，不再全量重读。
+     */
+    private val _totalCount = MutableStateFlow<Int?>(null)
+    val totalCount: StateFlow<Int?> = _totalCount.asStateFlow()
+
     private val _hasMore = MutableStateFlow(false)
     val hasMore: StateFlow<Boolean> = _hasMore.asStateFlow()
 
@@ -121,15 +130,20 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         loadJob = viewModelScope.launch {
             if (showLoading) _isLoading.value = true
             try {
-                val (page, any) = withContext(Dispatchers.IO) {
+                val (page, any, total) = withContext(Dispatchers.IO) {
                     repository.invalidateModuleCache()
-                    repository.getPage(query, type, limit, 0) to repository.hasAny()
+                    Triple(
+                        repository.getPage(query, type, limit, 0),
+                        repository.hasAny(),
+                        repository.getAll().size,
+                    )
                 }
                 // 过滤条件中途变了，这页结果作废（新条件已另起一查）
                 if (query != _query.value || type != _typeFilter.value) return@launch
                 _items.value = page.items
                 _hasMore.value = page.hasMore
                 _hasAny.value = any
+                _totalCount.value = total
                 _totalFiltered.value = if (page.hasMore) null else page.items.size
                 nextOffset = limit
                 hasLoadedOnce = true
@@ -302,7 +316,15 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
      * [deleteFiles] 为 true 时同时删本地文件（条目 29，默认不删由 UI 保证）。
      */
     fun deleteSelected(deleteFiles: Boolean = false) {
-        val ids = _selectedIds.value
+        deleteItems(_selectedIds.value, deleteFiles, exitSelect = true)
+    }
+
+    /** 详情面板删单条：不进/不出选择模式，其余语义同 [deleteSelected]。 */
+    fun deleteOne(id: String, deleteFiles: Boolean = false) {
+        deleteItems(setOf(id), deleteFiles, exitSelect = false)
+    }
+
+    private fun deleteItems(ids: Set<String>, deleteFiles: Boolean, exitSelect: Boolean) {
         if (ids.isEmpty()) return
         _error.value = null
         // 删除前取消在途加载，避免旧页结果把删掉的记录带回来
@@ -314,12 +336,16 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         val loadedCount = snapshotItems.size
         _items.value = snapshotItems.filter { it.id !in ids }
         _totalFiltered.value = snapshotTotal?.let { (it - ids.size).coerceAtLeast(0) }
-        exitSelectMode()
+        if (exitSelect) exitSelectMode()
         viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     repository.delete(ids, deleteFiles)
                 }
+                _totalCount.value = _totalCount.value?.let {
+                    (it - result.records).coerceAtLeast(0)
+                }
+                if (_totalCount.value == 0) _hasAny.value = false
                 _message.value = buildString {
                     append("已删除 ${result.records} 条记录")
                     if (deleteFiles) {
@@ -370,6 +396,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 _items.value = emptyList()
                 _hasMore.value = false
                 _hasAny.value = false
+                _totalCount.value = 0
                 _totalFiltered.value = 0
                 nextOffset = PAGE_SIZE
                 _message.value = buildString {

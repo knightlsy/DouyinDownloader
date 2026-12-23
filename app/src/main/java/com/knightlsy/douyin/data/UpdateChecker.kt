@@ -12,6 +12,8 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -393,6 +395,58 @@ class UpdateChecker(private val context: Context) {
         )
     }
 
+    /** 更新日志一条：版本号 + 该版自己的更新内容（纯文本）。 */
+    data class ChangelogVersion(val version: String, val notes: String)
+
+    /**
+     * 拉最近几个版本的更新日志（关于页用）。
+     *
+     * 与检查更新分开：检查只关心「有没有新版」，日志要的是历史版本列表。
+     * GitHub 直连失败退镜像；都失败返回空，界面只显示当前版本行。
+     * 正文切分/清理复用 [ReleaseNotes] 同一套规则。
+     */
+    suspend fun fetchChangelog(limit: Int = 6): List<ChangelogVersion> =
+        withContext(Dispatchers.IO) {
+            for (apiUrl in listOf(GITHUB_RELEASES_API, MIRROR_RELEASES_API)) {
+                try {
+                    val request = Request.Builder()
+                        .url(apiUrl)
+                        .header("Accept", "application/vnd.github+json")
+                        .build()
+                    val entries = newCall(client, request, null).execute().use { response ->
+                        if (!response.isSuccessful) return@use null
+                        val json = response.body?.string() ?: return@use null
+                        gson.fromJson(json, Array<GithubRelease?>::class.java)
+                            ?.filterNotNull()?.map { it.toEntry() }
+                    } ?: continue
+                    val versions = entries
+                        .filter { ReleaseNotes.isUsable(it) }
+                        .distinctBy { ReleaseNotes.normalizeVersion(it.tagName) }
+                        .sortedWith(
+                            Comparator { a, b ->
+                                ReleaseNotes.compareVersions(
+                                    ReleaseNotes.normalizeVersion(b.tagName),
+                                    ReleaseNotes.normalizeVersion(a.tagName),
+                                )
+                            }
+                        )
+                        .take(limit)
+                        .mapNotNull { entry ->
+                            val version = ReleaseNotes.normalizeVersion(entry.tagName)
+                            val notes = ReleaseNotes.toPlainText(
+                                ReleaseNotes.extractOwnSection(entry.body, version)
+                            )
+                            if (notes.isBlank()) null
+                            else ChangelogVersion(version, notes)
+                        }
+                    if (versions.isNotEmpty()) return@withContext versions
+                } catch (e: Exception) {
+                    Log.w(TAG, "fetchChangelog error: ${e.message?.take(60)}")
+                }
+            }
+            emptyList()
+        }
+
     /**
      * 下载端点：名字 + 地址 + 实测速度。给界面显示"从哪条线路下"用。
      */
@@ -477,6 +531,69 @@ class UpdateChecker(private val context: Context) {
             }
     }
 
+    /**
+     * 一条下载线路的测速结果，给更新页「下载线路」行显示与手动选线用。
+     *
+     * [latencyMs] / [speedKbps] 为 null = 这条线没测通（或本会话已失败被排除）。
+     * 名字是给用户看的「线路一/二/三」，[detail] 是它背后的实际通道。
+     */
+    data class LineProbe(
+        val name: String,
+        val detail: String,
+        val url: String,
+        val latencyMs: Long?,
+        val speedKbps: Long?,
+    ) {
+        val available: Boolean get() = speedKbps != null
+    }
+
+    /**
+     * 更新页展示的三条线路（自动竞速仍走 [resolveFastest] 的全部候选，不受这里影响）。
+     * 顺序固定：线路一自建代理、线路二 GitHub 直连、线路三公共镜像。
+     */
+    private fun displayCandidates(downloadUrl: String): List<Candidate> {
+        val all = buildCandidates(extractGithubUrl(downloadUrl), downloadUrl)
+        if (all.size <= 1) return all
+        val selfHosted = all.firstOrNull { it.name == SELF_HOSTED_NAME }
+        val direct = all.firstOrNull { !it.isMirror }
+        val mirror = all.firstOrNull { it.isMirror && it.name != SELF_HOSTED_NAME }
+        return listOfNotNull(selfHosted, direct, mirror)
+    }
+
+    /** 线路序号名：线路一/二/三。界面与下载中提示共用同一套叫法。 */
+    fun lineDisplayName(downloadUrl: String, endpointName: String): String {
+        val idx = displayCandidates(downloadUrl).indexOfFirst { it.name == endpointName }
+        return when (idx) {
+            0 -> "线路一"
+            1 -> "线路二"
+            2 -> "线路三"
+            else -> endpointName
+        }
+    }
+
+    /**
+     * 并发测速三条展示线路，全部测完（或各自超时）才返回，顺序与展示一致。
+     * 复用选线竞速同一套 [probeSpeed] 样本探测；已失败被排除的线路不真测，
+     * 直接报不可用，免得用户手动又选回坏线。
+     */
+    suspend fun probeLines(
+        downloadUrl: String,
+        exclude: Set<String> = emptySet(),
+    ): List<LineProbe> = coroutineScope {
+        val names = listOf("线路一", "线路二", "线路三")
+        displayCandidates(downloadUrl).mapIndexed { i, cand ->
+            async(Dispatchers.IO) {
+                val name = names.getOrElse(i) { cand.name }
+                if (cand.url in exclude) {
+                    LineProbe(name, cand.name, cand.url, null, null)
+                } else {
+                    val timed = probeSpeedTimed(cand.url)
+                    LineProbe(name, cand.name, cand.url, timed?.second, timed?.first)
+                }
+            }
+        }.awaitAll()
+    }
+
     /** 从代理地址里还原出 GitHub 直链；不是代理地址就原样返回。 */
     private fun extractGithubUrl(url: String): String {
         if (!url.contains("download-apk?url=")) return url
@@ -518,7 +635,14 @@ class UpdateChecker(private val context: Context) {
      *
      * 拉 128KB 做样本：够区分快慢，单条线路只多花约 0.1MB 流量。
      */
-    private fun probeSpeed(url: String, registry: CallRegistry? = null): Long? {
+    private fun probeSpeed(url: String, registry: CallRegistry? = null): Long? =
+        probeSpeedTimed(url, registry)?.first
+
+    /** 同 [probeSpeed]，额外带回样本耗时（毫秒），更新页显示延迟用。 */
+    private fun probeSpeedTimed(
+        url: String,
+        registry: CallRegistry? = null,
+    ): Pair<Long, Long>? {
         return try {
             val req = Request.Builder()
                 .url(url)
@@ -548,7 +672,7 @@ class UpdateChecker(private val context: Context) {
                 // 测的其实还是首字节延迟，「握手快、限速狠」的镜像照样会被误选。
                 val ms = (System.nanoTime() - t0) / 1_000_000
                 if (bytes <= 0L || ms <= 0L) return null
-                (bytes / 1024L) * 1000L / ms
+                ((bytes / 1024L) * 1000L / ms) to ms
             }
         } catch (e: Exception) {
             Log.d(TAG, "probe error: ${e.message?.take(40)} | ${url.take(60)}")

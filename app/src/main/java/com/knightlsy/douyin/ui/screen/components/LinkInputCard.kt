@@ -2,6 +2,14 @@ package com.knightlsy.douyin.ui.screen.components
 
 import android.content.Context
 import android.view.inputmethod.InputMethodManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,7 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,47 +37,43 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.ui.components.BgGhostButton
-import com.knightlsy.douyin.ui.components.BgPrimaryButton
-import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.components.BgGlassTier
+import com.knightlsy.douyin.ui.components.BgPrimaryButton
 import com.knightlsy.douyin.ui.components.bgGlassSurface
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import kotlinx.coroutines.delay
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 
 /**
- * 链接输入卡。
+ * 链接解析卡（样机 .liquid.parse）：一张液态玻璃卡，
+ * 上行输入（链接字形 + 输入框 + 清除 + 粘贴胶囊），下行整宽主按钮。
  *
- * 这一版按大厂输入框的通用模式重做了操作区，解决两个硬伤：
- *
- * 1. **粘贴按钮原来只在输入框为空时显示** —— 解析成功后 url 非空，粘贴按钮消失，
- *    用户想换一个视频解析就没有入口了，只能手动全选删除。现在粘贴是常驻的。
- *
- * 2. **没有清空按钮** —— 现在输入框有内容时右侧出现 ✕，点一下清空。
- *    这是微信、Chrome 地址栏、淘宝搜索框的共同做法：有内容就给你一个一键清空的出口。
- *
- * 布局逻辑（对齐大厂习惯）：
- *   · 输入框内的 ✕ 只负责「清空」，不做提交
- *   · 「粘贴并解析」永远在左边，点了覆盖现有内容并立即解析 —— 文案与行为一致
- *   · 「解析」永远在右边，是主行动，粉底
- *   · 解析成功后输入框保留原文（用户能核对自己解析的是哪条），要换就点 ✕ 或直接粘贴
- *
- * 另外两处沿用上一版的修正：
- *   · 输入框两行（抖音分享文案几十字，单行会横向滚走）
- *   · 解析时收起键盘（hideSoftInputFromWindow + clearFocus 双保险）
+ * - 粘贴常驻：解析成功后原文保留在框里，换一条直接点粘贴覆盖，
+ *   不必先手动清空（粘贴即解析，行为与旧版一致）。
+ * - 清除按钮有内容才平滑出现（expandHorizontally + fade），
+ *   不占位、不让文本区宽度突变跳行。
+ * - 解析中输入禁用（结果绑定发起时链接快照），粘贴让位给取消，
+ *   超过 8 秒按钮带秒数，证明还在跑不是死了。
  */
 @Composable
 fun LinkInputCard(
@@ -86,7 +90,6 @@ fun LinkInputCard(
     val focusManager = LocalFocusManager.current
     val view = LocalView.current
 
-    /** 收起键盘 + 清除焦点，两者缺一不可。 */
     fun dismissKeyboard() {
         focusManager.clearFocus()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -99,9 +102,6 @@ fun LinkInputCard(
         onParse()
     }
 
-    // 解析计时。超过 8 秒才把秒数显示出来：
-    // 界面长时间毫无变化时，用户第一反应是"卡死了"，然后去杀 App。
-    // 数字在跳，至少证明还活着 —— 同时左侧「取消」随时能打断。
     var elapsedSec by remember { mutableStateOf(0) }
     LaunchedEffect(isLoading) {
         elapsedSec = 0
@@ -116,128 +116,153 @@ fun LinkInputCard(
         modifier
             .fillMaxWidth()
             .padding(horizontal = BgSpace.gutter)
+            .bgGlassSurface(BgRadius.r3, BgGlassTier.INTERACTIVE)
+            .padding(8.dp),
     ) {
-        /* ── 输入框 ── */
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .bgGlassSurface(BgRadius.r2, BgGlassTier.INTERACTIVE)
-                .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                .heightIn(min = 52.dp)
+                .padding(start = 12.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            // 链接图标（无 Link 图标依赖，Canvas 画两环一线；灰色不抢输入）
+            val linkColor = c.ink3
+            Canvas(Modifier.padding(end = 9.dp).size(16.dp)) {
+                val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+                drawCircle(linkColor, radius = size.minDimension * 0.26f,
+                    center = Offset(size.width * 0.68f, size.height * 0.32f), style = stroke)
+                drawCircle(linkColor, radius = size.minDimension * 0.26f,
+                    center = Offset(size.width * 0.32f, size.height * 0.68f), style = stroke)
+                drawLine(linkColor,
+                    start = Offset(size.width * 0.42f, size.height * 0.58f),
+                    end = Offset(size.width * 0.58f, size.height * 0.42f),
+                    strokeWidth = 1.6.dp.toPx(), cap = StrokeCap.Round)
+            }
             Box(Modifier.weight(1f)) {
                 if (url.isEmpty()) {
                     Text(
-                        text = "粘贴抖音分享链接…",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
+                        text = "粘贴抖音分享链接",
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 14.sp,
                         color = c.ink3,
-                        lineHeight = 18.sp,
+                        lineHeight = 19.sp,
                     )
                 }
                 BasicTextField(
                     value = url,
                     onValueChange = onUrlChange,
-                    // 解析中禁用编辑：结果绑定发起时的链接快照，
-                    // 中途改输入只会让预览和输入框对不上。
                     enabled = !isLoading,
                     textStyle = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 14.sp,
                         color = if (isLoading) c.ink3 else c.ink,
-                        lineHeight = 18.sp,
+                        lineHeight = 19.sp,
                     ),
                     // 两行：抖音分享文案长，单行会横向滚走
                     maxLines = 2,
-                    // Uri 键盘 + Go 动作：原来是 Search 动作，键盘上是放大镜，
-                    // 和「解析」语义对不上；Uri 类型也不自动大写/纠错链接。
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Uri,
                         imeAction = ImeAction.Go,
                     ),
                     keyboardActions = KeyboardActions(onGo = { submit() }),
-                    cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
-                    modifier = Modifier.fillMaxWidth()
-                        .semantics {
-                            contentDescription = "抖音分享链接输入框"
-                        },
+                    cursorBrush = SolidColor(c.ink),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "抖音分享链接输入框" },
                 )
             }
 
-            // 清空：触摸区 44dp（视觉 16dp）。槽位常驻占位、只切换图标显隐，
-            // 否则清空按钮一出现文本区宽度突缩 36dp，正在看的链接会跳行。
-            Box(
-                Modifier
-                    .size(44.dp)
-                    .then(
-                        if (url.isNotEmpty() && !isLoading) {
-                            Modifier.pressable(onClick = { onUrlChange("") }, pressedScale = 0.94f)
-                        } else Modifier
-                    )
-                    .clip(RoundedCornerShape(BgRadius.r2)),
-                contentAlignment = Alignment.Center,
+            // 清除：有内容才出现，平滑展开不跳行
+            AnimatedVisibility(
+                visible = url.isNotEmpty() && !isLoading,
+                enter = expandHorizontally(BgMotion.liquidSpring()) +
+                    fadeIn(tween(BgMotion.ENTER_MS)),
+                exit = shrinkHorizontally(BgMotion.liquidSpring()) +
+                    fadeOut(tween(BgMotion.EXIT_MS)),
             ) {
-                if (url.isNotEmpty() && !isLoading) {
+                Box(
+                    Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(c.ink.copy(alpha = 0.08f))
+                        .pressable(onClick = { onUrlChange("") }, pressedScale = 0.92f),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = "清空",
-                        tint = c.ink3,
-                        modifier = Modifier.size(16.dp),
+                        tint = c.ink2,
+                        modifier = Modifier.size(15.dp),
                     )
                 }
             }
+
+            Spacer(Modifier.size(6.dp))
+
+            // 粘贴胶囊常驻（解析中禁用，取消在下行）
+            Box(
+                Modifier
+                    .heightIn(min = 36.dp)
+                    .clip(CircleShape)
+                    .background(c.ink.copy(alpha = 0.08f))
+                    .pressable(
+                        onClick = {
+                            dismissKeyboard()
+                            onPaste()
+                        },
+                        enabled = !isLoading,
+                        pressedScale = 0.94f,
+                    )
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "粘贴",
+                    fontFamily = FontFamily.SansSerif,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isLoading) c.ink3 else c.ink,
+                    maxLines = 1,
+                )
+            }
         }
 
-        Spacer(Modifier.height(9.dp))
+        Spacer(Modifier.height(4.dp))
 
-        /* ── 操作行：粘贴（常驻，左） + 解析（主行动，右） ── */
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (isLoading) {
-                // 解析中：粘贴键让位给「取消」。
-                // 网络或链接有问题时解析会一直挂着，这里是唯一出口 ——
-                // 之前只能把 App 杀掉重开。
+        if (isLoading) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 BgGhostButton(
                     text = "取消",
-                    modifier = Modifier.weight(0.5f),
-                    height = 46.dp,
+                    modifier = Modifier.weight(0.45f),
+                    height = 52.dp,
                     color = c.ink,
                     onClick = {
                         dismissKeyboard()
                         onCancel()
                     },
                 )
-            } else {
-                BgGhostButton(
-                    text = "粘贴并解析",
-                    // 和「解析」按 1:2 分配。原来粘贴自适应宽度、解析 weight(1f)，
-                    // 实际比例约 1:3，粘贴像附属品、解析像被拉长的背景条。
-                    modifier = Modifier.weight(0.5f),
-                    height = 46.dp,
-                    onClick = {
-                        dismissKeyboard()
-                        onPaste()
-                    },
+                BgPrimaryButton(
+                    text = "解析下载",
+                    onClick = { submit() },
+                    modifier = Modifier.weight(1f),
+                    enabled = false,
+                    height = 52.dp,
+                    loading = true,
+                    loadingText = if (elapsedSec >= 8) "解析中 ${elapsedSec}s" else "解析中",
                 )
             }
-
-            // 主行动按钮走 BgPrimaryButton —— 按压缩放 + 内阴影加深 + 高光扫过
-            // 全在这一个控件里，之前这里是内联 Box+clickable，一个动效都没有，
-            // 结果次按钮（粘贴并解析）会动、主按钮（解析）不动，正好反了。
+        } else {
             BgPrimaryButton(
-                text = "解析",
+                text = "解析下载",
                 onClick = { submit() },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
                 enabled = url.isNotBlank(),
-                height = 46.dp,
-                loading = isLoading,
-                // 8 秒内只显示"解析中"（多数请求本来就这么快，加秒数反而吵）；
-                // 超过 8 秒才带上秒数，提示"还在跑，不是死了"
-                loadingText = if (elapsedSec >= 8) "解析中 ${elapsedSec}s" else "解析中",
+                height = 52.dp,
             )
         }
     }

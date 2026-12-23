@@ -12,7 +12,14 @@ import android.util.Log
 /** 沿用 VideoRepo 这个 tag，保持 `adb logcat -s VideoRepo` 的过滤习惯不变。 */
 private const val TAG = "VideoRepo"
 
-internal fun ItemObj.toContentInfo(): ContentInfo? {
+/**
+ * @param quality 保存画质：决定视频候选地址的档位与降级序列。
+ *   默认读 [DownloadSettings.currentSaveQuality]（用户在首页/设置页选的档，
+ *   MainViewModel 构造 DownloadSettings 时已刷新快照）；单测可显式传入。
+ */
+internal fun ItemObj.toContentInfo(
+    quality: SaveQuality = DownloadSettings.currentSaveQuality,
+): ContentInfo? {
     // Gson 显式 null 会绕过 DTO 的非空声明（见 DouyinModels 注释）：
     // 这里所有 String/List 都按可空消费，字段被风控剥空时降级不整单失败。
     val authorName = this.author?.nickname?.takeIf { it.isNotEmpty() } ?: "未知"
@@ -71,10 +78,12 @@ internal fun ItemObj.toContentInfo(): ContentInfo? {
     if (!videoUrl.isNullOrEmpty()) {
         Log.d(TAG, "Video: ${videoUrl.take(80)}")
         // 清晰度由 URL 的 ratio 参数决定，web 接口最高 1080p（实测 1440p/2160p
-        // 返回的是同一个 1080p 文件）。这里直接生成候选地址，用户无需选择。
-        val best = VideoQuality.rewrite(videoUrl, VideoQuality.LADDER.first())
-        val candidates = VideoQuality.candidates(videoUrl).ifEmpty { listOf(best) }
-        Log.d(TAG, "清晰度候选: ${candidates.size} 档, 最高 ${VideoQuality.BEST_LABEL}")
+        // 返回的是同一个 1080p 文件）。候选按用户选的保存画质生成并逐档降级
+        // （跟随抖音 = 不改 ratio 只去水印，见 VideoQuality.ladderFor）。
+        val candidates = VideoQuality.candidates(videoUrl, quality)
+            .ifEmpty { listOf(VideoQuality.dewatermark(videoUrl)) }
+        val best = candidates.first()
+        Log.d(TAG, "保存画质 ${quality.label}(${quality.key}): 候选 ${candidates.size} 档")
         return ContentInfo.Video(awemeId, title, authorName, cover, best, duration, this.create_time,
             diggCount = this.statistics?.digg_count ?: 0,
             commentCount = this.statistics?.comment_count ?: 0,

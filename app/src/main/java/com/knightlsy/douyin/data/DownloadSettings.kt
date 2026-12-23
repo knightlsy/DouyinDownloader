@@ -31,6 +31,33 @@ class DownloadSettings(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    init {
+        // 构造即刷新进程内保存画质快照：MainViewModel / SettingsScreen /
+        // MainActivity 都会在解析发生前构造本类，ContentMapper 因此读得到
+        // 用户选的档位（它没有 Context，见 companion.currentSaveQuality）。
+        currentSaveQuality = SaveQuality.fromKey(prefs.getString(KEY_SAVE_QUALITY, null))
+    }
+
+    /**
+     * 保存画质（应用内粘贴链接下载的档位，首页统计条与设置页共用）。
+     *
+     * 独立键 [KEY_SAVE_QUALITY]，**不复用**模块的 video_quality：
+     * 那个键同时钉抖音内播放清晰度（QualityHooks），且档位集是
+     * auto/max/1080/720/540，没有 480。复用会让首页选 480p 顺带
+     * 把播放画质也改掉。值格式与 video_quality 同风格：字符串
+     * "auto" / "max" / "1080" / "720" / "480"，默认 "max"
+     *（= 改版前固定 1080p 阶梯）。
+     */
+    fun saveQuality(): SaveQuality =
+        SaveQuality.fromKey(prefs.getString(KEY_SAVE_QUALITY, null)).also {
+            currentSaveQuality = it
+        }
+
+    fun setSaveQuality(value: SaveQuality) {
+        prefs.edit().putString(KEY_SAVE_QUALITY, value.key).apply()
+        currentSaveQuality = value
+    }
+
     fun naming(): NamingTemplate =
         runCatching { NamingTemplate.valueOf(prefs.getString(KEY_NAMING, null) ?: "") }
             .getOrDefault(NamingTemplate.CLASSIC)
@@ -107,7 +134,25 @@ class DownloadSettings(context: Context) {
     }
 
     companion object {
+        /**
+         * 进程内保存画质快照，供没有 Context 的纯函数层读取
+         * （ContentMapper.toContentInfo 生成候选地址时）。
+         *
+         * 解析链 DouyinParser / VideoRepository 不带画质参数（改它们的
+         * 签名会牵动全部调用点），所以档位经这里传递：任何一处构造
+         * DownloadSettings 或调 saveQuality()/setSaveQuality() 都会刷新它，
+         * 解析入口 MainViewModel 在构造时就持有 DownloadSettings，
+         * 保证首次解析前快照已是用户选的档位。未刷新过时为默认
+         * [SaveQuality.MAX]（改版前固定阶梯），不会悄悄降画质。
+         */
+        @Volatile
+        var currentSaveQuality: SaveQuality = SaveQuality.DEFAULT
+            private set
+
         const val PREFS = "download_settings"
+
+        /** 保存画质键（download_settings 内）：auto/max/1080/720/480，默认 max。 */
+        const val KEY_SAVE_QUALITY = "save_quality"
         const val DEFAULT_ALBUM = "Douyin"
         const val DEFAULT_CONCURRENCY = 5
         const val MAX_CONCURRENCY = 8

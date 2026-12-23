@@ -5,29 +5,40 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,359 +48,367 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.data.LogStore
-import com.knightlsy.douyin.ui.components.BgGhostButton
-import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.components.BgGlassCard
+import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.bgGlassSurface
-import com.knightlsy.douyin.ui.components.BgSectionLabel
-import com.knightlsy.douyin.ui.theme.BgRadius
+import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgSpace
-import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.theme.rememberReducedMotion
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** 唯一彩色：绿状态（开关开 / 信息胶囊）。其余颜色只走 colorScheme 语义色。 */
+private val LogStatusGreen = Color(0xFF22B573)
+
+/** 预览上限：与旧版一致，只画最近 400 条，复制/导出为全部。 */
+private const val PREVIEW_LIMIT = 400
+
+private enum class LogLevelFilter(val label: String) {
+    ALL("全部"), INFO("信息"), WARN("警告"), ERROR("错误")
+}
 
 /**
- * 日志页（三级）：日志开关 + 复制日志 + 清空日志 + 完整流水预览。
+ * 日志（三级页，新 UI 样机）：返回设置、大标题 + 条数、搜索胶囊、分级筛选、
+ * 记录/详细开关、脱敏/原文导出、清空、条目列表（点击复制）。
+ *
+ * 开关接线说明：LogStore 只有一个开关（关 = 清空已有、警告/错误仍记录），
+ * 正好是样机「记录日志」的语义，直接接它。「详细日志」在数据层没有对应
+ * 配置（不新增配置 key），这里只做列表显示过滤：关时隐藏 DEBUG 与
+ * 抖音进程（HOOK）条目，不影响实际记录与导出。
+ *
+ * @param onBack 返回设置；null = 不画返回行（导航未接线时靠外层标题栏返回）。
  */
 @Composable
-fun LogScreen() {
-    val c = LocalBgColors.current
+fun LogScreen(
+    onBack: (() -> Unit)? = null,
+) {
+    val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
 
-    // 用本地状态驱动 UI，每次操作后刷新
     var enabled by remember { mutableStateOf(LogStore.isEnabled()) }
+    var entries by remember { mutableStateOf(LogStore.entries()) }
     var lineCount by remember { mutableIntStateOf(LogStore.lineCount()) }
-    // 「清空日志」确认弹窗
     var showClearDialog by remember { mutableStateOf(false) }
-    // 导出/复制前隐私确认：日志可能含标题、昵称、链接、会话 ID 片段。
-    // pendingExport: "copy" / "share"，null 表示不弹。
-    var pendingExport by remember { mutableStateOf<String?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var levelFilterName by rememberSaveable { mutableStateOf(LogLevelFilter.ALL.name) }
+    val levelFilter = LogLevelFilter.values().firstOrNull { it.name == levelFilterName }
+        ?: LogLevelFilter.ALL
+    // 详细日志显示过滤（见类注释）：默认开，列表不藏条目
+    var showDetail by rememberSaveable { mutableStateOf(true) }
 
-    fun doExport(action: String, redacted: Boolean) {
+    fun refresh() {
+        enabled = LogStore.isEnabled()
+        entries = LogStore.entries()
+        lineCount = LogStore.lineCount()
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    fun copyText(text: String, toast: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("app-log", text))
+        Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
+    }
+
+    fun export(redacted: Boolean) {
         val text = if (redacted) LogStore.dumpRedacted() else LogStore.dump()
         if (text.isBlank()) {
             Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
             return
         }
-        if (action == "copy") {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("app-log", text))
-            Toast.makeText(
-                context,
-                "已复制 $lineCount 条日志" + if (redacted) "（已脱敏）" else "",
-                Toast.LENGTH_SHORT,
-            ).show()
-        } else {
-            try {
-                val send = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "抖音下载器日志")
-                    putExtra(Intent.EXTRA_TEXT, text)
-                }
-                context.startActivity(Intent.createChooser(send, "导出日志"))
-            } catch (e: Exception) {
-                Toast.makeText(
-                    context, "没有可用的分享应用，请改用复制日志", Toast.LENGTH_SHORT
-                ).show()
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "抖音下载器日志")
+                putExtra(Intent.EXTRA_TEXT, text)
             }
+            context.startActivity(Intent.createChooser(send, "导出日志"))
+        } catch (e: Exception) {
+            Toast.makeText(context, "没有可用的分享应用，请改用复制日志", Toast.LENGTH_SHORT)
+                .show()
         }
     }
-    // 搜索词（审查第三档日志页：此前无搜索/导出，预览只画最近 400 条还不注明）
-    var query by rememberSaveable { mutableStateOf("") }
 
-    fun refresh() {
-        enabled = LogStore.isEnabled()
-        lineCount = LogStore.lineCount()
+    // 最近 400 条、新到旧；再叠分级/详细/搜索过滤
+    val visible = remember(entries, levelFilter, showDetail, query) {
+        val q = query.trim()
+        entries.takeLast(PREVIEW_LIMIT).asReversed().filter { entry ->
+            val levelOk = when (levelFilter) {
+                LogLevelFilter.ALL -> true
+                LogLevelFilter.INFO ->
+                    entry.level == LogStore.Level.INFO ||
+                        entry.level == LogStore.Level.DEBUG
+                LogLevelFilter.WARN -> entry.level == LogStore.Level.WARN
+                LogLevelFilter.ERROR -> entry.level == LogStore.Level.ERROR
+            }
+            val detailOk = showDetail ||
+                (entry.level != LogStore.Level.DEBUG &&
+                    entry.source != LogStore.Source.HOOK)
+            val queryOk = q.isEmpty() ||
+                entry.msg.contains(q, ignoreCase = true) ||
+                entry.tag.contains(q, ignoreCase = true)
+            levelOk && detailOk && queryOk
+        }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            // 不铺纸色：Theme 已经铺过底，这里再铺一层会把壁纸层整个盖住
-            // （这就是「背景功能开了没效果」的根因 —— 跟壁纸读不到无关）
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 20.dp),
     ) {
-        // 顶部通宽实线已去掉：Tab 栏自带玻璃底和边框，不需要再压一条硬边
-
-        // 整页可滚动（布局审查 L2）：横屏/分屏时固定堆叠约 275dp + 标题/Tab，
-        // 不可滚会把搜索框与预览裁到屏外且无路可达。预览改为固定高（见下），
-        // 不再用 weight——滚动 Column 里 weight 拿不到有限高。
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = BgSpace.gutter)
-                .padding(top = 18.dp, bottom = 24.dp)
-        ) {
-            // 开关行
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    // 和其它页面统一：卡片走玻璃，日志预览框保持实心（等宽小字在玻璃上会糊）
-                    .bgGlassSurface(BgRadius.r2)
-                    // 整行可点（审查第三档触控边角：此前只有右侧开关可点，
-                    // 与设置页整行可点不一致）；语义宣布为开关 + 开/关状态
-                    .semantics(mergeDescendants = true) {
-                        role = Role.Switch
-                        toggleableState = ToggleableState(enabled)
-                    }
-                    .pressable(
-                        onClick = {
-                            LogStore.setEnabled(!enabled)
-                            refresh()
-                        },
-                        role = null,
-                    )
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        item {
+            Column(
+                Modifier.padding(horizontal = BgSpace.gutter, vertical = 10.dp)
             ) {
-                Text(
-                    text = "日志开关",
-                    fontFamily = FontFamily.SansSerif,
-                    fontSize = 13.sp,
-                    color = c.ink,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = if (enabled) "记录中 · $lineCount 条" else "已关闭",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    color = if (enabled) c.success else c.ink3,
-                )
-                Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = enabled,
-                    // 点击由整行接管，开关本体只做状态指示，避免双聚焦
-                    onCheckedChange = null,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = c.accentInk,
-                        checkedTrackColor = c.accent,
-                        uncheckedThumbColor = c.ink3,
-                        uncheckedTrackColor = c.raise,
-                    ),
-                )
-            }
-
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "开关控制详细日志（App 与抖音内模块同步）；关闭时警告/错误仍会记录，方便排查。关闭会清空已有日志。",
-                fontFamily = FontFamily.SansSerif,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-                color = c.ink3,
-            )
-
-            Spacer(Modifier.height(14.dp))
-
-            // 操作按钮
-            Row(Modifier.fillMaxWidth()) {
-                BgGhostButton(
-                    text = "复制日志",
-                    onClick = { pendingExport = "copy" },
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(10.dp))
-                // 导出 = 系统分享面板发全部日志（审查第三档：此前只有复制，
-                // 日志长时粘贴到聊天软件会被截断，分享成文本更可靠）
-                BgGhostButton(
-                    text = "导出日志",
-                    onClick = { pendingExport = "share" },
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(10.dp))
-                // 清空是破坏性操作：不再用主行动橙（橙色只留给前进动作），
-                // 也不直接清 —— 和首页/历史页统一，先弹确认再执行。
-                BgGhostButton(
-                    text = "清空日志",
-                    onClick = { showClearDialog = true },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            Spacer(Modifier.height(18.dp))
-
-            BgSectionLabel("日志内容", accent = if (lineCount > 0) "$lineCount 条" else null)
-
-            Spacer(Modifier.height(6.dp))
-
-            // 明示预览范围（审查第三档）：只画最近 400 条此前不注明，
-            // 用户翻不到更早的会以为日志丢了
-            Text(
-                text = if (lineCount > 400) {
-                    "预览最近 400 条（共 $lineCount 条），搜索也在此范围内；复制/导出为全部"
-                } else {
-                    "共 $lineCount 条"
-                },
-                fontFamily = FontFamily.SansSerif,
-                fontSize = 11.sp,
-                color = c.ink3,
-            )
-
-            Spacer(Modifier.height(10.dp))
-
-            // 搜索框：过滤最近 400 条预览（大小写不敏感）
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .bgGlassSurface(BgRadius.r2)
-                    .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.weight(1f)) {
-                    if (query.isEmpty()) {
+                if (onBack != null) {
+                    Box(
+                        Modifier
+                            .heightIn(min = 36.dp)
+                            .pressable(onClick = onBack)
+                            .padding(vertical = 6.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
                         Text(
-                            text = "搜索日志关键词",
-                            fontFamily = FontFamily.SansSerif,
-                            fontSize = 13.sp,
-                            color = c.ink3,
+                            text = "‹ 设置",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = scheme.onSurfaceVariant,
                         )
                     }
-                    BasicTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            fontFamily = FontFamily.SansSerif,
-                            fontSize = 13.sp,
-                            color = c.ink,
-                        ),
-                        cursorBrush = SolidColor(c.accent),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
-                // 「清除」44dp 槽位常驻（布局审查 L18）：原来裸 Text 热区约 36×24dp；
-                // 槽位常驻使输入前后搜索框高度/宽度不跳。
+                Text(
+                    text = "日志",
+                    fontSize = 32.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.8).sp,
+                    color = scheme.onSurface,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = when {
+                        lineCount == 0 -> "暂无日志"
+                        lineCount > PREVIEW_LIMIT ->
+                            "最近 $PREVIEW_LIMIT 条 · 共 $lineCount 条"
+                        else -> "共 $lineCount 条"
+                    },
+                    fontSize = 13.sp,
+                    color = scheme.onSurfaceVariant,
+                )
+
+                Spacer(Modifier.height(18.dp))
+                /* ── 搜索胶囊（清除键有内容才出现）── */
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .bgGlassSurface(999.dp)
+                        .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LogSearchGlyph(color = scheme.onSurfaceVariant)
+                    Spacer(Modifier.width(8.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (query.isEmpty()) {
+                            Text(
+                                text = "搜索日志",
+                                fontSize = 14.sp,
+                                color = scheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            )
+                        }
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontSize = 14.sp,
+                                color = scheme.onSurface,
+                            ),
+                            cursorBrush = SolidColor(scheme.onSurface),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = { focusManager.clearFocus() }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp)
+                                .semantics { contentDescription = "搜索日志" },
+                        )
+                    }
+                    Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                        if (query.isNotEmpty()) {
+                            Box(
+                                Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(scheme.onSurface.copy(alpha = 0.10f))
+                                    .pressable(
+                                        onClick = { query = "" },
+                                        pressedScale = 0.94f,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "清除搜索",
+                                    tint = scheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                /* ── 分级筛选 ── */
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    LogLevelFilter.values().forEach { filter ->
+                        LogChip(
+                            text = filter.label,
+                            selected = levelFilter == filter,
+                        ) { levelFilterName = filter.name }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                /* ── 开关组 ── */
+                BgGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    radius = 24.dp,
+                    padding = 0.dp,
+                    contentPadding = false,
+                ) {
+                    Column(Modifier.padding(horizontal = 16.dp)) {
+                        LogSwitchRow(
+                            title = "记录日志",
+                            subtitle = "关闭后清空已有，警告和错误仍记录",
+                            checked = enabled,
+                            onToggle = {
+                                LogStore.setEnabled(!enabled)
+                                refresh()
+                                if (!enabled) {
+                                    Toast.makeText(
+                                        context, "已有日志已清空", Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                        )
+                        BgHair(color = scheme.outlineVariant.copy(alpha = 0.55f))
+                        LogSwitchRow(
+                            title = "详细日志",
+                            subtitle = "包含抖音进程日志",
+                            checked = showDetail,
+                            onToggle = { showDetail = !showDetail },
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                /* ── 导出 / 复制 / 清空 ── */
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(8.dp)
+                ) {
+                    LogPillButton("脱敏导出", Modifier.weight(1f)) { export(true) }
+                    LogPillButton("原文导出", Modifier.weight(1f)) { export(false) }
+                    LogPillButton("复制日志", Modifier.weight(1f)) {
+                        val text = LogStore.dump()
+                        if (text.isBlank()) {
+                            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+                        } else {
+                            copyText(text, "已复制 $lineCount 条日志")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(9.dp))
+                LogPillButton(
+                    text = "清空日志",
+                    modifier = Modifier.fillMaxWidth(),
+                    contentColor = scheme.error,
+                ) {
+                    if (lineCount == 0) {
+                        Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+                    } else {
+                        showClearDialog = true
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+
+        if (visible.isEmpty()) {
+            item {
                 Box(
-                    Modifier.size(44.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = BgSpace.gutter)
+                        .bgGlassSurface(24.dp)
+                        .padding(vertical = 40.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (query.isNotEmpty()) {
-                        Text(
-                            text = "清除",
-                            fontFamily = FontFamily.SansSerif,
-                            fontSize = 12.sp,
-                            color = c.accent,
-                            modifier = Modifier
-                                .pressable(onClick = { query = "" })
-                                .padding(horizontal = 6.dp, vertical = 12.dp),
-                        )
-                    }
+                    Text(
+                        text = "没有日志",
+                        fontSize = 13.sp,
+                        color = scheme.onSurfaceVariant,
+                    )
                 }
             }
-
-            Spacer(Modifier.height(10.dp))
-
-            // 日志预览只画最近 400 条：内存里最多 2000 条，全量塞进一个 Text 会明显卡。
-            // 「复制/导出日志」仍然是全部。
-            val rawText = remember(enabled, lineCount) { LogStore.dump(400) }
-            val text = remember(rawText, query) {
-                if (query.isBlank()) rawText
-                else rawText.lineSequence()
-                    .filter { it.contains(query.trim(), ignoreCase = true) }
-                    .joinToString("\n")
-            }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    // 固定高而非 weight（布局审查 L2）：整页滚动后预览自己内部滚；
-                    // 320dp 约露 20 行，横屏时靠外层滚动到达。
-                    .height(320.dp)
-                    .clip(RoundedCornerShape(BgRadius.r2))
-                    .background(c.raise)
-                    .padding(12.dp)
-            ) {
-                if (text.isBlank()) {
-                    Text(
-                        text = if (query.isNotBlank()) {
-                            "最近 400 条里没有匹配「$query」的日志。"
-                        } else {
-                            "暂无日志。开启开关后，解析与下载的关键步骤会记录在这里，\n用于排查偶发失败。"
-                        },
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 18.sp,
-                        color = c.ink3,
-                    )
-                } else {
-                    Text(
-                        text = text,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        color = c.ink2,
-                        modifier = Modifier
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState()),
+        } else {
+            // 条目逐行懒加载（最近 400 条全塞进一张卡的 Column 会整页卡顿），
+            // 细线分隔；玻璃卡只用在开关组与空态。
+            itemsIndexed(visible) { index, entry ->
+                Box(Modifier.padding(horizontal = BgSpace.gutter)) {
+                    LogEntryRow(
+                        entry = entry,
+                        showDivider = index != visible.lastIndex,
+                        onClick = { copyText(entry.format(), "已复制这一条") },
                     )
                 }
             }
         }
     }
 
-    /* ── 清空日志确认 ──
-       三页破坏性操作统一为同款确认弹窗（样式对齐历史页）。
-       为什么不是「撤销」：撤销需要 LogStore 提供回灌 API（append 是私有的），
-       LogStore 不在本次允许修改的文件范围里，做不到软删除 ——
-       所以退而求其次用确认弹窗，至少不会一点就清。 */
-    if (pendingExport != null) {
-        val action = pendingExport!!
-        AlertDialog(
-            onDismissRequest = { pendingExport = null },
-            containerColor = c.paper,
-            shape = RoundedCornerShape(BgRadius.r2),
-            title = {
-                Text("导出日志", style = MaterialTheme.typography.headlineSmall, color = c.ink)
-            },
-            text = {
-                Text(
-                    "日志可能包含作品标题、作者昵称、链接和会话 ID 片段。" +
-                        "发给他人排查时建议用脱敏版（抹掉链接与长 ID，保留事件骨架）。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.ink2,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingExport = null
-                    doExport(action, redacted = true)
-                }) { Text("脱敏导出", color = c.accent) }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = { pendingExport = null }) {
-                        Text("取消", color = c.ink2)
-                    }
-                    TextButton(onClick = {
-                        pendingExport = null
-                        doExport(action, redacted = false)
-                    }) { Text("原文导出", color = c.ink2) }
-                }
-            },
-        )
-    }
-
+    /* ── 清空确认（带条数与不可恢复）── */
     if (showClearDialog) {
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
-            containerColor = c.paper,
-            shape = RoundedCornerShape(BgRadius.r2),
+            containerColor = scheme.surface,
+            shape = RoundedCornerShape(28.dp),
             title = {
-                Text("清空日志", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+                Text(
+                    "清空日志",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = scheme.onSurface,
+                )
             },
             text = {
                 Text(
-                    "确定要清空全部 $lineCount 条日志吗？此操作无法撤销。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.ink2,
+                    "共 $lineCount 条，清空后不可恢复。",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = scheme.onSurfaceVariant,
                 )
             },
             confirmButton = {
@@ -399,14 +418,246 @@ fun LogScreen() {
                     showClearDialog = false
                     Toast.makeText(context, "日志已清空", Toast.LENGTH_SHORT).show()
                 }) {
-                    Text("清空", color = c.danger)
+                    Text("清空", color = scheme.error, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearDialog = false }) {
-                    Text("取消", color = c.ink3)
+                    Text("取消", color = scheme.onSurfaceVariant)
                 }
             },
         )
     }
+}
+
+/** 搜索放大镜（图标包只有核心集，自绘避免引 extended）。 */
+@Composable
+private fun LogSearchGlyph(color: Color) {
+    Canvas(Modifier.size(16.dp)) {
+        val stroke = 1.8.dp.toPx()
+        drawCircle(
+            color = color,
+            radius = size.minDimension * 0.32f,
+            center = Offset(size.width * 0.42f, size.height * 0.42f),
+            style = Stroke(width = stroke),
+        )
+        drawLine(
+            color = color,
+            start = Offset(size.width * 0.66f, size.height * 0.66f),
+            end = Offset(size.width * 0.92f, size.height * 0.92f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+/** 分级 chip：选中 = primary 实底，未选 = 细线描边。 */
+@Composable
+private fun LogChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        Modifier
+            .heightIn(min = 36.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .then(
+                if (selected) Modifier.background(scheme.primary)
+                else Modifier.border(1.dp, scheme.outlineVariant, RoundedCornerShape(999.dp))
+            )
+            .semantics {
+                role = Role.Tab
+                this.selected = selected
+            }
+            .pressable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (selected) scheme.onPrimary else scheme.onSurface,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 胶囊描边按钮（导出/复制/清空）。 */
+@Composable
+private fun LogPillButton(
+    text: String,
+    modifier: Modifier = Modifier,
+    contentColor: Color = Color.Unspecified,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        modifier
+            .heightIn(min = 46.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .border(1.dp, scheme.outlineVariant, RoundedCornerShape(999.dp))
+            .pressable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (contentColor != Color.Unspecified) contentColor
+            else scheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 开关行：标题 + 短标签 + 自绘开关（开 = 绿，样机 switch）。整行可点。 */
+@Composable
+private fun LogSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onToggle: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val reduced = rememberReducedMotion()
+    val knobStart by animateDpAsState(
+        targetValue = if (checked) 23.dp else 3.dp,
+        animationSpec = if (reduced) {
+            snap()
+        } else {
+            BgMotion.liquidSpring()
+        },
+        label = "logSwitchKnob",
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                role = Role.Switch
+                toggleableState = ToggleableState(checked)
+            }
+            .pressable(onClick = onToggle, role = null)
+            .padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = scheme.onSurface,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = subtitle,
+                fontSize = 11.5.sp,
+                color = scheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Box(
+            Modifier
+                .size(width = 50.dp, height = 30.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(
+                    if (checked) LogStatusGreen
+                    else scheme.onSurface.copy(alpha = 0.22f)
+                )
+        ) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = knobStart)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
+        }
+    }
+}
+
+/** 日志条目：级别胶囊 + 消息 + 时间/标签；点击复制整条。 */
+@Composable
+private fun LogEntryRow(
+    entry: LogStore.Entry,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .pressable(onClick = onClick, pressedScale = 0.99f)
+                .padding(vertical = 12.dp),
+        ) {
+            LevelCapsule(level = entry.level)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = entry.msg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 18.sp,
+                    color = scheme.onSurface,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = buildString {
+                        append(
+                            if (entry.at > 0L) timeFormat.format(Date(entry.at)) else "--"
+                        )
+                        append(" · ")
+                        append(entry.tag)
+                        if (entry.source == LogStore.Source.HOOK) append(" · 模块")
+                    },
+                    fontSize = 11.sp,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (showDivider) {
+            BgHair(color = scheme.outlineVariant.copy(alpha = 0.55f))
+        }
+    }
+}
+
+/**
+ * 级别胶囊。配色守共享规格（黑白灰 + 绿状态 + 红危险）：
+ * 信息绿、警告中性灰（不用样机的琥珀）、错误红。DEBUG 并入「信息」。
+ */
+@Composable
+private fun LevelCapsule(level: LogStore.Level) {
+    val scheme = MaterialTheme.colorScheme
+    val (label, fg, bg) = when (level) {
+        LogStore.Level.DEBUG, LogStore.Level.INFO ->
+            Triple("信息", LogStatusGreen, LogStatusGreen.copy(alpha = 0.14f))
+        LogStore.Level.WARN ->
+            Triple(
+                "警告",
+                scheme.onSurface,
+                scheme.onSurface.copy(alpha = 0.10f),
+            )
+        LogStore.Level.ERROR ->
+            Triple("错误", scheme.error, scheme.error.copy(alpha = 0.12f))
+    }
+    Text(
+        text = label,
+        fontSize = 10.5.sp,
+        fontWeight = FontWeight.ExtraBold,
+        color = fg,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
 }

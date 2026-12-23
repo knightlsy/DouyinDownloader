@@ -23,6 +23,7 @@ import com.knightlsy.douyin.data.ForceUpdateGuard
 import com.knightlsy.douyin.data.UpdateChecker
 import com.knightlsy.douyin.data.UpdateResult
 import com.knightlsy.douyin.ui.dialog.ForceUpdateDialog
+import com.knightlsy.douyin.ui.dialog.UpdateLineUi
 import com.knightlsy.douyin.ui.dialog.UpdateStage
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -47,7 +48,7 @@ private const val STALL_LIMIT_MS = 30_000L
  * rememberLauncherForActivityResult 的授权回跳，拆类必须改调用方式，
  * 那是重构而不是搬家，交给 CI 之外的专门改动更稳妥。
  *
- * 必须在 DouyinDownloaderTheme 内部调用 —— 弹窗要读 LocalBgColors。
+ * 必须在主题内部调用 —— 全屏更新页要读 MaterialTheme.colorScheme。
  */
 @Composable
 fun ForceUpdateFlow(context: Context) {
@@ -66,6 +67,13 @@ fun ForceUpdateFlow(context: Context) {
     var manualUpdate by remember { mutableStateOf(false) }
     // 测速选线 / 现成包校验的协程句柄，取消下载时要能停掉它。
     var updateJob by remember { mutableStateOf<Job?>(null) }
+    // 更新页下载线路行：三条线路测速结果 + 手动选中的线路（null = 自动）。
+    var lineProbes by remember { mutableStateOf<List<UpdateChecker.LineProbe>>(emptyList()) }
+    var probingLines by remember { mutableStateOf(false) }
+    var selectedLineUrl by remember { mutableStateOf<String?>(null) }
+    var lineProbeJob by remember { mutableStateOf<Job?>(null) }
+    // 测速代次：旧测速被取消后 finally 不许清掉新一轮的 probingLines
+    var lineProbeGen by remember { mutableStateOf(0) }
     val updateChecker = remember { UpdateChecker(context) }
     val apkUpdater = remember { ApkUpdater(context) }
     val scope = rememberCoroutineScope()
@@ -126,6 +134,60 @@ fun ForceUpdateFlow(context: Context) {
         }
     }
 
+    /** 线路失败：记入排除集、线路行标不可用、手动选中失效时回自动。 */
+    fun markLineFailed(url: String?) {
+        if (url.isNullOrBlank()) return
+        failedEndpoints = failedEndpoints + url
+        lineProbes = lineProbes.map {
+            if (it.url == url) it.copy(latencyMs = null, speedKbps = null) else it
+        }
+        if (selectedLineUrl == url) selectedLineUrl = null
+    }
+
+    /** 打开更新页即测速三条线路，延迟直接显示在线路行上。 */
+    fun startLineProbe(result: UpdateResult) {
+        lineProbeJob?.cancel()
+        lineProbeGen += 1
+        val gen = lineProbeGen
+        probingLines = true
+        lineProbeJob = scope.launch {
+            try {
+                val probes = updateChecker.probeLines(result.downloadUrl, failedEndpoints)
+                if (gen == lineProbeGen) lineProbes = probes
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (gen == lineProbeGen) lineProbes = emptyList()
+            } finally {
+                if (gen == lineProbeGen) probingLines = false
+            }
+        }
+    }
+
+    /** 选定线路后入队下载。建任务失败必须计入逃生口失败次数。 */
+    fun beginDownload(url: String, label: String, version: String) {
+        selectedUrl = url
+        selectedLine = label
+        val id = apkUpdater.startDownload(url, version)
+        if (id == null) {
+            recordFailure(version)
+            markLineFailed(url)
+            stage = UpdateStage.Failed("无法创建下载任务")
+        } else {
+            downloadId = id
+            stage = UpdateStage.Downloading(0, "")
+        }
+    }
+
+    /** 关闭更新页时停掉测速，避免关掉后还在后台探线路。 */
+    fun closeUpdatePage() {
+        lineProbeGen += 1
+        lineProbeJob?.cancel()
+        lineProbeJob = null
+        probingLines = false
+        showDialog = false
+    }
+
     /**
      * 取消进行中的测速/下载并回 Idle。顺序不能换：
      * 先清 downloadId（轮询 LaunchedEffect 随 key 变化被取消，循环里的
@@ -179,7 +241,7 @@ fun ForceUpdateFlow(context: Context) {
                             stage = UpdateStage.Idle
                             Toast.makeText(
                                 context,
-                                "安装未完成，可再次点击更新继续安装",
+                                "安装未完成，可再次点击更新",
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
@@ -197,8 +259,9 @@ fun ForceUpdateFlow(context: Context) {
      * 统一的安装入口。
      *
      * 有「安装未知应用」权限 → 直接拉起系统安装器。
-     * 没有 → 记下待装包 + 用 launcher 拉起授权页，
-     * 用户回来由 installPermLauncher 回调自动续上（包还在，不重下）。
+     * 没有 → 停在授权引导页（NeedsPermission），由用户点「去授权」
+     * 才跳系统授权页，不自动跳走；回来由 installPermLauncher 回调
+     * 自动续上，或点「已授权，继续安装」（包还在，不重下）。
      */
     fun startInstall(file: File) {
         stage = UpdateStage.Installing
@@ -208,22 +271,41 @@ fun ForceUpdateFlow(context: Context) {
             err is ApkUpdater.NeedsInstallPermission -> {
                 pendingInstall = file
                 stage = UpdateStage.NeedsPermission(file)
-                val intent = apkUpdater.installPermissionIntent()
-                if (intent != null) {
-                    installPermLauncher.launch(intent)
-                } else {
-                    // 这台机器没有授权页，只能让用户自己去系统设置里开
-                    apkUpdater.openInstallPermissionSettings()
-                    stage = UpdateStage.Failed(
-                        "请到系统设置里允许本应用安装未知来源应用，然后点重试"
-                    )
-                }
             }
             r.isFailure -> stage = UpdateStage.Failed(
                 err?.message ?: "无法打开安装器"
             )
             // 同上：安装器拉起成功不清计数，确认升级后对账清零
             else -> Unit
+        }
+    }
+
+    /** 授权引导「去授权」：拉起系统授权页，回来自动续装。 */
+    fun authorizeInstall() {
+        val file = (stage as? UpdateStage.NeedsPermission)?.file ?: return
+        pendingInstall = file
+        val intent = apkUpdater.installPermissionIntent()
+        if (intent != null) {
+            installPermLauncher.launch(intent)
+        } else {
+            // 这台机器没有授权页，只能让用户自己去系统设置里开
+            apkUpdater.openInstallPermissionSettings()
+            Toast.makeText(
+                context,
+                "请允许安装未知应用，回来后继续安装",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
+    /** 授权引导「已授权，继续安装」：以 canInstall() 实际结果为准。 */
+    fun continueInstall() {
+        val file = (stage as? UpdateStage.NeedsPermission)?.file ?: return
+        if (apkUpdater.canInstall()) {
+            pendingInstall = null
+            startInstall(file)
+        } else {
+            Toast.makeText(context, "尚未授权", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -277,6 +359,8 @@ fun ForceUpdateFlow(context: Context) {
             selectedLine = null
             isRechecking = false
             failedEndpoints = emptySet()
+            lineProbes = emptyList()
+            selectedLineUrl = null
             if (result.manual) {
                 // 关于页手动触发：用户自己点进来的，弹窗可关闭/取消，
                 // 也不受逃生口放行窗口影响（他明确想装就让他装）。
@@ -295,11 +379,12 @@ fun ForceUpdateFlow(context: Context) {
                 if (passed) {
                     Toast.makeText(
                         context,
-                        "更新多次失败，已暂时放行 ${passRemaining / 60} 小时。请尽快手动更新。",
+                        "已暂时放行 ${passRemaining / 60} 小时",
                         Toast.LENGTH_LONG
                     ).show()
                 }
             }
+            if (showDialog) startLineProbe(result)
             DailyUpdateGate.consume()
         }
     }
@@ -357,8 +442,7 @@ fun ForceUpdateFlow(context: Context) {
                         recordFailure(version)
                         if (fallbackUrl.isNotBlank()) apkUpdater.openInBrowser(fallbackUrl)
                         stage = UpdateStage.FallbackToBrowser(
-                            "系统下载器 30 秒无进展（可能是这台机器不允许写应用私有目录），" +
-                                "已切到浏览器下载。本次没有完整性校验。"
+                            "下载无进展，已用浏览器打开。本次未做完整性校验。"
                         )
                         break
                     }
@@ -367,15 +451,15 @@ fun ForceUpdateFlow(context: Context) {
                 is ApkUpdater.State.Ready -> {
                     val ok = verifyThenInstall(st.file, expectedSha, expectedSize)
                     if (!ok) {
-                        // 这条线路给的包不是我们发的：删掉并排除它，下次换一条
-                        selectedUrl?.let { failedEndpoints = failedEndpoints + it }
+                        // 这条线路给的包校验不过：排除它，下次换一条
+                        markLineFailed(selectedUrl)
                         recordFailure(version)
                     }
                     break
                 }
 
                 is ApkUpdater.State.Failed -> {
-                    selectedUrl?.let { failedEndpoints = failedEndpoints + it }
+                    markLineFailed(selectedUrl)
                     fail(st.reason)
                     break
                 }
@@ -403,38 +487,47 @@ fun ForceUpdateFlow(context: Context) {
                             verifyThenInstall(existing, result.sha256, result.size)
                         }
                     } else {
-                        // ② 没有现成的包 → 线路竞速选线，交给 DownloadManager
-                        stage = UpdateStage.Probing
-                        selectedLine = null
-                        downloadId = null
-                        updateJob = scope.launch {
-                            val ep = updateChecker.resolveFastest(
-                                result.downloadUrl,
-                                failedEndpoints,
+                        // ② 没有现成的包 → 选线下载。
+                        // 手动选了线路就用那条；自动且已测速就用最快的；
+                        // 没测通/还没测完才走原线路竞速（含第四条兜底线）。
+                        val chosen = lineProbes.firstOrNull {
+                            it.available && it.url == selectedLineUrl
+                        } ?: if (selectedLineUrl == null) {
+                            lineProbes.filter { it.available }
+                                .maxByOrNull { it.speedKbps ?: 0L }
+                        } else {
+                            null
+                        }
+                        if (chosen != null) {
+                            beginDownload(
+                                url = chosen.url,
+                                label = "${chosen.name} · 约 %.1f MB/s"
+                                    .format((chosen.speedKbps ?: 0L) / 1024.0),
+                                version = result.version,
                             )
-                            // 测速期间用户取消了：stage 已回 Idle，
-                            // 不许再把下载任务建起来。
-                            if (stage !is UpdateStage.Probing) return@launch
-                            selectedUrl = ep.url
-                            selectedLine = if (ep.speedKbps >= 0) {
-                                // 人话版：从哪下、大概多快，不报选线耗时这种黑话
-                                "正在通过${ep.name}下载（测速约 %.1f MB/s）"
-                                    .format(ep.speedKbps / 1024.0)
-                            } else {
-                                "下载线路暂时都连不上，已改用原始地址"
-                            }
-                            val id = apkUpdater.startDownload(ep.url, result.version)
-                            if (id == null) {
-                                // 「无法创建下载任务」也必须计入失败次数。
-                                // 原来这里绕过了 recordFailure —— 而这条路径在
-                                // ROM 禁用系统下载服务 / 存储受限的机型上会稳定复现，
-                                // 于是那个「3 次失败后放行」的逃生口永远不触发，
-                                // 用户被永久锁死在更新弹窗里，连重试都救不了。
-                                recordFailure(result.version)
-                                stage = UpdateStage.Failed("无法创建下载任务")
-                            } else {
-                                downloadId = id
-                                stage = UpdateStage.Downloading(0, "")
+                        } else {
+                            stage = UpdateStage.Probing
+                            selectedLine = null
+                            downloadId = null
+                            updateJob = scope.launch {
+                                val ep = updateChecker.resolveFastest(
+                                    result.downloadUrl,
+                                    failedEndpoints,
+                                )
+                                // 测速期间用户取消了：stage 已回 Idle，
+                                // 不许再把下载任务建起来。
+                                if (stage !is UpdateStage.Probing) return@launch
+                                val label = if (ep.speedKbps >= 0) {
+                                    "%s · 约 %.1f MB/s".format(
+                                        updateChecker.lineDisplayName(
+                                            result.downloadUrl, ep.name,
+                                        ),
+                                        ep.speedKbps / 1024.0,
+                                    )
+                                } else {
+                                    "线路暂不可用，已改用原始地址"
+                                }
+                                beginDownload(ep.url, label, result.version)
                             }
                         }
                     }
@@ -445,38 +538,51 @@ fun ForceUpdateFlow(context: Context) {
             isChecking = isRechecking,
             passAllowed = passRemaining > 0L,
             passRemainingMinutes = passRemaining,
-            onPass = { showDialog = false },
+            onPass = { closeUpdatePage() },
             sizeBytes = result.size,
             packagedAt = result.packagedAt,
+            notesVersionCount = result.notesVersionCount,
             manual = manualUpdate,
             canDefer = !manualUpdate && !ForceUpdateGuard.isMajorUpdate(
                 BuildConfig.VERSION_NAME, result.version,
             ),
+            // 稍后提醒：24 小时内不再弹（既有 defer 键，语义不变）
             onLater = {
                 ForceUpdateGuard.defer(context, result.version)
-                showDialog = false
-                Toast.makeText(context, "已延后，明天再提醒更新", Toast.LENGTH_SHORT).show()
+                closeUpdatePage()
+                Toast.makeText(context, "明天再提醒", Toast.LENGTH_SHORT).show()
             },
+            // 跳过此版本：这个版本不再弹（既有 skipped 键，语义不变）
             onSkipVersion = {
                 ForceUpdateGuard.skipVersion(context, result.version)
-                showDialog = false
-                Toast.makeText(
-                    context,
-                    "已跳过 v${result.version}，下个版本发布时会再提醒",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                closeUpdatePage()
+                Toast.makeText(context, "已跳过此版本", Toast.LENGTH_SHORT).show()
             },
             onCancelDownload = { cancelActiveDownload() },
             onDismiss = {
-                // 只有手动路径会走到这里（强制路径弹窗不开放关闭）。
+                // 可选更新「稍后再说」：只关页面，不写延后/跳过记录。
                 // 关闭时一并取消进行中的下载/校验，避免关掉后安装器
-                // 突然自己弹出来；已下载的包留着，下次手动更新可复用。
-                if (manualUpdate) {
+                // 突然自己弹出来；已下载的包留着，下次更新可复用。
+                // 强制形态不开放关闭，不会走到这里。
+                val optional = manualUpdate ||
+                    !ForceUpdateGuard.isMajorUpdate(
+                        BuildConfig.VERSION_NAME, result.version,
+                    )
+                if (optional) {
                     pendingInstall = null
                     cancelActiveDownload()
-                    showDialog = false
+                    closeUpdatePage()
                 }
             },
+            lines = lineProbes.map {
+                UpdateLineUi(it.name, it.detail, it.url, it.latencyMs, it.speedKbps)
+            },
+            probingLines = probingLines,
+            selectedLineUrl = selectedLineUrl,
+            onSelectLine = { selectedLineUrl = it },
+            onProbeLines = { startLineProbe(result) },
+            onAuthorize = { authorizeInstall() },
+            onContinueInstall = { continueInstall() },
             onRetry = {
                 // 只重新检查，不跳过：检查到更新仍然停在这个界面。
                 // 但查到「已是最新」（比如服务端撤下了坏版本）必须有反馈
@@ -494,10 +600,14 @@ fun ForceUpdateFlow(context: Context) {
                             ).show()
                             again.hasUpdate -> {
                                 // 保留 manual 标记：手动进来的重查后仍可关闭
-                                updateResult = again.copy(manual = manualUpdate)
+                                val refreshed = again.copy(manual = manualUpdate)
+                                updateResult = refreshed
                                 stage = UpdateStage.Idle
                                 downloadId = null
                                 selectedLine = null
+                                lineProbes = emptyList()
+                                selectedLineUrl = null
+                                startLineProbe(refreshed)
                             }
                             else -> {
                                 Toast.makeText(
@@ -507,7 +617,7 @@ fun ForceUpdateFlow(context: Context) {
                                 ).show()
                                 stage = UpdateStage.Idle
                                 downloadId = null
-                                showDialog = false
+                                closeUpdatePage()
                             }
                         }
                     } catch (e: CancellationException) {

@@ -34,6 +34,8 @@ import com.knightlsy.douyin.data.ThemePreferences
 import com.knightlsy.douyin.data.DownloadSettings
 import com.knightlsy.douyin.data.ForceUpdateGuard
 import com.knightlsy.douyin.data.MobilePolicy
+import com.knightlsy.douyin.data.SaveQuality
+import com.knightlsy.douyin.data.VideoQuality
 import com.knightlsy.douyin.data.VideoRepository
 // 纯函数已搬到 ui 包的顶层文件（UrlExtractor.kt / ErrorMessages.kt）：
 // 不再以 private 方法形式困在 God ViewModel 里，单测可以零依赖地直接覆盖它们。
@@ -295,8 +297,96 @@ class MainViewModel @JvmOverloads constructor(
                 current.totalDownloads, current.successDownloads, current.failedDownloads,
             )
         )
+        refreshTodayCount()
     }
     val stats: StateFlow<DownloadStats> = _stats.asStateFlow()
+
+    /* ── 保存画质（首页统计条 / 设置页共用同一选择）──
+     * 持久化在 DownloadSettings.save_quality（独立键，不碰模块的
+     * video_quality 播放画质）。解析时 ContentMapper 经
+     * DownloadSettings.currentSaveQuality 读到它生成候选；
+     * 这里再持一份 StateFlow 给 UI 显示与切换。 */
+    private val _saveQuality = MutableStateFlow(downloadSettings.saveQuality())
+    val saveQuality: StateFlow<SaveQuality> = _saveQuality.asStateFlow()
+
+    /** 设置页改过保存画质后回首页刷新显示（两处共用同一键）。 */
+    fun refreshSaveQuality() {
+        _saveQuality.value = downloadSettings.saveQuality()
+    }
+
+    fun setSaveQuality(quality: SaveQuality) {
+        if (_saveQuality.value == quality) return
+        downloadSettings.setSaveQuality(quality)
+        _saveQuality.value = quality
+        // 已解析的预览立刻按新档位重算候选，用户改完点下载就是新档位，
+        // 不必重新解析。基底取现有首候选再 rewrite ratio：
+        // 钉档之间互切精确；切回「跟随抖音」时原 ratio 已在解析时被
+        // 钉档覆盖，只能保留当前 ratio 到下次解析（见报告降级项）。
+        val info = _uiState.value.contentInfo as? ContentInfo.Video ?: return
+        val base = info.candidateUrls.firstOrNull() ?: info.videoUrl
+        if (base.isBlank()) return
+        val candidates = VideoQuality.candidates(base, quality)
+        if (candidates.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                contentInfo = info.copy(
+                    videoUrl = candidates.first(),
+                    candidateUrls = candidates,
+                ),
+                selectedQualityIndex = 0,
+                qualitySizes = emptyMap(),
+            )
+        }
+        probeQualitySizes(_uiState.value.contentInfo ?: info)
+    }
+
+    /* ── 今日下载数（首页统计条）──
+     * 按历史记录 downloadTime 落在今天零点之后计数（含模块记录，
+     * 与历史页口径一致）。启动时算一次，每次任务收尾后刷新。 */
+    private val _todayCount = MutableStateFlow(0)
+    val todayCount: StateFlow<Int> = _todayCount.asStateFlow()
+
+    private fun refreshTodayCount() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val startOfToday = java.util.Calendar.getInstance().apply {
+                set(java.util.Calendar.HOUR_OF_DAY, 0)
+                set(java.util.Calendar.MINUTE, 0)
+                set(java.util.Calendar.SECOND, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            val count = runCatching {
+                historyRepository.getAll().count { it.downloadTime >= startOfToday }
+            }.getOrDefault(_todayCount.value)
+            _todayCount.value = count
+        }
+    }
+
+    /* ── 模块状态（首页状态条：仅开启时出现，点击进续火花）──
+     * 读远程偏好 module_enabled（与设置页同一事实源）。读不到
+     * （桥未连接）= false，状态条不出现，不瞎报「已连接」。 */
+    private val _moduleEnabled = MutableStateFlow(false)
+    val moduleEnabled: StateFlow<Boolean> = _moduleEnabled.asStateFlow()
+
+    private val moduleBridgeListener = Runnable { refreshModuleEnabled() }
+
+    private fun refreshModuleEnabled() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val enabled = runCatching {
+                val prefs = com.zz.douyin.XposedServiceBridge.prefs()
+                prefs?.let { com.zz.douyin.FilterPreferences.readModuleEnabled(it) } ?: false
+            }.getOrDefault(false)
+            _moduleEnabled.value = enabled
+        }
+    }
+
+    // 第二个 init 块：必须排在 _todayCount / _moduleEnabled /
+    // moduleBridgeListener 声明之后（Kotlin 按出现顺序执行属性初始化
+    // 与 init 块，上面那个 init 运行时这些属性还没初始化）。
+    init {
+        refreshTodayCount()
+        refreshModuleEnabled()
+        com.zz.douyin.XposedServiceBridge.addListener(moduleBridgeListener)
+    }
 
     // 主题模式：跟随系统 / 浅色 / 深色（三态）。跟随系统时由 Composable 读取
     // isSystemInDarkTheme() 实时判定，系统切换深色模式即刻生效。
@@ -1513,6 +1603,7 @@ class MainViewModel @JvmOverloads constructor(
     fun clearError() { _uiState.value = _uiState.value.copy(error = null) }
 
     override fun onCleared() {
+        com.zz.douyin.XposedServiceBridge.removeListener(moduleBridgeListener)
         super.onCleared()
         activeJobs.values.forEach { it.cancel() }
         activeJobs.clear()
