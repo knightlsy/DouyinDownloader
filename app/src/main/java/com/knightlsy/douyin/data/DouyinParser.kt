@@ -21,7 +21,7 @@ internal object DouyinParser {
         if (m.find()) {
             val arr = DouyinJsonExtract.extractJsonArray(json, m.end() - 1)
             val items = arr?.let {
-                try { gson.fromJson(it, Array<ItemObj>::class.java) } catch (_: Exception) { null }
+                try { gson.fromJson(it, Array<ItemObj?>::class.java)?.filterNotNull()?.toTypedArray() } catch (_: Exception) { null }
             }
             if (!items.isNullOrEmpty()) {
                 // 优先取 aweme_id 等于目标 contentId 的 item（推荐流会混入其他视频）
@@ -138,8 +138,10 @@ internal object DouyinParser {
 
     internal fun parseItemList(json: String, contentId: String): ContentInfo? {
         try {
-            val arr = gson.fromJson(json, Array<ItemObj>::class.java)
-            if (arr.isNotEmpty()) {
+            // 显式 null 元素 Gson 会原样塞进数组，先滤掉（审查条目 50）
+            val arr = gson.fromJson(json, Array<ItemObj?>::class.java)
+                ?.filterNotNull()?.toTypedArray()
+            if (!arr.isNullOrEmpty()) {
                 // 优先目标 id，其次第一个带有效 url 的 item（与包裹分支共用 chooseItem）
                 val chosen = chooseItem(arr.toList(), contentId)
                 Log.d(TAG, "Array item: chosen=${chosen.aweme_id} target=${chosen.aweme_id == contentId} total=${arr.size}")
