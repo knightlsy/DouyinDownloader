@@ -162,6 +162,13 @@ dependencies {
      * 2.x 依赖 Kotlin 2.4.21，会被 2.2.10 的编译器以 metadata 版本不符拒掉。
      */
     implementation("dev.chrisbanes.haze:haze:1.5.3")
+    /**
+     * Kyant0 Backdrop：真 AGSL 液态玻璃折射（lens/vibrancy/blur），Dock 专用。
+     * 锁 1.0.6：2.0.x 要求 compileSdk 37 + Kotlin 2.4，与本项目
+     * compileSdk 36 / Kotlin 2.2.10 冲突；1.0.6 为 2.0 前最后一版，
+     * lens 需 API 33+、blur 需 API 31+，低版本库内自动降级。
+     */
+    implementation("io.github.kyant0:backdrop:1.0.6")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     debugImplementation("androidx.compose.ui:ui-tooling-preview")

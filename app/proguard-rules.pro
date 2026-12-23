@@ -83,3 +83,7 @@
 }
 # service 库的 Provider 由 manifest 引用，名字不能变
 -keep class io.github.libxposed.service.XposedProvider { *; }
+
+# Kyant0 Backdrop 无 consumer 规则：shader 字符串与反射入口不能被 R8 误杀
+-keep class com.kyant.backdrop.** { *; }
+-keep class com.kyant.shapes.** { *; }
