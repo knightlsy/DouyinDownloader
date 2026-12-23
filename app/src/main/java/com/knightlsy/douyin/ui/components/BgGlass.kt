@@ -84,6 +84,18 @@ private fun glassTintFor(tier: BgGlassTier): Color {
     }
 }
 
+/**
+ * 玻璃填充：对角渐变而不是平涂。左上更实、右下更透，
+ * 是样机里 .liquid 的 linear-gradient(150deg, …) —— 平涂的半透明
+ * 只是一块灰膜，渐变才有「厚度不均的玻璃」感。
+ */
+private fun glassBrush(tint: Color): Brush = Brush.linearGradient(
+    colors = listOf(
+        tint.copy(alpha = (tint.alpha * 1.3f).coerceAtMost(0.92f)),
+        tint.copy(alpha = tint.alpha * 0.55f),
+    ),
+)
+
 /** 顶部内高光的展开高度：只在上沿一小段，不做整块渐变。 */
 private val TOP_HIGHLIGHT_DEPTH = 22.dp
 
@@ -119,7 +131,7 @@ fun BgGlassCard(
     Column(
         modifier
             .clip(shape)
-            .background(glassTintFor(tier))
+            .background(glassBrush(glassTintFor(tier)))
             .border(1.dp, c.glassEdge, shape)
             .bgTopHighlight(c.glassTop)
             .then(if (contentPadding) Modifier.padding(padding) else Modifier)
@@ -144,7 +156,7 @@ fun Modifier.bgGlassSurface(
     val shape = RoundedCornerShape(radius)
     return this
         .clip(shape)
-        .background(glassTintFor(tier))
+        .background(glassBrush(glassTintFor(tier)))
         .border(1.dp, c.glassEdge, shape)
         .bgTopHighlight(c.glassTop)
 }
@@ -161,7 +173,7 @@ fun Modifier.bgGlassSurface(
 /**
  * 页面背景：纯色打底 + 两团柔光。
  *
- * 光斑位置固定在左上与右下，与设计稿一致 —— 上方暖橙、下方深琥珀。
+ * 光斑位置固定在左上与右下，中性极淡（禁止橙色/极光作主视觉）。
  * 它们不是装饰，是玻璃「透」的对象：没有这层，玻璃就是一块灰膜。
  */
 @Composable
@@ -171,22 +183,22 @@ fun BgBackdrop(
 ) {
     val c = LocalBgColors.current
     Box(modifier.fillMaxSize().background(c.paper)) {
-        val accent = c.accent
+        // 中性柔光（accent 已是黑/白，拿它打光会成黑雾/白雾）：
+        // 以 ink 为源、alpha 压到极低，只给玻璃可透之物。
+        val glow = c.ink.copy(alpha = 0.05f)
         androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-            // 左上暖光
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(accent.copy(alpha = 0.16f), Color.Transparent),
+                    colors = listOf(glow, Color.Transparent),
                     center = Offset(size.width * 0.18f, size.height * 0.10f),
                     radius = size.minDimension * 0.85f,
                 ),
                 radius = size.minDimension * 0.85f,
                 center = Offset(size.width * 0.18f, size.height * 0.10f),
             )
-            // 右下琥珀光
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(accent.copy(alpha = 0.10f), Color.Transparent),
+                    colors = listOf(glow.copy(alpha = 0.035f), Color.Transparent),
                     center = Offset(size.width * 0.92f, size.height * 0.72f),
                     radius = size.minDimension * 0.75f,
                 ),

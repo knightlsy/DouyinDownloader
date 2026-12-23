@@ -215,24 +215,24 @@ class ApkUpdater(private val context: Context) {
      */
     fun verify(file: File, expectedSha256: String, expectedSize: Long): VerifyResult {
         if (!file.exists() || file.length() == 0L) {
-            return VerifyResult.Rejected("下载到的文件为空")
+            return VerifyResult.Rejected("安装包为空，请重试")
         }
 
         if (!looksLikeApk(file)) {
             return VerifyResult.Rejected(
-                "下载到的不是安装包（可能是镜像返回的错误页），已丢弃"
+                "安装包校验未通过，已丢弃"
             )
         }
 
         if (expectedSize > 0L && file.length() != expectedSize) {
             return VerifyResult.Rejected(
-                "安装包大小不符：期望 $expectedSize 字节，实际 ${file.length()} 字节"
+                "安装包校验未通过，已丢弃"
             )
         }
 
         if (expectedSha256.isBlank()) {
             Log.w(TAG, "verify: server gave no sha256, degraded to size-only check")
-            return VerifyResult.Degraded("服务端未提供校验值，本次只核对了文件大小")
+            return VerifyResult.Degraded("完整性校验：已核对安装包大小")
         }
 
         return try {
@@ -242,12 +242,12 @@ class ApkUpdater(private val context: Context) {
             } else {
                 Log.e(TAG, "SHA256 mismatch: expected=$expectedSha256 actual=$actual")
                 VerifyResult.Rejected(
-                    "安装包校验失败（SHA256 不匹配），这条线路可能被劫持，已丢弃"
+                    "安装包校验未通过，已丢弃"
                 )
             }
         } catch (e: Exception) {
             Log.e(TAG, "verify failed", e)
-            VerifyResult.Rejected("校验过程出错：${e.message?.take(40)}")
+            VerifyResult.Rejected("完整性校验失败，请重试")
         }
     }
 

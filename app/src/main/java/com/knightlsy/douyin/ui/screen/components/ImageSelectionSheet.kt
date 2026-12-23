@@ -286,7 +286,7 @@ fun ImageSelectionSheet(
                             topEnd = BgRadius.r4,
                         )
                     )
-                    .background(c.paper)
+                    .background(c.surface)
                     // 吃掉面板内部的点击，否则点空白处会穿透到遮罩直接关掉。
                     // 纯吞噬区同样不缩放（pressedScale = 1f）。
                     .pressable(onClick = {}, pressedScale = 1f)
@@ -318,9 +318,9 @@ fun ImageSelectionSheet(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            text = "选择要下载的图片",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            text = "选择图片",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.ExtraBold,
                             letterSpacing = (-0.2).sp,
                             color = c.ink,
                         )
@@ -332,7 +332,7 @@ fun ImageSelectionSheet(
                                 } else "",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
-                            color = if (selected.isEmpty()) c.ink3 else c.accent,
+                            color = if (selected.isEmpty()) c.ink3 else c.ink,
                         )
                     }
                     Box(
@@ -349,8 +349,8 @@ fun ImageSelectionSheet(
                                 pressedScale = 0.94f,
                             )
                             .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(BgRadius.r1))
-                            .background(c.raise)
+                            .clip(RoundedCornerShape(50))
+                            .background(c.ink.copy(alpha = 0.07f))
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Text(
@@ -369,8 +369,8 @@ fun ImageSelectionSheet(
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     // 用下标做 key：图集是静态列表，滚动时能稳定复用格子，
                     // 不加 key 的话每次数量变化都会重建整片网格
@@ -405,8 +405,8 @@ fun ImageSelectionSheet(
                             // pressable 放在 clip/background 之前：按压缩放把底色一起带上，
                             // 否则只有文字缩、色块不缩，看着像坏了
                             .pressable(onClick = { dismissAnimated() })
-                            .clip(RoundedCornerShape(BgRadius.r2))
-                            .background(c.raise)
+                            .clip(RoundedCornerShape(50))
+                            .background(c.ink.copy(alpha = 0.07f))
                             .padding(horizontal = 10.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -432,8 +432,8 @@ fun ImageSelectionSheet(
                                 },
                                 enabled = selected.isNotEmpty(),
                             )
-                            .clip(RoundedCornerShape(BgRadius.r2))
-                            .background(if (selected.isEmpty()) c.raise else c.accent)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (selected.isEmpty()) c.ink.copy(alpha = 0.07f) else c.accent)
                             .padding(horizontal = 10.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -444,7 +444,7 @@ fun ImageSelectionSheet(
                                 "下载 ${selected.size} 张"
                             },
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.Bold,
                             color = if (selected.isEmpty()) c.ink3 else c.accentInk,
                         )
                     }
@@ -470,7 +470,7 @@ private fun SelectionCell(
             .aspectRatio(1f)
             // 大面积格子缩放轻一点（0.985），整片网格一起晃会很闹
             .pressable(onClick = onToggle, pressedScale = 0.985f)
-            .clip(RoundedCornerShape(BgRadius.r1))
+            .clip(RoundedCornerShape(14.dp))
             .background(c.raise)
     ) {
         AsyncImage(
@@ -490,7 +490,7 @@ private fun SelectionCell(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .border(2.dp, c.accent, RoundedCornerShape(BgRadius.r1))
+                    .border(2.5.dp, c.accent, RoundedCornerShape(14.dp))
             )
         }
 
@@ -502,7 +502,7 @@ private fun SelectionCell(
                 // sizeIn(min)+padding（布局审查 L9）：三位数/大字体序号不再裁字，
                 // 与图集卡内 wrap-content 角标口径一致
                 .sizeIn(minWidth = 16.dp, minHeight = 16.dp)
-                .clip(RoundedCornerShape(4.dp))
+                .clip(RoundedCornerShape(50))
                 .background(Color.Black.copy(alpha = 0.45f))
                 .padding(horizontal = 4.dp, vertical = 1.dp),
             contentAlignment = Alignment.Center,
@@ -521,7 +521,7 @@ private fun SelectionCell(
                 Modifier
                     .padding(4.dp)
                     .align(Alignment.BottomStart)
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(50))
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 3.dp, vertical = 1.dp)
             ) {

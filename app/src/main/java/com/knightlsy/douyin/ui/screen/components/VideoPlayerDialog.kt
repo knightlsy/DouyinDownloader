@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -289,8 +290,8 @@ fun VideoPlayerDialog(
                                 player = p,
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = SliderDefaults.colors(
-                                    thumbColor = c.accent,
-                                    activeTrackColor = c.accent,
+                                    thumbColor = Color.White,
+                                    activeTrackColor = Color.White,
                                     inactiveTrackColor = Color.White.copy(alpha = 0.25f),
                                 ),
                             )
@@ -354,18 +355,18 @@ fun VideoPlayerDialog(
                                     exoPlayer.prepare()
                                     exoPlayer.playWhenReady = true
                                 })
-                                .clip(RoundedCornerShape(BgRadius.r2))
-                                .background(c.accent)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White)
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text("重试", fontSize = 13.sp, color = c.accentInk)
+                            Text("重试", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.Black)
                         }
                         Box(
                             Modifier
                                 .heightIn(min = 44.dp)
                                 .pressable(onClick = onDismiss)
-                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .clip(RoundedCornerShape(50))
                                 .background(Color.White.copy(alpha = 0.16f))
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center,
@@ -389,7 +390,7 @@ fun VideoPlayerDialog(
                             playbackSpeed = next
                             exoPlayer.setPlaybackSpeed(next)
                         })
-                        .clip(RoundedCornerShape(BgRadius.r2))
+                        .clip(RoundedCornerShape(50))
                         .background(Color.White.copy(alpha = 0.16f))
                         .padding(horizontal = 13.dp, vertical = 9.dp),
                     contentAlignment = Alignment.Center,
@@ -412,17 +413,16 @@ fun VideoPlayerDialog(
                     .padding(12.dp)
                     .heightIn(min = 44.dp)
                     .pressable(onClick = { onDownload(videoUrl) })
-                    .clip(RoundedCornerShape(BgRadius.r2))
-                    .background(c.accent)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White)
                     .padding(horizontal = 13.dp, vertical = 9.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "↓  $downloadLabel",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    letterSpacing = 1.0.sp,
-                    color = c.accentInk,
+                    text = "↓ $downloadLabel",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black,
                 )
             }
         }

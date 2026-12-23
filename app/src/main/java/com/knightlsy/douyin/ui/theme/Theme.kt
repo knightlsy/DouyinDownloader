@@ -19,6 +19,9 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
@@ -35,8 +38,8 @@ import com.knightlsy.douyin.data.WallpaperTint
  *  2. 切主题时不硬切，而是对每个颜色槽位跑 animateColorAsState 补间（420ms）。
  *     硬切会让整个界面在一帧内突变，感知为「生硬」；补间之后像灯光渐暗。
  *
- * 移除动态取色：跟壁纸取色会摧毁粉青这套固定身份，也让「每屏 ≤4 处强调色」
- * 这条纪律无从谈起。
+ * 默认不动态取色：黑白主色 + 绿状态点 + 红危险是固定身份；
+ * 壁纸取色只在用户于设置页主动开启时替换 accent（见下方开关）。
  */
 
 private val DarkColorScheme = darkColorScheme(
@@ -233,9 +236,9 @@ data class BgColors(
     val surface: Color,   // 卡片底
     val raise: Color,     // 次级块（输入框、错误带）
     val hair: Color,      // 全部细线
-    val accent: Color,    // 橙：主操作（解析 / 下载 / 主 CTA），全应用唯一强调色
-    val accentInk: Color, // 压在橙底上的文字色
-    val success: Color,   // 绿：成功 / 选中 / 进行中，不做装饰
+    val accent: Color,    // 黑白主色：主操作（解析 / 下载 / 主 CTA），浅黑深白
+    val accentInk: Color, // 压在主色底上的文字色
+    val success: Color,   // 绿 #22B573：状态点 / 成功 / 开关，不做装饰
     val danger: Color,    // 红：破坏性操作（清空 / 删除）的警示色，只用在确认动作上
                           // 和 success 一样是「语义色」不是「装饰色」，不做大面积铺色
     val glass: Color,     // 玻璃底·交互档（半透明，alpha 必须低否则变灰膜）
@@ -250,8 +253,8 @@ data class BgColors(
 private val LightTokens = BgColors(
     ink = OnBackgroundLight,
     ink2 = OnSurfaceVariantLight,
-    ink3 = Color(0xFF66615D),   // 对 raise 底 4.93:1（旧值 #6D6864 压 raise 仅 4.44:1，差 0.06 过线）
-    ink4 = Color(0xFF857F79),   // ≈3.5:1（旧值 #9A948E 仅 2.62:1，浅得像忘了画；禁用可豁免但要能辨认）
+    ink3 = Color(0xFF6E6E6A),   // 三级文字/标签，暖白底上约 5:1
+    ink4 = Color(0xFF9A9A96),   // 禁用态/极弱提示
     inkInactive = OnSurfaceVariantLight, // 实色，对浅玻璃 5.11:1 —— 浅色不用 alpha 方案
     paper = BackgroundLight,
     surface = SurfaceLight,
@@ -260,8 +263,7 @@ private val LightTokens = BgColors(
     accent = PrimaryLight,
     accentInk = OnPrimaryLight,
     success = SecondaryLight,
-    // 浅底上用压暗的红：StatRed(#F26B5E) 在米白上只有 2.7:1，当文字色不够
-    danger = StatusFailedLight,
+    danger = StatusFailedLight, // #D92D20，暖白底上约 4.8:1
     glass = BgGlassInteractiveLight,
     glassStructural = BgGlassStructuralLight,
     glassEphemeral = BgGlassEphemeralLight,
@@ -272,8 +274,8 @@ private val LightTokens = BgColors(
 private val DarkTokens = BgColors(
     ink = OnBackgroundDark,
     ink2 = OnSurfaceVariantDark,
-    ink3 = Color(0xFFA8A19A),   // 对光斑玻璃 4.92:1 / 普通玻璃 6.46:1（旧值 #8A837C 压光斑仅 3.36:1）
-    ink4 = Color(0xFF6B655F),   // 禁用态
+    ink3 = Color(0xFFA3A3A0),   // 三级文字/标签，石墨底上约 7:1
+    ink4 = Color(0xFF6E6E6C),   // 禁用态
     inkInactive = OnBackgroundDark.copy(alpha = BgInkAlphaInactiveDark), // 58%，光斑玻璃 4.79:1
     paper = BackgroundDark,
     surface = SurfaceDark,
@@ -282,8 +284,8 @@ private val DarkTokens = BgColors(
     accent = PrimaryDark,
     accentInk = OnPrimaryDark,
     success = SecondaryDark,
-    // 深底上用亮红：和 StatRed 同值，对深色 paper 6.6:1
-    danger = StatRed,
+    // 深底上红提亮一档保文字对比度（#D92D20 在石墨上约 3.9:1，不够）
+    danger = Color(0xFFFF7A6B),
     glass = BgGlassInteractiveDark,
     glassStructural = BgGlassStructuralDark,
     glassEphemeral = BgGlassEphemeralDark,
@@ -309,7 +311,7 @@ fun DouyinDownloaderTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     /** 背景跟随桌面壁纸（压到很淡，只影响色温）。默认关。 */
     wallpaperMood: Boolean = false,
-    /** 强调色跟随壁纸取色（约束在橙色家族内）。默认关，关时用固定橙。 */
+    /** 强调色跟随壁纸取色。默认关，关时用固定黑白主色。 */
     accentFromWallpaper: Boolean = false,
     /**
      * 壁纸刷新信号。壁纸变更时由宿主递增，Theme 据此重算。
@@ -337,8 +339,8 @@ fun DouyinDownloaderTheme(
     }
 
     val baseTokens = if (darkTheme) DarkTokens else LightTokens
-    // 强调色被约束在橙色家族内（WallpaperTint 里锁了明度/饱和度，只改色相），
-    // 所以 accentInk 不需要跟着换 —— 明度没变，压在上面的字对比度仍达标。
+    // 壁纸强调色由 WallpaperTint 约束明度/饱和度后替换 accent；
+    // accentInk 不跟着换（用户主动开启的取色，压字对比度按其约束走）。
     val rawTokens = if (accentFromWallpaper && wallpaper.accent != null) {
         baseTokens.copy(accent = wallpaper.accent)
     } else {
@@ -380,6 +382,33 @@ fun DouyinDownloaderTheme(
                 Modifier
                     .fillMaxSize()
                     .background(tokens.paper)
+                    // 极淡中性柔光：只给液态玻璃「可透之物」，不是主视觉。
+                    // 两团无边界径向光（右上偏冷、左下偏暖，alpha ≤12%），
+                    // 禁止橙色/极光渐变作主视觉的纪律下这是上限。
+                    .drawBehind {
+                        val glowA = if (darkTheme) GlowWarmDark else GlowWarmLight
+                        val glowB = if (darkTheme) GlowAmberDark else GlowAmberLight
+                        val r1 = size.minDimension * 0.9f
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                listOf(glowA, Color.Transparent),
+                                center = Offset(size.width * 0.92f, size.height * 0.02f),
+                                radius = r1,
+                            ),
+                            radius = r1,
+                            center = Offset(size.width * 0.92f, size.height * 0.02f),
+                        )
+                        val r2 = size.minDimension * 0.8f
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                listOf(glowB, Color.Transparent),
+                                center = Offset(size.width * 0.02f, size.height * 0.42f),
+                                radius = r2,
+                            ),
+                            radius = r2,
+                            center = Offset(size.width * 0.02f, size.height * 0.42f),
+                        )
+                    }
             ) {
                 // 壁纸层：48×48 拉伸铺满，等效重度模糊。
                 //

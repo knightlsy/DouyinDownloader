@@ -1,30 +1,34 @@
 package com.knightlsy.douyin.ui.screen
 
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,460 +38,443 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.knightlsy.douyin.BuildConfig
 import com.knightlsy.douyin.data.DailyUpdateGate
 import com.knightlsy.douyin.data.UpdateChecker
-import com.knightlsy.douyin.data.UpdateResult
 import com.knightlsy.douyin.ui.components.BgGhostButton
+import com.knightlsy.douyin.ui.components.BgGlassCard
 import com.knightlsy.douyin.ui.components.BgHair
-import com.knightlsy.douyin.ui.components.BgSectionLabel
-import com.knightlsy.douyin.ui.theme.BgRadius
-import com.knightlsy.douyin.ui.theme.BgSpace
-import com.knightlsy.douyin.ui.theme.LocalBgColors
+import com.knightlsy.douyin.ui.components.BgPrimaryButton
+import com.knightlsy.douyin.ui.components.pressable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+private const val GITHUB_URL = "https://github.com/knightlsy/DouyinDownloader"
+private const val FEEDBACK_URL = "$GITHUB_URL/issues"
 
-/**
- * 青紫点缀色：只用在关于页标题下的一条细渐变线，与后台看板的青紫呼应。
- * App 身份仍是暖黑+橙/绿，这两个色不进主题 token、不做别处装饰。
- */
-
-private data class UpdateInfo(
-    val hasUpdate: Boolean,
-    val version: String = "",
-    val downloadUrl: String = "",
-    val releaseNotes: String = "",
-    /** [releaseNotes] 里合并了几个版本的更新内容。>1 时界面上提示「含 N 个版本」。 */
-    val notesVersionCount: Int = 1,
-    /** 发布日期（yyyy-MM-dd），取自 Release 的发布时间 */
-    val packagedAt: String = "",
-    /**
-     * 检查失败的原因。null = 检查成功。
-     *
-     * 苹果规范 §16 反馈四分：错误必须以错误呈现。原来所有异常都被吞成
-     * UpdateInfo(false)，断网/403 时弹窗标题是「已是最新版本」——
-     * 把「我查不到」伪装成「你没问题」，用户会因此错过真实的更新。
-     */
-    val error: String? = null,
-    /** 应用内下载校验用；为空表示该线路没提供，此时降级不校验。 */
-    val sha256: String = "",
-    val size: Long = 0L,
-    /** 三条线路竞速采纳的是哪条，界面显示用。 */
-    val sourceLine: String = "",
+/** 更新日志一条：一个版本一行，点开看全文。 */
+private data class ChangelogEntry(
+    val version: String,
+    val summary: String,
+    val body: String,
 )
 
 /**
- * 检查更新并取更新内容。
- *
- * 主路径是 GitHub 的 Release **列表**接口：它能一次拿到多个版本的 tag_name + body，
- * 跨版本升级时可以把「当前之后、最新之前（含）」的版本全部列出来。
- * 只问 /releases/latest 的话，用户从 1.15.0 升到 1.15.7 只能看到 1.15.7 改了什么，
- * 中间 1.15.1~1.15.6 全丢。
- *
- * 列表接口失败（国内匿名 API 常被限流 403、或直接不可达）时退回自有服务器那条路：
- * 它只给最新一版的 release_notes，显示单版本内容，但不整块失败。
+ * 把 ReleaseNotes 合并好的多版本文本（【vX.Y.Z】分段）拆回逐版本条目。
+ * 没有分段标记时整段算一版（服务器线路只给最新一版内容时就是这种）。
  */
-/**
- * 手动检查更新：三条线路并发竞速，最先返回有效结果的采纳。
- *
- * 不再让用户先选线路、也不再单独测速——竞速本身就是测速，
- * 结果里带采纳的线路名显示给用户。三条全失败才报检查失败。
- */
-private suspend fun checkUpdate(context: Context): UpdateInfo {
-    val result = UpdateChecker(context).checkForUpdate(BuildConfig.VERSION_NAME)
-    if (result.checkFailed) {
-        return UpdateInfo(
-            hasUpdate = false,
-            error = "暂时连不上更新服务器，请检查网络后重试。",
-        )
+private fun parseChangelog(notes: String, fallbackVersion: String): List<ChangelogEntry> {
+    if (notes.isBlank()) return emptyList()
+    val heading = Regex("""【v([^】]+)】""")
+    val matches = heading.findAll(notes).toList()
+    fun entry(version: String, body: String): ChangelogEntry {
+        val clean = body.trim()
+        val summary = clean.lineSequence()
+            .map { it.trim().removePrefix("▍").removePrefix("·").trim() }
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        return ChangelogEntry(version, summary, clean)
     }
-    return UpdateInfo(
-        hasUpdate = result.hasUpdate,
-        version = result.version,
-        downloadUrl = result.downloadUrl,
-        releaseNotes = result.releaseNotes,
-        notesVersionCount = result.notesVersionCount,
-        packagedAt = result.packagedAt,
-        sha256 = result.sha256,
-        size = result.size,
-        sourceLine = result.sourceLine,
-    )
+    if (matches.isEmpty()) return listOf(entry(fallbackVersion, notes))
+    return matches.mapIndexed { i, match ->
+        val from = match.range.last + 1
+        val to = matches.getOrNull(i + 1)?.range?.first ?: notes.length
+        entry(match.groupValues[1], notes.substring(from, to))
+    }
 }
+
+/** 点开的内容面板（功能特性 / 技术架构 / 开源协议 / 某版更新日志）。 */
+private data class AboutPanel(val title: String, val body: String)
 
 /**
  * 关于页。
  *
- * 内容：软件信息、技术架构（合并成 5 行）、10 项功能特性、开源信息、更新检查。
- * 但把旧版的「图标 + 卡片 + 分组标题」全部拆掉，换成
- * 「等宽小节标签 + 细线 + 左边标签右边值」的排版。
+ * 居中大图标 + 应用名 + 版本 + 检查更新；更新日志逐版本一行；
+ * 功能特性 / 技术架构 / 开源协议点开是内容面板；日志 / GitHub / 意见反馈。
  *
- * 旧版每个技术项都配一个 Material 图标（Cloud / Storage / AccountTree…），
- * 10 个图标各有各的语义，读者反而要逐个辨认。现在只用文字对齐，
- * 扫一眼就能读完 —— 这是「关于」页，信息密度比装饰重要。
+ * 检查更新：有更新直接进全屏更新页（经 DailyUpdateGate 交给
+ * ForceUpdateFlow，manual=true 可选形态）；无更新 toast「已是最新版本」；
+ * 检查失败单独报失败，不伪装成已是最新。
+ *
+ * [onOpenLogs] 由导航层接管日志页时传入；不传则页内打开日志页，
+ * 入口不依赖导航接线也能用。
  */
 @Composable
-fun AboutScreen() {
-    val c = LocalBgColors.current
+fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
+    val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val githubUrl = "https://github.com/knightlsy/DouyinDownloader"
 
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isChecking by remember { mutableStateOf(false) }
+    var changelog by remember { mutableStateOf<List<ChangelogEntry>>(emptyList()) }
+    var panel by remember { mutableStateOf<AboutPanel?>(null) }
+    var showLogs by remember { mutableStateOf(false) }
 
-    // 点「检查更新」直接三线并发竞速，不再先选线路；失败弹窗的重试走同一条路径。
-    fun runCheck() {
-        scope.launch {
-            isChecking = true
-            val info = checkUpdate(context)
-            isChecking = false
-            updateInfo = info
-            showUpdateDialog = true
+    fun openUrl(url: String, fallback: String) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            Toast.makeText(context, fallback, Toast.LENGTH_LONG).show()
         }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            // 不铺纸色：Theme 已经铺过底，这里再铺一层会把壁纸层整个盖住
-            // （这就是「背景功能开了没效果」的根因 —— 跟壁纸读不到无关）
-    ) {
-        // 顶部通宽实线已去掉：Tab 栏自带玻璃底和边框，不需要再压一条硬边
+    // 进关于页静默拉一次更新日志（最近多版本），不弹更新页、不 toast。
+    LaunchedEffect(Unit) {
+        try {
+            val versions = UpdateChecker(context).fetchChangelog()
+            if (versions.isNotEmpty()) {
+                changelog = versions.map { v ->
+                    parseChangelog(v.notes, v.version).firstOrNull()
+                        ?: ChangelogEntry(v.version, "", v.notes)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 拉不到日志就只显示当前版本行，不打扰
+        }
+    }
 
+    fun runCheck() {
+        if (isChecking) return
+        scope.launch {
+            isChecking = true
+            try {
+                val result = UpdateChecker(context)
+                    .checkForUpdate(BuildConfig.VERSION_NAME)
+                when {
+                    result.checkFailed -> Toast.makeText(
+                        context,
+                        "检查失败，请检查网络后重试",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    result.hasUpdate && result.downloadUrl.isNotBlank() -> {
+                        if (changelog.isEmpty() && result.releaseNotes.isNotBlank()) {
+                            changelog = parseChangelog(result.releaseNotes, result.version)
+                        }
+                        DailyUpdateGate.publish(result.copy(manual = true))
+                    }
+                    else -> {
+                        if (changelog.isEmpty() && result.releaseNotes.isNotBlank()) {
+                            changelog = parseChangelog(
+                                result.releaseNotes,
+                                result.version.ifBlank { BuildConfig.VERSION_NAME },
+                            )
+                        }
+                        Toast.makeText(
+                            context,
+                            "已是最新版本",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(
+                    context,
+                    "检查失败，请检查网络后重试",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } finally {
+                isChecking = false
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
         Column(
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = BgSpace.gutter)
+                .padding(horizontal = 20.dp)
+                .padding(top = 28.dp, bottom = 40.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Spacer(Modifier.height(22.dp))
-
-            // 应用标记
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier
-                        .size(9.dp)
-                        .clip(CircleShape)
-                        .background(c.accent)
+            // 居中大图标 + 应用名 + 版本
+            Box(
+                Modifier
+                    .size(84.dp)
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(cs.onBackground),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "↓",
+                    fontSize = 40.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = cs.background,
                 )
-                Spacer(Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = "抖音下载器",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = c.ink,
+            }
+            Spacer(Modifier.height(18.dp))
+            Text(
+                text = "抖音下载器",
+                fontSize = 28.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = cs.onBackground,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "版本 v${BuildConfig.VERSION_NAME}",
+                fontSize = 13.5.sp,
+                color = cs.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(22.dp))
+            BgPrimaryButton(
+                text = "检查更新",
+                onClick = { runCheck() },
+                modifier = Modifier.widthIn(max = 240.dp).fillMaxWidth(),
+                height = 52.dp,
+                loading = isChecking,
+                loadingText = "检查中…",
+            )
+
+            Spacer(Modifier.height(36.dp))
+            SectionLabel("更新日志")
+            Spacer(Modifier.height(10.dp))
+            BgGlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                radius = 26.dp,
+                padding = 12.dp,
+            ) {
+                val entries = changelog.ifEmpty {
+                    listOf(
+                        ChangelogEntry(
+                            version = BuildConfig.VERSION_NAME,
+                            summary = "本版更新内容",
+                            body = "",
+                        )
                     )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = "无水印 · 图集下载",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
-                        letterSpacing = 1.4.sp,
-                        color = c.ink3,
+                }
+                entries.forEachIndexed { i, entry ->
+                    if (i > 0) BgHair()
+                    AboutRow(
+                        title = "v${entry.version}",
+                        subtitle = entry.summary,
+                        onClick = {
+                            panel = AboutPanel(
+                                title = "v${entry.version}",
+                                body = entry.body.ifBlank { "暂无更新内容。" },
+                            )
+                        },
                     )
                 }
             }
 
-            Spacer(Modifier.height(26.dp))
-            BgSectionLabel("软件信息")
-            Spacer(Modifier.height(6.dp))
-            BgHair()
+            Spacer(Modifier.height(28.dp))
+            SectionLabel("更多")
+            Spacer(Modifier.height(10.dp))
+            BgGlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                radius = 26.dp,
+                padding = 12.dp,
+            ) {
+                AboutRow("功能特性", null) {
+                    panel = AboutPanel(
+                        "功能特性",
+                        listOf(
+                            "无水印视频、图集、实况、音频保存",
+                            "分享链接解析与模块三入口下载",
+                            "续火花、内容过滤、播放页精简",
+                            "历史、日志、画质选档、断点续传",
+                        ).joinToString("\n") { "· $it" },
+                    )
+                }
+                BgHair()
+                AboutRow("技术架构", null) {
+                    panel = AboutPanel(
+                        "技术架构",
+                        listOf(
+                            "App 本体：Kotlin + Compose",
+                            "模块层：Xposed Hook 抖音进程",
+                            "服务端：Cloudflare Workers + D1",
+                            "更新：多线路测速、完整性校验",
+                        ).joinToString("\n") { "· $it" },
+                    )
+                }
+                BgHair()
+                AboutRow("开源协议", "MIT License") {
+                    panel = AboutPanel(
+                        "开源协议",
+                        "本项目以 MIT License 开源发布。\n" +
+                            "使用、分发与修改请遵循仓库内 LICENSE。\n" +
+                            "第三方组件版权归各自作者所有。",
+                    )
+                }
+                BgHair()
+                AboutRow("日志", null) {
+                    if (onOpenLogs != null) onOpenLogs() else showLogs = true
+                }
+                BgHair()
+                AboutRow("GitHub", "knightlsy/DouyinDownloader") {
+                    openUrl(GITHUB_URL, "无法打开浏览器，请手动访问 github.com/knightlsy/DouyinDownloader")
+                }
+                BgHair()
+                AboutRow("意见反馈", null) {
+                    openUrl(FEEDBACK_URL, "无法打开浏览器，请到 GitHub 提交反馈")
+                }
+            }
+        }
 
-            KVRow("软件名称", "抖音视频无水印下载器")
-            KVRow("作者", "Knightlsy")
-            KVRow("版本", "v${BuildConfig.VERSION_NAME}")
-            KVRow("开源协议", "MIT License")
-
-            Spacer(Modifier.height(6.dp))
-            BgGhostButton(
-                text = if (isChecking) "正在检查更新…" else "检查更新",
-                enabled = !isChecking,
-                onClick = { runCheck() },
-            )
-
-            Spacer(Modifier.height(26.dp))
-            BgSectionLabel("技术架构")
-            Spacer(Modifier.height(6.dp))
-            BgHair()
-
-            KVRow("开发语言", "Kotlin")
-            KVRow("UI 框架", "Jetpack Compose · Material 3")
-            KVRow("网络与数据", "OkHttp · Gson · Room")
-            KVRow("图片与视频", "Coil · Media3 ExoPlayer")
-            KVRow("异步与状态", "Coroutines · StateFlow")
-
-            Spacer(Modifier.height(26.dp))
-            BgSectionLabel("功能特性", accent = "· 10 项")
-            Spacer(Modifier.height(6.dp))
-            BgHair()
-
-            val features = listOf(
-                "无水印下载抖音视频",
-                "支持图集批量下载",
-                "自动解析短链接",
-                "多线程并发下载",
-                "视频断点续传（可暂停）与自动重试",
-                "实时下载进度通知",
-                "下载历史记录管理",
-                "抖音增强模块（抖音内长按/分享面板下载）",
-                "续火花（自动续好友火花）",
-                "深色模式支持",
-            )
-            features.forEachIndexed { i, t ->
+        // 页内日志页（导航未接管时）
+        if (showLogs) {
+            BackHandler { showLogs = false }
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .background(cs.background)
+                    .safeDrawingPadding(),
+            ) {
                 Row(
-                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = (i + 1).toString().padStart(2, '0'),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
-                        letterSpacing = 0.6.sp,
-                        color = c.ink3,
-                        modifier = Modifier.width(26.dp),
+                        text = "‹ 关于",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = cs.onBackground,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .pressable(onClick = { showLogs = false })
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                     )
-                    Text(t, fontSize = 13.sp, color = c.ink2)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "日志",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = cs.onBackground,
+                    )
                 }
-                if (i != features.lastIndex) BgHair()
+                Box(Modifier.weight(1f)) {
+                    LogScreen()
+                }
             }
-
-            Spacer(Modifier.height(26.dp))
-            BgSectionLabel("开源信息")
-            Spacer(Modifier.height(6.dp))
-            BgHair()
-
-            KVRow("仓库地址", "github.com/knightlsy/DouyinDownloader")
-            Spacer(Modifier.height(4.dp))
-            BgGhostButton(
-                text = "访问 GitHub 仓库",
-                onClick = {
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(githubUrl)))
-                    } catch (e: Exception) {
-                        // 没浏览器/被系统拦下时不能静默没反应
-                        Toast.makeText(
-                            context,
-                            "无法打开浏览器，请手动访问 github.com/knightlsy/DouyinDownloader",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                },
-            )
-
-            Spacer(Modifier.height(48.dp))
         }
     }
 
-    /* ── 更新弹窗 ── */
-    if (showUpdateDialog) {
-        val info = updateInfo
-        AlertDialog(
-            onDismissRequest = { showUpdateDialog = false },
-            containerColor = c.paper,
-            shape = RoundedCornerShape(BgRadius.r2),
-            title = {
-                // 三态标题：有更新 / 已是最新 / 检查失败。
-                // 检查失败绝不能显示「已是最新」——那是把错误伪装成正常结果。
+    panel?.let { current ->
+        AboutPanelDialog(panel = current, onClose = { panel = null })
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(start = 6.dp),
+    )
+}
+
+@Composable
+private fun AboutRow(
+    title: String,
+    subtitle: String?,
+    onClick: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .pressable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = cs.onSurface,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = when {
-                        info?.error != null -> "检查失败"
-                        info?.hasUpdate == true -> "发现新版本"
-                        else -> "已是最新版本"
-                    },
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = c.ink,
+                    text = subtitle,
+                    fontSize = 12.5.sp,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            },
-            text = {
-                // 发布说明可能很长，这里必须可滚：AlertDialog 的 text 区
-                // 超出屏幕时会被裁掉，用户看不到后面也不用想翻到下一页。
-                Column(
-                    Modifier
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    // 拿局部 val 再判空：`info?.error != null` 不会传播 smart cast，
-                    // 直接 info.error 编译器未必认账。
-                    val checkError = info?.error
-                    if (checkError != null) {
-                        Text(
-                            text = checkError,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = c.ink2,
-                        )
-                    } else {
-                        Text(
-                            text = "当前版本: v${BuildConfig.VERSION_NAME}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.5.sp,
-                            color = c.ink3,
-                        )
-                        if (info != null && info.version.isNotBlank() && info.hasUpdate) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "最新版本: v${info.version}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                color = c.ink3,
-                            )
-                        }
-                        if (info != null && info.packagedAt.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "发布日期: ${info.packagedAt}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                color = c.ink3,
-                            )
-                        }
-                        if (info != null && info.hasUpdate && info.size > 0L) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "安装包大小: 约 %.1f MB".format(info.size / 1048576.0),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                color = c.ink3,
-                            )
-                        }
-                        if (info != null && info.sourceLine.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                // 人话版：只说从哪确认到的，不报竞速耗时
-                                text = "已通过${info.sourceLine.substringAfter('·', info.sourceLine)}确认更新信息",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                color = c.ink3,
-                            )
-                        }
-                        // 已是最新版本时也要显示内容：用户点「检查更新」往往就是想确认
-                        // 自己装的这版改了什么，或者核对是不是最新。
-                        // 有更新时内容是「当前之后、最新之前（含）」的全部版本，
-                        // 所以标题后面带上版本数，免得用户以为只有一版的改动。
-                        if (info != null && info.releaseNotes.isNotBlank()) {
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                text = buildString {
-                                    append(if (info.hasUpdate) "更新内容" else "本版更新内容")
-                                    if (info.notesVersionCount > 1) {
-                                        append("（含 ${info.notesVersionCount} 个版本）")
-                                    }
-                                    append("：")
-                                },
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.ink
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                // 不再 take(600)：硬截断会让用户永远看不到后半段，
-                                // 而且看不出是被截断的（没有省略提示）。靠上面的滚动区兜住。
-                                text = info.releaseNotes,
-                                fontSize = 11.5.sp,
-                                lineHeight = 17.sp,
-                                color = c.ink2,
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                when {
-                    // 失败态：主按钮是「重试」，走和首次检查同一条 runCheck 路径
-                    info?.error != null -> {
-                        TextButton(onClick = {
-                            showUpdateDialog = false
-                            runCheck()
-                        }) {
-                            Text("重新检查", color = c.accent)
-                        }
-                    }
-                    info?.hasUpdate == true && info.downloadUrl.isNotBlank() -> {
-                        // 应用内下载：把结果递给 ForceUpdateFlow，
-                        // 复用它那条下载选线竞速 → 下载 → 校验 → 安装的完整链路，
-                        // 不再跳浏览器让用户自己找下载文件。
-                        // manual=true：这是用户手动触发的，更新弹窗允许
-                        // 关闭/取消，不像冷启动强制更新那样全屏锁定。
-                        TextButton(onClick = {
-                            showUpdateDialog = false
-                            DailyUpdateGate.publish(
-                                UpdateResult(
-                                    hasUpdate = true,
-                                    version = info.version,
-                                    downloadUrl = info.downloadUrl,
-                                    releaseNotes = info.releaseNotes,
-                                    notesVersionCount = info.notesVersionCount,
-                                    sha256 = info.sha256,
-                                    size = info.size,
-                                    sourceLine = info.sourceLine,
-                                    packagedAt = info.packagedAt,
-                                    manual = true,
-                                )
-                            )
-                        }) {
-                            Text("应用内下载更新", color = c.accent)
-                        }
-                    }
-                    else -> {
-                        TextButton(onClick = { showUpdateDialog = false }) {
-                            Text("确定", color = c.ink2)
-                        }
-                    }
-                }
-            },
-            dismissButton = when {
-                info?.error != null -> {
-                    {
-                        TextButton(onClick = { showUpdateDialog = false }) {
-                            Text("关闭", color = c.ink3)
-                        }
-                    }
-                }
-                info?.hasUpdate == true -> {
-                    {
-                        TextButton(onClick = { showUpdateDialog = false }) {
-                            Text("稍后", color = c.ink3)
-                        }
-                    }
-                }
-                else -> null
-            },
+            }
+        }
+        Text(
+            text = "›",
+            fontSize = 18.sp,
+            color = cs.onSurfaceVariant,
         )
     }
 }
 
-/** 左边等宽标签、右边值的对齐行。 */
+/** 底部内容面板：液态玻璃卡，滑入 + 淡入。 */
 @Composable
-private fun KVRow(label: String, value: String) {
-    val c = LocalBgColors.current
-    Row(
-        Modifier.fillMaxWidth().padding(vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
+private fun AboutPanelDialog(panel: AboutPanel, onClose: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Text(
-            text = label,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 10.5.sp,
-            letterSpacing = 0.6.sp,
-            color = c.ink3,
-            maxLines = 1,
-        )
-        // 值 weight+右对齐（布局审查 L21）：长 URL 折行第二行贴右缘，
-        // 不再贴标签侧参差
-        Text(
-            text = value,
-            fontSize = 12.5.sp,
-            color = c.ink,
-            textAlign = TextAlign.End,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(start = 16.dp),
-        )
+        var entered by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { entered = true }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .padding(16.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            AnimatedVisibility(
+                visible = entered,
+                enter = fadeIn(tween(240)) +
+                    slideInVertically(tween(320)) { it / 4 },
+            ) {
+                BgGlassCard(
+                    modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
+                    radius = 28.dp,
+                    padding = 22.dp,
+                ) {
+                    Text(
+                        text = panel.title,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = cs.onSurface,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        Modifier
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = panel.body,
+                            fontSize = 13.5.sp,
+                            lineHeight = 21.sp,
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    BgGhostButton(
+                        text = "关闭",
+                        onClick = onClose,
+                        modifier = Modifier.fillMaxWidth(),
+                        height = 50.dp,
+                    )
+                }
+            }
+        }
     }
-    BgHair()
 }

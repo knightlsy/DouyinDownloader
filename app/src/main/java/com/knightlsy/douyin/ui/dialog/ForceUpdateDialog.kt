@@ -1,5 +1,10 @@
 package com.knightlsy.douyin.ui.dialog
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,64 +15,69 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.knightlsy.douyin.BuildConfig
+import com.knightlsy.douyin.ui.components.BgGhostButton
+import com.knightlsy.douyin.ui.components.BgGlassCard
+import com.knightlsy.douyin.ui.components.BgHair
+import com.knightlsy.douyin.ui.components.BgPrimaryButton
+import com.knightlsy.douyin.ui.components.BgProgressLine
 import com.knightlsy.douyin.ui.components.pressable
-import com.knightlsy.douyin.ui.theme.BgRadius
-import com.knightlsy.douyin.ui.theme.LocalBgColors
 import java.io.File
+
+/** 唯一彩色：状态点绿。危险操作走 colorScheme.error，其余黑白灰。 */
+private val StatusGreen = Color(0xFF22B573)
 
 /**
  * 强制更新的进度阶段。
  *
- * 「点一下跳到浏览器」的老做法有两个致命问题：
- *   1. 完全没有完整性校验。下载候选里有 4 条公共镜像，任何一条返回篡改包
- *      或 HTML 错误页，用户都会装上去 —— 而强制更新下用户没有「不装」的选项。
- *   2. 用户没有进度感知，下到哪、下完要不要再点，全靠猜。
- * 现在改成应用内下载 → SHA256 比对 GitHub 公布的值 → 对得上才交给安装器。
+ * 应用内下载 → 完整性校验 → 系统安装器。校验不过的包直接丢弃，
+ * 强制更新下用户没有「不装」的选项，校验这一步不能省。
  */
 sealed interface UpdateStage {
     /** 还没开始，或上一次已重置。 */
     object Idle : UpdateStage
-    /** 正在并发测速挑线路。 */
+    /** 正在测速选线路。 */
     object Probing : UpdateStage
     data class Downloading(val percent: Int, val detail: String) : UpdateStage
-    /** 正在算 SHA256。 */
+    /** 完整性校验中。 */
     object Verifying : UpdateStage
     /** 校验通过，已拉起系统安装器。 */
     object Installing : UpdateStage
-    /**
-     * DownloadManager 在这台机器上不工作，已回退到浏览器下载。
-     * 这条路径没有完整性校验，界面必须明说。
-     */
+    /** 系统下载器不工作，已回退浏览器下载（无完整性校验，界面明说）。 */
     data class FallbackToBrowser(val reason: String) : UpdateStage
     data class Failed(val message: String) : UpdateStage
 
     /**
-     * 包已经下载并校验通过，只差系统没给「安装未知应用」权限。
-     *
-     * 这个状态必须能再次点按钮 —— 用户从授权页回来后要么自动继续（launcher 回调），
-     * 要么手动再点一次，两条路都不能重新下载。
+     * 包已下载并校验通过，只差「安装未知应用」授权。
+     * 停在引导页：去授权 / 已授权继续，两条路都不重新下载。
      */
     data class NeedsPermission(val file: File) : UpdateStage
 
@@ -76,23 +86,25 @@ sealed interface UpdateStage {
         get() = this is Idle || this is Failed || this is FallbackToBrowser || this is NeedsPermission
 }
 
+/** 更新页一条下载线路的展示模型。延迟/速度为 null = 未测通。 */
+data class UpdateLineUi(
+    val name: String,
+    val detail: String,
+    val url: String,
+    val latencyMs: Long?,
+    val speedKbps: Long?,
+) {
+    val available: Boolean get() = speedKbps != null
+}
+
 /**
- * 强制更新弹窗。
+ * 全屏更新页（不是小弹窗）。
  *
- * 为什么不用 AlertDialog：
- *   AlertDialog 无法关掉系统返回键 —— 虽然 onDismissRequest 是空 lambda，
- *   但用户按返回键仍然能把它关掉，然后继续用旧版本。
- *   这里用原始 Dialog + DialogProperties，从窗口层面控制关闭路径：
- *   冷启动强制更新两个 false 全禁；关于页手动触发（manual=true）放行
- *   返回键/点外部，并给显式关闭按钮 —— 用户自己点进来的更新不能反锁他。
+ * 形态由调用方判定驱动：[manual]（关于页手动）或 [canDefer]（非重大版本）
+ * 是可选更新，给稍后再说 / 跳过此版本 / 稍后提醒；两者皆否是强制更新，
+ * 无稍后/跳过/提醒，返回键与点外部都不关闭，只留重新检查与失败逃生口。
  *
- * 为什么用不透明全屏遮罩：
- *   半透明的话用户能看到底下的界面，会以为「其实还能用」。
- *   这里铺满不透明底色，视觉上就是「应用停在这儿了」。
- *
- * 为什么留一个「重新检查」：
- *   下载页打不开、当时没网、或 GitHub 临时抽风时，用户不至于彻底卡死。
- *   它不是「跳过」，只是重试检查 —— 检查通过仍然会停在强制更新界面。
+ * 内容区可滚、操作区固定底部：更新日志再长，按钮始终可见。
  */
 @Composable
 fun ForceUpdateDialog(
@@ -110,447 +122,603 @@ fun ForceUpdateDialog(
     sizeBytes: Long = 0L,
     /** 发布日期（yyyy-MM-dd），为空就不显示。 */
     packagedAt: String = "",
-    /**
-     * 用户在关于页手动触发的更新：允许关闭/取消。
-     * 冷启动强制更新为 false，返回键与点外部都不关闭，不留后门。
-     */
+    /** 更新内容合并了几个版本，>1 时标注。 */
+    notesVersionCount: Int = 1,
+    /** 关于页手动触发：可选更新，可关闭。 */
     manual: Boolean = false,
-    /** 下载阶段（测速/下载中）取消：停下载任务并回 Idle，弹窗不关。 */
-    onCancelDownload: () -> Unit = {},
-    /** 手动路径关闭弹窗（进行中的下载由调用方一并取消）。强制路径不调用。 */
-    onDismiss: () -> Unit = {},
-    /**
-     * 非重大版本可延后（审查条目 17）：给「稍后 / 跳过此版本」。
-     * 重大版本（主版本号提升）为 false，仍是强制更新。
-     */
+    /** 非重大版本：可选更新，可稍后提醒 / 跳过此版本。 */
     canDefer: Boolean = false,
     onLater: () -> Unit = {},
     onSkipVersion: () -> Unit = {},
+    /** 测速/下载阶段取消：停下载回 Idle，页面不关。 */
+    onCancelDownload: () -> Unit = {},
+    /** 可选更新「稍后再说」关闭（进行中的下载由调用方一并取消）。强制形态不调用。 */
+    onDismiss: () -> Unit = {},
+    /** 三条线路测速结果，空 = 还没测完。 */
+    lines: List<UpdateLineUi> = emptyList(),
+    probingLines: Boolean = false,
+    /** 手动选中的线路 url，null = 自动。 */
+    selectedLineUrl: String? = null,
+    onSelectLine: (String?) -> Unit = {},
+    onProbeLines: () -> Unit = {},
+    /** 授权引导：去系统授权页。 */
+    onAuthorize: () -> Unit = {},
+    /** 授权引导：已授权，继续安装。 */
+    onContinueInstall: () -> Unit = {},
 ) {
-    val c = LocalBgColors.current
-
-    // 忙碌态：正在测速/下载/校验/安装时按钮不可点，但文案要说明在做什么 ——
-    // 强制更新界面里用户没有别的操作可做，只能盯着这里。
+    val cs = MaterialTheme.colorScheme
+    val optional = manual || canDefer
     val busy = stage is UpdateStage.Probing ||
         stage is UpdateStage.Downloading ||
         stage is UpdateStage.Verifying ||
         stage is UpdateStage.Installing
-
-    // 只有测速/下载阶段能取消：校验是本地算哈希、安装已交给系统安装器，
-    // 这两个阶段给取消按钮也停不掉什么，反而容易误以为已经停了。
     val cancellable = stage is UpdateStage.Probing || stage is UpdateStage.Downloading
+    val needsPermission = stage is UpdateStage.NeedsPermission
 
     val buttonLabel = when (stage) {
-        is UpdateStage.Idle -> "↓  立即更新"
-        is UpdateStage.Probing -> "正在测速选择线路…"
-        is UpdateStage.Downloading -> "正在下载 ${stage.percent}%"
-        is UpdateStage.Verifying -> "正在校验安装包…"
-        is UpdateStage.Installing -> "正在打开安装器…"
-        is UpdateStage.Failed -> "↻  重试下载"
-        is UpdateStage.FallbackToBrowser -> "↻  重新尝试应用内下载"
-        // 包已下载并校验通过，只差系统授权 —— 点这里直接进安装，不会重新下载
-        is UpdateStage.NeedsPermission -> "↓  安装包已就绪 · 点此安装"
+        is UpdateStage.Idle -> "立即更新"
+        is UpdateStage.Probing -> "测速选线路中…"
+        is UpdateStage.Downloading -> "下载中 ${stage.percent}%"
+        is UpdateStage.Verifying -> "完整性校验中…"
+        is UpdateStage.Installing -> "正在安装…"
+        is UpdateStage.Failed -> "重试下载"
+        is UpdateStage.FallbackToBrowser -> "重新尝试应用内下载"
+        is UpdateStage.NeedsPermission -> "去授权"
     }
 
     Dialog(
-        // 手动路径是用户自己点进来的，必须能原路退出；强制路径不允许关闭。
-        onDismissRequest = { if (manual) onDismiss() },
+        onDismissRequest = { if (optional) onDismiss() },
         properties = DialogProperties(
-            dismissOnBackPress = manual,
-            dismissOnClickOutside = manual,
+            dismissOnBackPress = optional,
+            dismissOnClickOutside = optional,
             usePlatformDefaultWidth = false,
         ),
     ) {
+        var entered by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { entered = true }
         Box(
             Modifier
                 .fillMaxSize()
-                .background(c.paper)
-                // safeDrawing 含挖孔（布局审查 L11）
-                .safeDrawingPadding()
-                .padding(horizontal = 24.dp),
+                .background(cs.background)
+                .safeDrawingPadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
-            Column(
-                Modifier
-                    // Dialog 不继承主界面 maxWidth（布局审查 L11）：横屏/平板限宽 640 居中
-                    .widthIn(max = 640.dp)
-                    .fillMaxSize()
-                    .padding(vertical = 20.dp),
+            // 极淡暖光晕：全屏更新页唯一保留的一点暖色
+            Canvas(Modifier.fillMaxSize()) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFFFFC08A).copy(alpha = 0.14f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width * 0.5f, size.height * 0.04f),
+                        radius = size.minDimension * 0.9f,
+                    ),
+                    radius = size.minDimension * 0.9f,
+                    center = Offset(size.width * 0.5f, size.height * 0.04f),
+                )
+            }
+            AnimatedVisibility(
+                visible = entered,
+                enter = fadeIn(tween(280)) +
+                    slideInVertically(tween(360)) { it / 8 },
             ) {
-
-                // 可滚动区：标题 + 版本号 + 更新内容。
-                // 之前只有内层 Text 挂了 verticalScroll，外层 Column 不滚 ——
-                // 同方向嵌套滚动时内层先消费手势，外层永远滚不动，长日志卡在半截；
-                // 而且内容一长整个 Column 会溢出屏幕，把下面的按钮顶出去。
-                // 现在改成「这一段可滚 + 按钮固定」，内容多长都能翻到底、按钮始终可见。
                 Column(
                     Modifier
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState()),
+                        .widthIn(max = 640.dp)
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp, vertical = 20.dp),
                 ) {
-
-                // 标记
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
+                    Column(
                         Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(c.accent)
-                    )
-                    Spacer(Modifier.width(9.dp))
-                    Text(
-                        text = when {
-                            manual -> "可选更新"
-                            canDefer -> "有新版本"
-                            else -> "必须更新"
-                        },
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
-                        letterSpacing = 1.8.sp,
-                        color = c.accent,
-                    )
-                }
-
-                Spacer(Modifier.height(16.dp))
-
-                Text(
-                    text = "发现新版本",
-                    style = MaterialTheme.typography.displayMedium,
-                    color = c.ink,
-                )
-
-                Spacer(Modifier.height(6.dp))
-
-                Text(
-                    text = "当前 v${BuildConfig.VERSION_NAME}  →  最新 v$version",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    letterSpacing = 0.3.sp,
-                    color = c.ink3,
-                )
-
-                // 安装包大小 + 发布日期：点下载之前先知道要下多大、是哪天发的。
-                val metaLine = listOfNotNull(
-                    if (sizeBytes > 0L) {
-                        "安装包约 %.1f MB".format(sizeBytes / 1048576.0)
-                    } else {
-                        null
-                    },
-                    if (packagedAt.isNotBlank()) "发布于 $packagedAt" else null,
-                ).joinToString("  ·  ")
-                if (metaLine.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = metaLine,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        letterSpacing = 0.3.sp,
-                        color = c.ink3,
-                    )
-                }
-
-                Spacer(Modifier.height(20.dp))
-                Box(Modifier.fillMaxWidth().height(1.dp).background(c.hair))
-                Spacer(Modifier.height(16.dp))
-
-                // 更新内容（限高可滚）
-                Text(
-                    text = "更新内容".uppercase(),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    letterSpacing = 1.6.sp,
-                    color = c.ink3,
-                )
-                Spacer(Modifier.height(8.dp))
-                // 不再单独限高 + 滚动：由外层可滚区统一处理，
-                // 避免同方向嵌套滚动导致外层失效
-                Text(
-                    text = releaseNotes.ifBlank { "新版本已发布，请更新后继续使用。" },
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
-                    color = c.ink2,
-                )
-
-                // 页脚文本移入滚动区（布局审查 L3）：横屏+大字体时底部固定区只留
-                // 主按钮+进度+次按钮+逃生口，线路/失败原因/说明文字随更新内容滚，
-                // 不再把页脚顶出屏。逃生口仍固定可见，不埋进滚动区。
-                Spacer(Modifier.height(16.dp))
-                if (selectedLine != null) {
-                    Text(
-                        text = selectedLine,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
-                        letterSpacing = 0.4.sp,
-                        color = c.ink4,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                if (stage is UpdateStage.Failed) {
-                    Text(
-                        text = stage.message,
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = c.danger,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                if (stage is UpdateStage.FallbackToBrowser) {
-                    Text(
-                        text = stage.reason,
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = c.danger,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                if (stage is UpdateStage.NeedsPermission) {
-                    Text(
-                        text = "安装包已下载并校验完成。系统还没有允许本应用安装应用 —— " +
-                            "点下面的按钮去开启授权，返回后会自动继续安装，不用重新下载。",
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = c.ink3,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-
-                Text(
-                    text = when {
-                        manual ->
-                            "这是你在关于页手动检查到的更新，可以关闭，稍后再装。" +
-                                "下载完成后会做完整性校验，与官方发布不一致的安装包会被丢弃。"
-                        canDefer && selectedLine.isNullOrBlank() ->
-                            "可以稍后更新；跳过此版本后，下个版本发布时会再提醒。"
-                        selectedLine.isNullOrBlank() ->
-                            "此版本包含必要修复，不更新将无法继续使用。"
-                        else ->
-                            "下载完成后会做完整性校验，与官方发布不一致的安装包会被丢弃。"
-                    },
-                    fontSize = 11.sp,
-                    lineHeight = 17.sp,
-                    color = c.ink4,
-                )
-                }   // ← 可滚动区结束
-
-                Spacer(Modifier.height(20.dp))
-
-                // 立即更新
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp)
-                        .clip(RoundedCornerShape(BgRadius.r2))
-                        .background(if (busy) c.hair else c.accent)
-                        .then(
-                            if (!busy) Modifier.pressable(pressedScale = 0.972f, onClick = onUpdate)
-                            else Modifier
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (busy) {
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Spacer(Modifier.height(12.dp))
+                        // 大图标标记
+                        Box(
+                            Modifier
+                                .size(72.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(cs.onBackground),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "↓",
+                                fontSize = 34.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = cs.background,
+                            )
+                        }
+                        Spacer(Modifier.height(28.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 1.5.dp,
-                                color = c.ink2,
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(StatusGreen)
                             )
-                            Spacer(Modifier.width(9.dp))
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = buttonLabel,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.5.sp,
-                                letterSpacing = 1.0.sp,
-                                color = c.ink2,
+                                text = if (optional) "发现新版本" else "必须更新",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 1.6.sp,
+                                color = cs.onSurfaceVariant,
                             )
                         }
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "v$version",
+                            fontSize = 46.sp,
+                            lineHeight = 52.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = cs.onBackground,
+                        )
+                        Text(
+                            text = "已准备好。",
+                            fontSize = 30.sp,
+                            lineHeight = 38.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = cs.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        val meta = listOfNotNull(
+                            "当前 v${BuildConfig.VERSION_NAME}",
+                            if (sizeBytes > 0L) {
+                                "安装包约 %.1f MB".format(sizeBytes / 1048576.0)
+                            } else {
+                                null
+                            },
+                            if (packagedAt.isNotBlank()) "发布于 $packagedAt" else null,
+                        ).joinToString("  ·  ")
+                        Text(
+                            text = meta,
+                            fontSize = 13.sp,
+                            color = cs.onSurfaceVariant,
+                        )
+
+                        Spacer(Modifier.height(24.dp))
+                        // 更新内容
+                        BgGlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            radius = 26.dp,
+                            padding = 20.dp,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "更新内容",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = cs.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (notesVersionCount > 1) {
+                                    Text(
+                                        text = "含 $notesVersionCount 个版本",
+                                        fontSize = 12.sp,
+                                        color = cs.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = releaseNotes.ifBlank { "新版本已发布。" },
+                                fontSize = 13.5.sp,
+                                lineHeight = 21.sp,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        // 下载线路
+                        BgGlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            radius = 26.dp,
+                            padding = 20.dp,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "下载线路",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = cs.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = if (probingLines) "测速中…" else "测速选线路",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (probingLines || busy) {
+                                        cs.onSurfaceVariant
+                                    } else {
+                                        cs.onSurface
+                                    },
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .pressable(
+                                            onClick = onProbeLines,
+                                            enabled = !probingLines && !busy,
+                                        )
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            val fastest = lines.filter { it.available }
+                                .maxByOrNull { it.speedKbps ?: 0L }
+                            LineRow(
+                                name = "自动",
+                                detail = when {
+                                    probingLines && lines.isEmpty() -> "测速中…"
+                                    fastest != null -> "${fastest.name}最快"
+                                    lines.isNotEmpty() -> "暂不可用"
+                                    else -> "最快线路"
+                                },
+                                latencyMs = fastest?.latencyMs,
+                                isFastest = false,
+                                selected = selectedLineUrl == null,
+                                enabled = !busy,
+                                onClick = { onSelectLine(null) },
+                            )
+                            if (lines.isEmpty()) {
+                                listOf("线路一", "线路二", "线路三").forEach { name ->
+                                    BgHair()
+                                    LineRow(
+                                        name = name,
+                                        detail = if (probingLines) "测速中…" else "未测速",
+                                        latencyMs = null,
+                                        isFastest = false,
+                                        selected = false,
+                                        enabled = false,
+                                        onClick = {},
+                                    )
+                                }
+                            } else {
+                                lines.forEach { line ->
+                                    BgHair()
+                                    LineRow(
+                                        name = line.name,
+                                        detail = if (line.available) {
+                                            line.detail
+                                        } else {
+                                            "${line.detail} · 不可用"
+                                        },
+                                        latencyMs = line.latencyMs,
+                                        isFastest = fastest?.url == line.url,
+                                        selected = selectedLineUrl == line.url,
+                                        enabled = !busy && line.available,
+                                        onClick = { onSelectLine(line.url) },
+                                    )
+                                }
+                            }
+                            if (!selectedLine.isNullOrBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = selectedLine,
+                                    fontSize = 12.sp,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        // 阶段步骤 + 进度
+                        if (busy || needsPermission) {
+                            Spacer(Modifier.height(14.dp))
+                            BgGlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                radius = 26.dp,
+                                padding = 20.dp,
+                            ) {
+                                val activeStep = when (stage) {
+                                    is UpdateStage.Probing,
+                                    is UpdateStage.Downloading -> 0
+                                    is UpdateStage.Verifying -> 1
+                                    else -> 2
+                                }
+                                listOf("下载", "完整性校验", "安装")
+                                    .forEachIndexed { i, label ->
+                                        if (i > 0) Spacer(Modifier.height(12.dp))
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Box(
+                                                Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        when {
+                                                            i < activeStep -> StatusGreen
+                                                            i == activeStep -> cs.onSurface
+                                                            else -> cs.outlineVariant
+                                                        }
+                                                    )
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Text(
+                                                text = label,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = if (i == activeStep) {
+                                                    FontWeight.SemiBold
+                                                } else {
+                                                    FontWeight.Normal
+                                                },
+                                                color = if (i <= activeStep) {
+                                                    cs.onSurface
+                                                } else {
+                                                    cs.onSurfaceVariant
+                                                },
+                                            )
+                                            if (i < activeStep) {
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    text = "✓",
+                                                    fontSize = 12.sp,
+                                                    color = StatusGreen,
+                                                )
+                                            }
+                                        }
+                                    }
+                                when (stage) {
+                                    is UpdateStage.Downloading -> {
+                                        Spacer(Modifier.height(16.dp))
+                                        BgProgressLine(
+                                            progress = stage.percent / 100f,
+                                            color = cs.onSurface,
+                                            trackColor = cs.outlineVariant,
+                                            height = 3.dp,
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = buildString {
+                                                append("下载中 ${stage.percent}%")
+                                                if (stage.detail.isNotBlank()) {
+                                                    append(" · ${stage.detail}")
+                                                }
+                                            },
+                                            fontSize = 12.5.sp,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    is UpdateStage.Verifying -> {
+                                        Spacer(Modifier.height(16.dp))
+                                        BgProgressLine(
+                                            progress = 1f,
+                                            color = cs.onSurface,
+                                            trackColor = cs.outlineVariant,
+                                            height = 3.dp,
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = "完整性校验中…",
+                                            fontSize = 12.5.sp,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    else -> Unit
+                                }
+                            }
+                        }
+
+                        // 授权引导
+                        if (needsPermission) {
+                            Spacer(Modifier.height(14.dp))
+                            BgGlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                radius = 26.dp,
+                                padding = 20.dp,
+                            ) {
+                                Text(
+                                    text = "允许安装应用",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = cs.onSurface,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = "安装更新前，需要允许本应用安装未知应用。",
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        if (stage is UpdateStage.Failed) {
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = stage.message,
+                                fontSize = 13.sp,
+                                color = cs.error,
+                            )
+                        }
+                        if (stage is UpdateStage.FallbackToBrowser) {
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = stage.reason,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = cs.error,
+                            )
+                        }
+                        Spacer(Modifier.height(20.dp))
+                    }
+
+                    // 操作区（固定底部）
+                    if (needsPermission) {
+                        BgPrimaryButton(
+                            text = "去授权",
+                            onClick = onAuthorize,
+                            height = 54.dp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        BgGhostButton(
+                            text = "已授权，继续安装",
+                            onClick = onContinueInstall,
+                            modifier = Modifier.fillMaxWidth(),
+                            height = 50.dp,
+                        )
                     } else {
-                        Text(
+                        BgPrimaryButton(
                             text = buttonLabel,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            letterSpacing = 1.4.sp,
-                            color = c.accentInk,
+                            onClick = onUpdate,
+                            enabled = !busy,
+                            height = 54.dp,
+                            loading = busy,
+                            loadingText = buttonLabel,
                         )
                     }
-                }
 
-                // 下载进度：2dp 细线，和整体设计语言一致（不用 Material 的粗进度条）
-                if (stage is UpdateStage.Downloading) {
-                    Spacer(Modifier.height(10.dp))
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(2.dp)
-                            .background(c.hair)
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth((stage.percent / 100f).coerceIn(0f, 1f))
-                                .height(2.dp)
-                                .background(c.accent)
-                        )
-                    }
-                    if (stage.detail.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = stage.detail,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.5.sp,
-                            color = c.ink4,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // 重新检查（网络失败时的出口，不是跳过）
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(BgRadius.r2))
-                        .pressable(
-                            pressedScale = 0.972f,
-                            enabled = !isChecking && !busy,
-                            onClick = onRetry,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (isChecking) "正在重新检查…" else "更新失败？重新检查版本",
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
-                        letterSpacing = 0.6.sp,
-                        color = if (isChecking || busy) c.ink4 else c.ink3,
-                    )
-                }
-
-                // 下载阶段的出口：慢速滴流时不用杀进程。取消后回 Idle，
-                // 强制路径弹窗仍在（可以重试），手动路径还可以直接关闭。
-                if (cancellable) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(BgRadius.r2))
-                            .pressable(pressedScale = 0.972f, onClick = onCancelDownload),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
+                    if (cancellable) {
+                        Spacer(Modifier.height(10.dp))
+                        BgGhostButton(
                             text = "取消下载",
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.5.sp,
-                            letterSpacing = 0.6.sp,
-                            color = c.danger,
+                            onClick = onCancelDownload,
+                            modifier = Modifier.fillMaxWidth(),
+                            height = 50.dp,
+                            color = cs.error,
                         )
                     }
-                }
 
-                // 手动路径的关闭入口。忙碌时关闭会一并取消下载（调用方处理），
-                // 文案明说，避免用户以为下载还在后台继续。
-                if (manual) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(BgRadius.r2))
-                            .pressable(pressedScale = 0.972f, onClick = onDismiss),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
+                    if (optional) {
+                        Spacer(Modifier.height(10.dp))
+                        BgGhostButton(
                             text = if (busy) "取消并关闭" else "稍后再说",
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.5.sp,
-                            letterSpacing = 0.6.sp,
-                            color = c.ink3,
+                            onClick = onDismiss,
+                            modifier = Modifier.fillMaxWidth(),
+                            height = 50.dp,
                         )
-                    }
-                }
-
-                // 非重大版本的延后出口：稍后（24 小时后再提醒）/ 跳过此版本。
-                // 忙碌（下载中）时不给，避免下到一半延后把状态弄乱。
-                // 高度用 heightIn(min=44) 而非固定 44（布局审查）：大字体下
-                // 文字靠内边距撑高，不裁切；内部只有 Text，无 fillMaxSize 撑爆风险。
-                // 线路/失败原因/授权说明已在上方滚动区（布局审查 L3），此处不重复，
-                // 底部固定区只留按钮与逃生口，横屏/大字体不被页脚顶出屏。
-                if (canDefer && !manual && !busy) {
-                    Row(Modifier.fillMaxWidth()) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .heightIn(min = 44.dp)
-                                .clip(RoundedCornerShape(BgRadius.r2))
-                                .pressable(pressedScale = 0.972f, onClick = onLater),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "稍后提醒",
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.5.sp,
-                                letterSpacing = 0.6.sp,
-                                color = c.ink3,
-                            )
-                        }
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .heightIn(min = 44.dp)
-                                .clip(RoundedCornerShape(BgRadius.r2))
-                                .pressable(pressedScale = 0.972f, onClick = onSkipVersion),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "跳过此版本",
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.5.sp,
-                                letterSpacing = 0.6.sp,
-                                color = c.ink3,
-                            )
+                        if (!busy && !needsPermission) {
+                            Spacer(Modifier.height(10.dp))
+                            Row(Modifier.fillMaxWidth()) {
+                                BgGhostButton(
+                                    text = "跳过此版本",
+                                    onClick = onSkipVersion,
+                                    modifier = Modifier.weight(1f),
+                                    height = 50.dp,
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                BgGhostButton(
+                                    text = "稍后提醒",
+                                    onClick = onLater,
+                                    modifier = Modifier.weight(1f),
+                                    height = 50.dp,
+                                )
+                            }
                         }
                     }
-                }
 
-                // 逃生口：连续 3 次失败后才会出现。手动路径本来就能关闭，不需要它。
-                if (passAllowed && !manual) {
+                    // 重新检查：强制形态的逃生口（不是跳过，查到更新仍停在此页）
                     Box(
                         Modifier
                             .fillMaxWidth()
                             .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(BgRadius.r2))
-                            .pressable(pressedScale = 0.94f, onClick = onPass),
+                            .clip(RoundedCornerShape(14.dp))
+                            .pressable(
+                                onClick = onRetry,
+                                enabled = !isChecking && !busy,
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "更新多次失败，暂时继续使用（剩 ${passRemainingMinutes / 60} 小时）",
+                            text = if (isChecking) "检查中…" else "重新检查",
+                            fontSize = 13.sp,
+                            color = if (isChecking || busy) {
+                                cs.outline
+                            } else {
+                                cs.onSurfaceVariant
+                            },
                             textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.5.sp,
-                            letterSpacing = 0.4.sp,
-                            color = c.ink3,
                         )
                     }
-                    Spacer(Modifier.height(4.dp))
-                }
 
+                    // 逃生口：连续失败达阈值后出现。可选形态本来就能关，不需要它。
+                    if (passAllowed && !optional) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .pressable(onClick = onPass),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "暂时继续使用（剩 ${passRemainingMinutes / 60} 小时）",
+                                fontSize = 13.sp,
+                                color = cs.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun LineRow(
+    name: String,
+    detail: String,
+    latencyMs: Long?,
+    isFastest: Boolean,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .pressable(onClick = onClick, enabled = enabled)
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = name,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (enabled || selected) cs.onSurface else cs.onSurfaceVariant,
+                )
+                if (isFastest) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(StatusGreen)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "最快",
+                        fontSize = 11.5.sp,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = detail,
+                fontSize = 12.sp,
+                color = cs.onSurfaceVariant,
+            )
+        }
+        if (latencyMs != null) {
+            Text(
+                text = "$latencyMs ms",
+                fontSize = 12.5.sp,
+                color = cs.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(
+            text = if (selected) "✓" else "",
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = cs.onSurface,
+            modifier = Modifier.width(20.dp),
+            textAlign = TextAlign.Center,
+        )
     }
 }

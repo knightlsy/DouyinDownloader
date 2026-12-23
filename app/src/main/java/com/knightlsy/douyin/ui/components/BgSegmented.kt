@@ -26,11 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalDensity
@@ -45,11 +41,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.ui.theme.BgMotion
-import com.knightlsy.douyin.ui.theme.BgRadius
-import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -77,8 +70,8 @@ private val SegMoveSpec = BgMotion.segBodySpring<Float>()
  * 形变全部走 graphicsLayer（translationX / scaleX，draw 阶段），
  * 不用 animateContentSize —— 后者每帧触发 measure/layout 会掉帧。
  *
- * 颜色语义：选中 = 绿（[com.knightlsy.douyin.ui.theme.BgColors.success]），
- * 橙只留给主 CTA，一色一义。
+ * 颜色语义：选中 = 黑白主色胶囊（样机 .seg button.on），
+ * 绿只表示状态点/开关，不表示选中。
  *
  * @param selectedIndex 当前选中下标（越界会被钳回合法区间）
  * @param onSelect 点击某段时回调其下标
@@ -101,7 +94,7 @@ fun BgSegmented(
         Box(
             modifier
                 .heightIn(min = BgMotion.TOUCH_HEIGHT_MIN)
-                .clip(RoundedCornerShape(BgRadius.r3)),
+                .clip(RoundedCornerShape(50)),
         )
         return
     }
@@ -178,12 +171,10 @@ fun BgSegmented(
         modifier
             .height(containerHeight)
             .alpha(if (enabled) 1f else 0.55f)
-            .clip(RoundedCornerShape(BgRadius.r3))
+            .clip(RoundedCornerShape(50))
             // 极淡的凹槽底：不画描边（描边会把三段切成三个格子），
             // 但完全透明又会让控件失去边界 —— 三条文字像浮在卡片上。
-            // 用 hair 色打 10% 透明度当「凹槽」，两种主题下都成立：
-            // 深色主题 hair 偏亮 → 槽比卡片略亮；浅色主题 hair 偏深 → 槽比卡片略深。
-            .background(c.hair.copy(alpha = 0.20f), RoundedCornerShape(BgRadius.r3)),
+            .background(c.ink.copy(alpha = 0.07f), RoundedCornerShape(50)),
             // 不画外描边。
             //
             // 这一段之前有两版：先是 .clip(shape).border(...)（被 clip 裁成半像素脏边），
@@ -200,7 +191,7 @@ fun BgSegmented(
         /* 横向内缩。
          *
          * 原来只有高度方向缩了 SEG_PILL_INSET，宽度是整格 segW、位置也贴格边。
-         * 容器圆角 BgRadius.r3 = 20dp，滑块圆角只有 12dp —— 滑块落在第一格
+         * 容器是整胶囊，滑块圆角只有 12dp —— 滑块落在第一格
          * （跟随系统）或第三格（浅色）时，边缘直接贴到容器边缘，被容器的
          * 20dp 圆角裁掉一个角，切出一条直边，观感就是「绿块被框线挡住」。
          * 落在中间那格不贴边，所以不会有这个问题。
@@ -229,7 +220,7 @@ fun BgSegmented(
                 }
                 // 同上：拉伸 1.22 倍时圆角同步放大，避免被 scaleX 压成方角
                 .clip(RoundedCornerShape((radius.value * stretch.value).dp))
-                .background(c.success),
+                .background(c.accent),
         )
 
         /* ── 选项文字（最上层，整格可点） ── */
@@ -241,7 +232,7 @@ fun BgSegmented(
                     // ink3 在深色主题下压在半透明槽上几乎读不出（截图里「浅色」
                     // 那两个字接近不可见）。提到 ink2 保住可读性，选中态仍靠
                     // 滑块底色 + paper 色文字区分。
-                    targetValue = if (isOn) c.paper else c.ink2,
+                    targetValue = if (isOn) c.accentInk else c.ink2,
                     animationSpec = tween(BgMotion.TEXT_MS),
                     label = "segTextColor",
                 )

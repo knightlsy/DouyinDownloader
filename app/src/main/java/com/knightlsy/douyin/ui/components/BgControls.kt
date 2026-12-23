@@ -67,6 +67,14 @@ import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.shape.CircleShape
+import com.knightlsy.douyin.ui.theme.REDUCED_MOTION_MS
 
 /* ═══════════════════════════════════════════════════════
    细线
@@ -86,7 +94,7 @@ fun BgHair(
    ═══════════════════════════════════════════════════════ */
 
 /**
- * 2dp 细线进度条。
+ * 胶囊进度条（默认 6dp，样机 .prog）。
  *
  * 取代旧版的圆环进度：圆环直径通常 48–54dp，在任务卡里要占掉整整一行；
  * 一根细线横着走只占 2dp，同样的信息量，省一半高度，而且一眼能看出还剩多少。
@@ -102,7 +110,7 @@ fun BgProgressLine(
     modifier: Modifier = Modifier,
     color: Color = LocalBgColors.current.accent,
     trackColor: Color = LocalBgColors.current.hair,
-    height: Dp = 2.dp,
+    height: Dp = 6.dp,
 ) {
     // spring 而不是 tween：下载进度的回调不均匀（一次几十 KB、一次几 MB），
     // 固定时长的线性补间在这种频率下会显成一跳一跳；spring 自带速度延续，
@@ -116,7 +124,7 @@ fun BgProgressLine(
         modifier
             .fillMaxWidth()
             .height(height)
-            .clip(RoundedCornerShape(1.dp))
+            .clip(RoundedCornerShape(50))
             .background(trackColor)
     ) {
         Box(
@@ -197,10 +205,10 @@ fun BgCheckBox(
         }
     }
     // 颜色补间走 CHECK_MS，和形变同步起落，避免「形状到了颜色还没到」的生硬切换。
-    // 选中底色按色彩语义用强调绿（选中），不再借用主 CTA 的橙 —— 一色一义
+    // 选中底色用黑白主色（样机 .ck.sel）；绿只表示状态，不表示选中
     val fillColor by animateColorAsState(
         targetValue = when {
-            checked -> c.success
+            checked -> c.accent
             overlay -> Color.Black.copy(alpha = 0.35f)
             else -> Color.Transparent
         },
@@ -209,7 +217,7 @@ fun BgCheckBox(
     )
     val edgeColor by animateColorAsState(
         targetValue = when {
-            checked -> c.success
+            checked -> c.accent
             overlay -> Color.White.copy(alpha = 0.85f)
             else -> c.hair
         },
@@ -244,7 +252,7 @@ fun BgCheckBox(
             // 勾号常驻组合树（scale 0 即不可见），否则取消选中时没有「缩回去」的过程。
             // 向量绘制而非「✓」字符（审查第三档图标混用）：字符勾的粗细/基线
             // 随字体走，和 Material 图标并排不一致；Canvas 路径粗细可控。
-            val checkColor = if (overlay) Color.White else c.paper
+            val checkColor = c.accentInk
             Canvas(
                 Modifier
                     .size(11.dp)
@@ -312,8 +320,8 @@ private fun Modifier.bgInnerShadow(shadowAlpha: Float): Modifier = drawBehind {
 }
 
 /**
- * 主按钮。橙底反白，方角。
- * 全屏里最多出现一次 —— 橙是「主行动」的信号，出现两次就失效。
+ * 主按钮。黑底白字（深色反之），大圆角。
+ * 全屏里最多出现一次 —— 黑白主色是「主行动」的信号，出现两次就失效。
  *
  * 液态玻璃动效（规范 ④）：按下 scale .972 + 内阴影加深，松手 spring 回弹；
  * 另有一条 420ms 的斜向高光每次按下从左扫到右（一次性，不循环）。
@@ -369,8 +377,7 @@ fun BgPrimaryButton(
             }
             .clip(RoundedCornerShape(BgRadius.r2))
             // 禁用态用「淡化的主色」而不是 hair 灰：
-            // 灰块看起来像「这个按钮本来就是灰的」，用户不知道它是主操作；
-            // 淡橙则一眼能认出「是主按钮，但现在还不能点」。
+            // 灰块看起来像「这个按钮本来就是灰的」，用户不知道它是主操作。
             .background(
                 when {
                     loading -> c.hair
@@ -433,7 +440,7 @@ fun BgPrimaryButton(
             Text(
                 text = text,
                 style = MaterialTheme.typography.labelLarge,
-                // 禁用态底是 30% 淡橙，白字在上面看不清，改用深色文字
+                // 禁用态底是 30% 淡主色，主色字在上面看不清，改用次级文字色
                 color = if (enabled) c.accentInk else c.ink2,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
@@ -477,9 +484,8 @@ fun BgGhostButton(
                 scaleX = scale.value
                 scaleY = scale.value
             }
-            .clip(RoundedCornerShape(BgRadius.r2))
-            // 次按钮描边压淡，避免和主按钮抢注意力
-            .border(BorderStroke(1.dp, c.hair.copy(alpha = 0.6f)), RoundedCornerShape(BgRadius.r2))
+            .clip(RoundedCornerShape(50))
+            .border(BorderStroke(1.dp, c.hair), RoundedCornerShape(50))
             .alpha(if (enabled) 1f else 0.55f)
             // 同主按钮：禁用保留节点 + Role.Button + 真禁用反馈（审查 32）；
             // 内阴影在禁用时关掉，避免灰底上一圈深边像脏边
@@ -500,7 +506,8 @@ fun BgGhostButton(
         Text(
             text = text,
             fontFamily = FontFamily.SansSerif,
-            fontSize = 12.5.sp,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
             color = color,
             textAlign = TextAlign.Center,
             maxLines = 2,
@@ -519,7 +526,7 @@ fun BgGhostButton(
  * 取代旧版的 Card + 图标 + 两行文字 —— 那种要占固定高度。
  * 这里缺几项就列几条，高度随内容走。
  *
- * @param critical true 用粉色竖线（真问题），false 用细线色（提示性质）
+ * @param critical true 用红色竖线（真问题），false 用细线色（提示性质）
  */
 @Composable
 fun BgWarn(
@@ -537,19 +544,21 @@ fun BgWarn(
             // 竖线随内容长高（布局审查 L23）：IntrinsicSize.Min 让 Row 高度由
             // 右侧文字决定，竖线 fillMaxHeight 填满，不再固定 18/32/44dp 短一截。
             .height(IntrinsicSize.Min)
+            .clip(RoundedCornerShape(BgRadius.r2))
+            .background(if (critical) c.danger.copy(alpha = 0.07f) else c.raise)
             .then(
                 if (onAction != null) {
                     // 按下反馈（apple-design §1）：pointer-down 即缩放，走共享实现
                     Modifier.pressable(onClick = onAction)
                 } else Modifier
             )
-            .padding(vertical = 10.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         Box(
             Modifier
                 .width(2.dp)
                 .fillMaxHeight()
-                .background(if (critical) c.accent else c.hair)
+                .background(if (critical) c.danger else c.hair)
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -572,9 +581,9 @@ fun BgWarn(
                 Text(
                     text = actionText,
                     fontFamily = FontFamily.SansSerif,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = c.accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.ink,
                 )
             }
         }
@@ -618,7 +627,7 @@ fun BgMonoLabel(
    分组小标题
    ═══════════════════════════════════════════════════════ */
 
-/** 等宽大写小标题 + 可选后缀。用于设置页与任务列表的分组。 */
+/** 小节标题（17sp / 800）+ 可选灰后缀。用于各页分组。 */
 @Composable
 fun BgSectionLabel(
     text: String,
@@ -633,19 +642,20 @@ fun BgSectionLabel(
         Text(
             text = text,
             fontFamily = FontFamily.SansSerif,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.sp,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = (-0.2).sp,
             color = c.ink,
         )
         if (accent != null) {
             Spacer(Modifier.width(7.dp))
             Text(
                 text = accent,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.5.sp,
-                letterSpacing = 1.0.sp,
-                color = c.accent.copy(alpha = 0.75f),
+                fontFamily = FontFamily.SansSerif,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.sp,
+                color = c.ink3,
             )
         }
     }
@@ -655,3 +665,95 @@ fun BgSectionLabel(
    状态点
    ═══════════════════════════════════════════════════════ */
 
+
+/* ═══════════════════════════════════════════════════════
+   开关（样机 .switch：50×30 胶囊，开 = 绿）
+   ═══════════════════════════════════════════════════════ */
+
+/**
+ * 开关。开启绿 #22B573（绿在此是「状态」语义），关闭中性灰；
+ * 滑钮白圆，位移走临界阻尼 spring，可中途反向续接。
+ */
+@Composable
+fun BgSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val c = LocalBgColors.current
+    val reduced = rememberReducedMotion()
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) c.success else c.ink.copy(alpha = 0.22f),
+        animationSpec = tween(BgMotion.SWITCH_TRACK_MS),
+        label = "bgSwitchTrack",
+    )
+    val knobX by animateDpAsState(
+        targetValue = if (checked) 23.dp else 3.dp,
+        animationSpec = if (reduced) snap<Dp>() else BgMotion.liquidSpring(),
+        label = "bgSwitchKnob",
+    )
+    Box(
+        modifier
+            .size(width = 50.dp, height = 30.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .semantics(mergeDescendants = true) {
+                role = Role.Switch
+                toggleableState = ToggleableState(checked)
+                if (!enabled) disabled()
+            }
+            .pressable(
+                onClick = { onCheckedChange(!checked) },
+                enabled = enabled,
+                pressedScale = 0.96f,
+                role = null,
+            )
+            .clip(CircleShape)
+            .background(trackColor),
+    ) {
+        Box(
+            Modifier
+                .offset(x = knobX, y = 3.dp)
+                .size(24.dp)
+                .clip(CircleShape)
+                .background(Color.White)
+                .border(1.dp, Color.Black.copy(alpha = 0.06f), CircleShape),
+        )
+    }
+}
+
+/* ═══════════════════════════════════════════════════════
+   平滑展开 / 收起
+   ═══════════════════════════════════════════════════════ */
+
+/**
+ * 展开/收起的统一实现：expandVertically（临界阻尼 spring）+ fadeIn，
+ * 收起 shrinkVertically + fadeOut，进出同一条路径。
+ * 子项依次浮现由调用方在内容里加 staggered delay 的 AnimatedVisibility
+ * 或 animateItem 实现；这里只管容器高度与透明度。
+ * reduced-motion 时去掉高度位移，只留 ≤80ms 透明度。
+ */
+@Composable
+fun BgDisclosure(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val reduced = rememberReducedMotion()
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = if (reduced) {
+            fadeIn(tween(REDUCED_MOTION_MS))
+        } else {
+            expandVertically(BgMotion.liquidSpring()) + fadeIn(tween(BgMotion.ENTER_MS))
+        },
+        exit = if (reduced) {
+            fadeOut(tween(REDUCED_MOTION_MS))
+        } else {
+            shrinkVertically(BgMotion.liquidSpring()) + fadeOut(tween(BgMotion.EXIT_MS))
+        },
+    ) {
+        content()
+    }
+}

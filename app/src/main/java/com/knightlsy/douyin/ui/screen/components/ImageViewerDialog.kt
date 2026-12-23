@@ -36,6 +36,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -244,7 +245,7 @@ fun ImageViewerDialog(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
-                    .clip(RoundedCornerShape(1.dp))
+                    .clip(RoundedCornerShape(50))
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 9.dp, vertical = 5.dp)
             ) {
@@ -263,15 +264,16 @@ fun ImageViewerDialog(
                     Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 16.dp, bottom = 52.dp)
-                        .clip(RoundedCornerShape(99.dp))
-                        .background(Color.White.copy(alpha = 0.16f))
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.White)
                         .pressable(onClick = { onDownloadCurrent(urls[pagerState.currentPage]) })
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                 ) {
                     Text(
                         text = "下载当前张",
                         fontSize = 13.sp,
-                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.Black,
                     )
                 }
             }
