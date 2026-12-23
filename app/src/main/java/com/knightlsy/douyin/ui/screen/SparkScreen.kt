@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -32,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -170,7 +173,9 @@ fun SparkScreen() {
     /* 本次勾选的会话。只存在内存里 —— 这是「这一次要续谁」的临时选择，
      * 不是持久配置。重新进页面就该重新挑，不该记住上次勾了谁。
      */
-    var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 勾选状态切页不丢（条目 28）：rememberSaveable 存 List，Set 本身不可保存
+    var pickedList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    val pickedIds: Set<String> = pickedList.toSet()
 
     /*
      * 只重读本机数据（快照 / 流水 / 配置 / 可用性），不通知抖音、不跳应用。
@@ -234,32 +239,62 @@ fun SparkScreen() {
     val cfg = config
     val pending = sessions.count { it.needsRenew }
     val lastRun = results.firstOrNull()
+    // 需要续的排前面，其余按最近消息时间倒序
+    val orderedSessions = sessions.sortedWith(
+        compareByDescending<SparkRepository.Session> { it.needsRenew }
+            .thenByDescending { it.lastMessageAt }
+    )
+    val visibleSessions =
+        if (showAllSessions) orderedSessions else orderedSessions.take(30)
+    val renewIds = cfg?.forcedRenew.orEmpty().splitIds()
+    val skipIds = cfg?.forcedSkip.orEmpty().splitIds()
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = BgSpace.gutter)
-            .padding(top = 18.dp, bottom = 24.dp),
+    // LazyColumn（条目 28）：会话几百个时只 compose 可见行，
+    // 以前整页 Column 全量 compose，展开全部就卡。
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = BgSpace.gutter,
+            end = BgSpace.gutter,
+            top = 18.dp,
+            bottom = 24.dp,
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!available) {
-            NotConnectedCard()
+            item { NotConnectedCard() }
         }
 
         // ── 总览 ──
+        item {
         BgGlassCard {
             BgSectionLabel("续火花")
             Spacer(Modifier.height(6.dp))
             // 总开关带文字标签整行可点；读不到配置时也保留这一行（置灰），
             // 不让它凭空消失、用户不知道自动续在哪开。
             ToggleRow(
-                label = "自动续火花",
+                label = "续火花总开关",
                 checked = cfg?.enabled == true,
                 enabled = available && cfg != null,
             ) { want ->
                 if (cfg != null) persist(cfg.copy(enabled = want))
             }
+            // 两个开关的层级说清（条目 28）：总开关管「能不能续」，
+            // 规则卡里的「打开抖音时自动续」管「要不要自动触发」。
+            Text(
+                text = when {
+                    cfg?.enabled != true ->
+                        "总开关关着：不会自动续；手动勾选的人仍可续。"
+                    cfg.autoRun ->
+                        "已开启：打开抖音时会自动续（每天一次）。"
+                    else ->
+                        "总开关已开，但「打开抖音时自动续」没开（在下方规则里），" +
+                            "不会自动触发；可手动按规则续全部。"
+                },
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = c.ink3,
+            )
 
             Spacer(Modifier.height(12.dp))
 
@@ -327,7 +362,7 @@ fun SparkScreen() {
                     } else {
                         if (picked.isNotEmpty()) {
                             // 发完就清空：名单是一次性的，不清会一直挂着
-                            pickedIds = emptySet()
+                            pickedList = emptyList()
                         }
                         val launched = launchDouyin(context)
                         // 「请求写进去了但抖音没拉起来」是静默失败的高发点，必须留痕
@@ -441,111 +476,110 @@ fun SparkScreen() {
             }
         }
 
+        }
         // ── 会话状态 ──
-        BgGlassCard {
-            BgSectionLabel("会话状态", accent = "${sessions.size}")
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "左侧勾选是这一次要续谁；右侧按钮点按循环：" +
-                    "规则（按下方规则决定）→ 必续 → 不续 → 规则。",
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                color = c.ink3,
-            )
-            Spacer(Modifier.height(10.dp))
-
-            if (sessions.isEmpty()) {
-                /* 这里不再放诊断卡、不再翻译诊断 JSON。
-                 *
-                 * 「为什么读不到会话」的答案（未登录 / SDK 类找不到 / client 为空 /
-                 * 列表为空 / 昵称查不到）现在全部在日志里，来源标 HOOK，
-                 * 和 App 自己的操作日志在同一条时间线上。用户在「设置 → 日志」
-                 * 一屏就能看全，不用在几个半真半假的状态卡之间来回猜。
-                 */
-                Text(
-                    "还没有读到会话。打开一次抖音、进一次「消息」页，再回来点「让抖音重新读取」。",
-                    fontSize = 13.sp,
-                    color = c.ink3,
-                    lineHeight = 18.sp,
-                )
+        item {
+            BgGlassCard {
+                BgSectionLabel("会话状态", accent = "${sessions.size}")
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "还是空的？去「设置 → 日志」看来源为 HOOK 的那几行，" +
-                        "它们会写明卡在哪一环（未登录 / IM 未就绪 / 昵称查不到）。",
+                    "左侧勾选是这一次要续谁；右侧按钮点按循环：" +
+                        "规则（按下方规则决定）→ 必续 → 不续 → 规则。",
                     fontSize = 12.sp,
-                    color = c.ink4,
                     lineHeight = 17.sp,
+                    color = c.ink3,
                 )
-            } else {
-                // 需要续的排前面，其余按最近消息时间倒序
-                val ordered = sessions.sortedWith(
-                    compareByDescending<SparkRepository.Session> { it.needsRenew }
-                        .thenByDescending { it.lastMessageAt }
-                )
-                val renewIds = cfg?.forcedRenew.orEmpty().splitIds()
-                val skipIds = cfg?.forcedSkip.orEmpty().splitIds()
-                (if (showAllSessions) ordered else ordered.take(30)).forEach { s ->
-                    val state = when {
-                        renewIds.contains(s.id) -> ForceState.RENEW
-                        skipIds.contains(s.id) -> ForceState.SKIP
-                        else -> ForceState.AUTO
-                    }
-                    val conf = cfg
-                    SessionRow(
-                        session = s,
-                        checked = s.id in pickedIds,
-                        onCheck = { want ->
-                            pickedIds = if (want) pickedIds + s.id else pickedIds - s.id
-                            // 勾选决定「这一轮给谁发私信」，属于能定位故障的动作，留痕
-                            LogStore.i(
-                                "spark",
-                                (if (want) "勾选会话 " else "取消勾选会话 ") + s.name +
-                                    "（当前共选 " + pickedIds.size + " 个）",
-                            )
-                        },
-                        forceState = state,
-                        onCycle = if (conf == null || !available) null else {
-                            {
-                                val next = cycleForce(conf, s.id, renewIds, skipIds)
-                                // 保存成功才明示新状态：误触变成「不续」时
-                                // 用户必须当场知道这个人会被自动续跳过
-                                if (persist(next)) {
-                                    val label = when {
-                                        next.forcedRenew.splitIds().contains(s.id) -> "必续"
-                                        next.forcedSkip.splitIds().contains(s.id) -> "不续"
-                                        else -> "按规则"
-                                    }
-                                    LogStore.i("spark", "手动指定 ${s.name} → $label")
-                                    Toast.makeText(
-                                        context,
-                                        when (label) {
-                                            "必续" -> "已设为必续：${s.name}（自动续时优先续）"
-                                            "不续" -> "已设为不续：${s.name}（自动续时跳过，手动勾选仍可续）"
-                                            else -> "已恢复按规则：${s.name}"
-                                        },
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            }
-                        },
+                if (sessions.isEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "还没有读到会话。打开一次抖音、进一次「消息」页，再回来点「让抖音重新读取」。",
+                        fontSize = 13.sp,
+                        color = c.ink3,
+                        lineHeight = 18.sp,
                     )
-                }
-                if (ordered.size > 30) {
-                    Spacer(Modifier.height(8.dp))
-                    BgGhostButton(
-                        text = if (showAllSessions) {
-                            "收起，只看前 30 个"
-                        } else {
-                            "显示全部 ${ordered.size} 个（还有 ${ordered.size - 30} 个）"
-                        },
-                        onClick = { showAllSessions = !showAllSessions },
-                        modifier = Modifier.fillMaxWidth(),
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "还是空的？去「设置 → 日志」看来源为 HOOK 的那几行，" +
+                            "它们会写明卡在哪一环（未登录 / IM 未就绪 / 昵称查不到）。",
+                        fontSize = 12.sp,
+                        color = c.ink4,
+                        lineHeight = 17.sp,
                     )
                 }
             }
         }
+        // 会话行逐条进 LazyColumn（条目 28），几百个会话也只 compose 可见行
+        items(visibleSessions, key = { it.id }) { s ->
+            val state = when {
+                renewIds.contains(s.id) -> ForceState.RENEW
+                skipIds.contains(s.id) -> ForceState.SKIP
+                else -> ForceState.AUTO
+            }
+            val conf = cfg
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(BgRadius.r2))
+                    .background(c.raise)
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+            ) {
+                SessionRow(
+                    session = s,
+                    checked = s.id in pickedIds,
+                    onCheck = { want ->
+                        pickedList = (if (want) pickedIds + s.id else pickedIds - s.id).toList()
+                        // 勾选决定「这一轮给谁发私信」，属于能定位故障的动作，留痕
+                        LogStore.i(
+                            "spark",
+                            (if (want) "勾选会话 " else "取消勾选会话 ") + s.name +
+                                "（当前共选 " + pickedList.size + " 个）",
+                        )
+                    },
+                    forceState = state,
+                    onCycle = if (conf == null || !available) null else {
+                        {
+                            val next = cycleForce(conf, s.id, renewIds, skipIds)
+                            // 保存成功才明示新状态：误触变成「不续」时
+                            // 用户必须当场知道这个人会被自动续跳过
+                            if (persist(next)) {
+                                val label = when {
+                                    next.forcedRenew.splitIds().contains(s.id) -> "必续"
+                                    next.forcedSkip.splitIds().contains(s.id) -> "不续"
+                                    else -> "按规则"
+                                }
+                                LogStore.i("spark", "手动指定 ${s.name} → $label")
+                                Toast.makeText(
+                                    context,
+                                    when (label) {
+                                        "必续" -> "已设为必续：${s.name}（自动续时优先续）"
+                                        "不续" -> "已设为不续：${s.name}（自动续时跳过，手动勾选仍可续）"
+                                        else -> "已恢复按规则：${s.name}"
+                                    },
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        if (orderedSessions.size > 30) {
+            item {
+                BgGhostButton(
+                    // 长文案改短（布局审查 L7）：全宽按钮大字体下也会单行截断
+                    text = if (showAllSessions) {
+                        "收起，只看前 30 个"
+                    } else {
+                        "显示全部 ${orderedSessions.size} 个"
+                    },
+                    onClick = { showAllSessions = !showAllSessions },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
 
         // ── 规则 ──
+        item {
         if (cfg != null) {
             RulesCard(cfg, enabled = available) { persist(it) }
         } else {
@@ -560,7 +594,9 @@ fun SparkScreen() {
             }
         }
 
+        }
         // ── 说明 ──
+        item {
         BgGlassCard {
             BgSectionLabel("说明")
             Spacer(Modifier.height(8.dp))
@@ -569,6 +605,7 @@ fun SparkScreen() {
             ExplainLine("· 连续失败会自动中止本轮，不硬撑 —— 避免把账号推进风控。")
             ExplainLine("· 状态徽章显示的是抖音真实状态，规则只决定「谁被续」。")
             ExplainLine("· 会话右侧按钮点按循环：规则 → 必续 → 不续 → 规则；设为「不续」的人自动续时会被跳过。")
+        }
         }
     }
 }
@@ -631,17 +668,24 @@ private fun SessionRow(
          */
         BgCheckBox(checked = checked, onToggle = { onCheck(!checked) })
         Spacer(Modifier.width(4.dp))
-        Text(
-            session.name,
-            fontSize = 13.sp,
-            color = if (session.needsRenew) c.ink else c.ink2,
-            maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        if (session.isGroup) {
-            Spacer(Modifier.width(5.dp))
-            BgMonoLabel(text = "群", color = c.ink4)
+        // 昵称+群标包进 weight 行（布局审查 L15）：原来昵称 weight(fill=false)
+        // 后还有 Spacer(weight)，剩余宽对半分，昵称只拿到一半就省略
+        Row(
+            Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                session.name,
+                fontSize = 13.sp,
+                color = if (session.needsRenew) c.ink else c.ink2,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (session.isGroup) {
+                Spacer(Modifier.width(5.dp))
+                BgMonoLabel(text = "群", color = c.ink4)
+            }
         }
         Spacer(Modifier.width(8.dp))
         Box(
@@ -655,7 +699,7 @@ private fun SessionRow(
             text = if (session.days > 0) "${session.kind.label} ${session.days}天" else session.kind.label,
             color = badgeColor,
         )
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
         /* 手动指定「这个会话一定要续 / 一定不续」。
          *
          * 为什么做成三态循环按钮而不是让用户填会话 ID：用户根本不知道自己的
@@ -675,8 +719,8 @@ private fun SessionRow(
             }
             Box(
                 Modifier
-                    .width(56.dp)
-                    .height(44.dp)
+                    .widthIn(min = 56.dp)
+                    .heightIn(min = 44.dp)
                     .clip(RoundedCornerShape(BgRadius.r1))
                     .background(c.raise)
                     .alpha(if (onCycle != null) 1f else 0.55f)
@@ -692,10 +736,11 @@ private fun SessionRow(
                         } else {
                             Modifier
                         }
-                    ),
+                    )
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(chipText, fontSize = 11.5.sp, color = chipColor)
+                Text(chipText, fontSize = 11.5.sp, color = chipColor, maxLines = 1)
             }
         }
     }
@@ -712,8 +757,16 @@ private fun RulesCard(
         BgSectionLabel("规则")
         Spacer(Modifier.height(10.dp))
 
-        ToggleRow("打开抖音时自动续", cfg.autoRun, enabled) {
+        // 与总开关的层级：总开关关着时这一项不生效，置灰并说明（条目 28）
+        ToggleRow("打开抖音时自动续（自动触发）", cfg.autoRun, enabled && cfg.enabled) {
             onChange(cfg.copy(autoRun = it))
+        }
+        if (!cfg.enabled) {
+            Text(
+                "总开关没开，这一项暂时不生效。先打开上方「续火花总开关」。",
+                fontSize = 12.sp,
+                color = c.ink3,
+            )
         }
         ToggleRow("续「待发」（今天还没聊）", cfg.renewState2, enabled) {
             onChange(cfg.copy(renewState2 = it))
@@ -723,6 +776,36 @@ private fun RulesCard(
         }
         ToggleRow("群聊不续", cfg.skipGroups, enabled) {
             onChange(cfg.copy(skipGroups = it))
+        }
+
+        // 发送时段（条目 28）：字段 hook 早有逻辑（start==end 不限、支持跨零点），
+        // 以前没 UI，用户只能在半夜被自动发消息。
+        val windowOn = cfg.windowStartMin != cfg.windowEndMin
+        ToggleRow("只在指定时段自动续", windowOn, enabled) { want ->
+            onChange(
+                if (want) cfg.copy(windowStartMin = 8 * 60, windowEndMin = 22 * 60)
+                else cfg.copy(windowStartMin = 0, windowEndMin = 0)
+            )
+        }
+        if (windowOn) {
+            StepperRow(
+                label = "开始时间",
+                description = "时段外打开抖音不会自动续（手动续不受影响）",
+                value = cfg.windowStartMin / 60,
+                step = 1,
+                range = 0..23,
+                suffix = "点",
+                enabled = enabled,
+            ) { onChange(cfg.copy(windowStartMin = it * 60 + cfg.windowStartMin % 60)) }
+            StepperRow(
+                label = "结束时间",
+                description = "结束早于开始表示跨零点，如 22 点到 2 点",
+                value = cfg.windowEndMin / 60,
+                step = 1,
+                range = 0..23,
+                suffix = "点",
+                enabled = enabled,
+            ) { onChange(cfg.copy(windowEndMin = it * 60 + cfg.windowEndMin % 60)) }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -793,11 +876,33 @@ private fun RulesCard(
             color = c.ink3,
         )
         Spacer(Modifier.height(6.dp))
+        // 模板失焦才写（条目 28）：以前每敲一字就整包写远程偏好；
+        // 空模板拦截，不保存并恢复原模板。
+        var templateDraft by remember(cfg.template) { mutableStateOf(cfg.template) }
+        var templateError by remember { mutableStateOf<String?>(null) }
         SimpleTextInput(
-            value = cfg.template,
+            value = templateDraft,
             placeholder = "早呀～",
             enabled = enabled,
-            onValueChange = { onChange(cfg.copy(template = it)) },
+            onValueChange = {
+                templateDraft = it
+                templateError = null
+            },
+            onFocusLost = {
+                when {
+                    templateDraft.isBlank() -> {
+                        templateDraft = cfg.template
+                        templateError = "模板不能为空，已恢复原模板"
+                    }
+                    templateDraft != cfg.template ->
+                        onChange(cfg.copy(template = templateDraft))
+                }
+            },
+        )
+        Text(
+            text = templateError ?: "改完点别处即保存",
+            fontSize = 12.sp,
+            color = if (templateError != null) c.accent else c.ink4,
         )
     }
 }
@@ -984,6 +1089,7 @@ private fun SimpleTextInput(
     placeholder: String,
     enabled: Boolean = true,
     onValueChange: (String) -> Unit,
+    onFocusLost: (() -> Unit)? = null,
 ) {
     val c = LocalBgColors.current
     androidx.compose.material3.OutlinedTextField(
@@ -993,7 +1099,11 @@ private fun SimpleTextInput(
         placeholder = { Text(placeholder, fontSize = 13.sp, color = c.ink4) },
         singleLine = true,
         textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = c.ink),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .androidx.compose.ui.focus.onFocusChanged { state ->
+                if (!state.isFocused) onFocusLost?.invoke()
+            },
         shape = RoundedCornerShape(BgRadius.r1),
     )
 }

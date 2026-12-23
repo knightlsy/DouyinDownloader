@@ -53,7 +53,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.BuildConfig
+import com.knightlsy.douyin.data.BackupTransfer
+import com.knightlsy.douyin.data.DownloadSettings
 import com.knightlsy.douyin.data.LogStore
+import com.knightlsy.douyin.data.MobilePolicy
+import com.knightlsy.douyin.data.NamingTemplate
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.data.ThemePreferences
 import com.knightlsy.douyin.ui.components.BgSegmented
@@ -216,6 +220,13 @@ fun SettingsScreen(
             var keywordDraft by remember { mutableStateOf("") }
             // 以下三个键在 hook 侧一直生效，但此前设置页没有任何入口（用户控不了的隐形行为）
             var showDanmaku by remember { mutableStateOf(FilterPreferences.DEFAULT_SHOW_DANMAKU) }
+            // 播完/出错自动翻页：默认开（保持既有行为），可分别关
+            var autoNextOnComplete by remember {
+                mutableStateOf(FilterPreferences.DEFAULT_AUTO_NEXT_ON_COMPLETE)
+            }
+            var autoSkipOnError by remember {
+                mutableStateOf(FilterPreferences.DEFAULT_AUTO_SKIP_ON_ERROR)
+            }
             var doubleTapComments by remember { mutableStateOf(false) }
             var hideFluxComponents by remember {
                 mutableStateOf(FilterPreferences.DEFAULT_HIDE_FLUX_COMPONENTS)
@@ -244,6 +255,43 @@ fun SettingsScreen(
 
             LaunchedEffect(Unit) { refreshCacheSize() }
 
+            val downloadSettings = remember { DownloadSettings(context) }
+
+            fun syncDownloadRemote(showToast: Boolean) {
+                val prefs = XposedServiceBridge.prefs()
+                if (prefs == null) {
+                    if (showToast) {
+                        Toast.makeText(
+                            context,
+                            "已保存到本应用；抖音增强未连接，抖音内下载暂未同步",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    return
+                }
+                val ok = try {
+                    prefs.edit()
+                        .putString(
+                            FilterPreferences.KEY_DOWNLOAD_NAMING,
+                            downloadSettings.naming().name,
+                        )
+                        .putString(
+                            FilterPreferences.KEY_ALBUM_NAME,
+                            downloadSettings.albumName(),
+                        )
+                        .commit()
+                } catch (_: Throwable) {
+                    false
+                }
+                if (showToast && !ok) {
+                    Toast.makeText(
+                        context,
+                        "已保存到本应用；同步到抖音内下载失败",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+
             // 从远程偏好重读全部开关。service 绑定是异步的，
             // 首次进入设置页时可能还没连上，所以连接状态变化也要触发重读。
             fun reloadModulePrefs() {
@@ -259,6 +307,8 @@ fun SettingsScreen(
                     val values = prefs?.let { FilterPreferences.read(it) }
                     val bdt = prefs?.let { FilterPreferences.readBlockDoubleTap(it) }
                     val sd = prefs?.let { FilterPreferences.readShowDanmaku(it) }
+                    val anc = prefs?.let { FilterPreferences.readAutoNextOnComplete(it) }
+                    val ase = prefs?.let { FilterPreferences.readAutoSkipOnError(it) }
                     val dtc = prefs?.let { FilterPreferences.readDoubleTapComments(it) }
                     val hfc = prefs?.let { FilterPreferences.readHideFluxComponents(it) }
                     val cdl = prefs?.let { FilterPreferences.readCommentDownload(it) }
@@ -281,6 +331,8 @@ fun SettingsScreen(
                             }
                             bdt?.let { blockDoubleTap = it }
                             sd?.let { showDanmaku = it }
+                            anc?.let { autoNextOnComplete = it }
+                            ase?.let { autoSkipOnError = it }
                             dtc?.let { doubleTapComments = it }
                             hfc?.let { hideFluxComponents = it }
                             cdl?.let { commentDownload = it }
@@ -288,6 +340,8 @@ fun SettingsScreen(
                         }
                         // 独立于 moduleEnabled：spark 组读不到只影响它自己那一行
                         sEnabled?.let { sparkEnabled = it }
+                        // 桥恢复后把本地命名/相册名同步过去（条目 24）
+                        if (mEnabled != null) syncDownloadRemote(showToast = false)
                     }
                 }
             }
@@ -373,6 +427,111 @@ fun SettingsScreen(
                     onRollback = { sparkEnabled = previous },
                 )
                 if (ok) sparkEnabled = enabled
+            }
+
+            // ── 下载设置（条目 21/24）：本地 DownloadSettings 为准，
+            // 命名/相册名同步一份到远程偏好给抖音内 hook 读。
+            var namingTemplate by remember { mutableStateOf(downloadSettings.naming()) }
+            var albumName by remember { mutableStateOf(downloadSettings.albumName()) }
+            var concurrency by remember { mutableStateOf(downloadSettings.concurrency()) }
+            var mobilePolicy by remember { mutableStateOf(downloadSettings.mobilePolicy()) }
+            var autoParseClipboard by remember {
+                mutableStateOf(downloadSettings.autoParseClipboard())
+            }
+            var shareAutoDownload by remember {
+                mutableStateOf(downloadSettings.shareAutoDownload())
+            }
+            var namingDialogOpen by remember { mutableStateOf(false) }
+            var albumDialogOpen by remember { mutableStateOf(false) }
+            var albumDraft by remember { mutableStateOf("") }
+            var concurrencyDialogOpen by remember { mutableStateOf(false) }
+            var mobileDialogOpen by remember { mutableStateOf(false) }
+
+            fun refreshDownloadStates() {
+                namingTemplate = downloadSettings.naming()
+                albumName = downloadSettings.albumName()
+                concurrency = downloadSettings.concurrency()
+                mobilePolicy = downloadSettings.mobilePolicy()
+                autoParseClipboard = downloadSettings.autoParseClipboard()
+                shareAutoDownload = downloadSettings.shareAutoDownload()
+            }
+
+            // ── 数据导出/导入（条目 29）
+            var pendingExportKind by remember { mutableStateOf("history") }
+            var pendingImportKind by remember { mutableStateOf("history") }
+            val exportLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("application/json")
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                val kind = pendingExportKind
+                scope.launch(Dispatchers.IO) {
+                    val result = runCatching {
+                        val json = if (kind == "history") {
+                            BackupTransfer.exportHistory(context)
+                        } else {
+                            BackupTransfer.exportSettings(context)
+                        }
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        } ?: error("打不开目标文件")
+                    }
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            if (result.isSuccess) {
+                                if (kind == "history") "历史记录已导出" else "设置已导出"
+                            } else {
+                                "导出失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                            },
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+            val importLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                val kind = pendingImportKind
+                scope.launch(Dispatchers.IO) {
+                    val result = runCatching {
+                        val json = context.contentResolver.openInputStream(uri)?.use { input ->
+                            input.readBytes().toString(Charsets.UTF_8)
+                        } ?: error("打不开所选文件")
+                        if (kind == "history") {
+                            BackupTransfer.importHistory(context, json)
+                        } else {
+                            BackupTransfer.importSettings(context, json)
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        result.fold(
+                            onSuccess = { r ->
+                                if (kind == "settings") {
+                                    r.themeMode?.let { onSelectTheme(it) }
+                                    refreshDownloadStates()
+                                    reloadModulePrefs()
+                                }
+                                val base = if (kind == "history") {
+                                    "已导入 ${r.imported} 条历史" +
+                                        if (r.skipped > 0) "，跳过 ${r.skipped} 条无效记录" else ""
+                                } else {
+                                    "设置已导入" +
+                                        if (r.remoteApplied) ""
+                                        else "（抖音增强未连接，抖音内设置未应用）"
+                                }
+                                Toast.makeText(context, base, Toast.LENGTH_LONG).show()
+                            },
+                            onFailure = { e ->
+                                Toast.makeText(
+                                    context,
+                                    "导入失败：${e.message ?: "文件格式不对"}",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            },
+                        )
+                    }
+                }
             }
 
             // 关键词分隔符归一化：中文逗号/顿号/分号都换成英文逗号。
@@ -474,6 +633,17 @@ fun SettingsScreen(
                         color = c.accent,
                     )
                 }
+                // 背景图诊断/失败原因渲染（条目 19：以前参数传进来从不显示）
+                if (wallpaperDiag.isNotBlank()) {
+                    Text(
+                        text = wallpaperDiag,
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        color = c.ink3,
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    )
+                }
             }
 
             Spacer(Modifier.height(22.dp))
@@ -538,6 +708,38 @@ fun SettingsScreen(
                             fontSize = 11.5.sp,
                             lineHeight = 17.sp,
                             color = c.ink3,
+                        )
+                    }
+                }
+                // 入口健康状态（审查条目 9）：hook 装载时汇总广播回 App 落盘，
+                // 这里直接渲染。抖音更新混淆名后入口失效，用户在这里能看到
+                // 哪个入口坏了、宿主/模块版本是多少，不用猜。
+                val healthLines = remember(bridgeConnected) {
+                    com.zz.douyin.HookHealth.summaryLines(context)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "入口状态",
+                    fontFamily = FontFamily.SansSerif,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.W500,
+                    color = c.ink,
+                )
+                if (healthLines.isEmpty()) {
+                    Text(
+                        text = "暂无数据 · 打开一次抖音后这里会显示各入口是否正常",
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 11.sp,
+                        color = c.ink3,
+                    )
+                } else {
+                    healthLines.forEach { line ->
+                        Text(
+                            text = line,
+                            fontFamily = FontFamily.SansSerif,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = if (line.startsWith("✗")) c.accent else c.ink3,
                         )
                     }
                 }
@@ -640,10 +842,11 @@ fun SettingsScreen(
                 RowDivider()
                 // 评论区媒体保存：入口是我们自己的悬浮按钮 + 选择框
                 // （CommentHook），不依赖抖音混淆过的「保存到相册」链路。
-                // 改这个开关要重启抖音（hook 是进程启动时装的）。
+                // hook 每次现读偏好（CommentHook.enabled），改开关立即生效，
+                // 不需要重启抖音（条目 40，此前文案误写需重启）。
                 SettingsSwitchRow(
                     title = "保存评论图片/语音",
-                    description = "长按带图片或语音的评论时出现保存入口（图片进相册、语音转 MP3）· 需重启抖音",
+                    description = "长按带图片或语音的评论时出现保存入口（图片进相册、语音转 MP3）· 立即生效",
                     checked = commentDownload,
                     enabled = moduleEditable,
                     onChange = { enabled ->
@@ -692,6 +895,40 @@ fun SettingsScreen(
                                 blockDoubleTap = previousBlock
                                 doubleTapComments = previousComments
                             },
+                        )
+                    },
+                )
+                RowDivider()
+                // 播完/出错自动翻页（条目 4）：与播放页精简相互独立，
+                // 关掉沉浸不等于关掉自动翻页，要关在这里关。默认开。
+                SettingsSwitchRow(
+                    title = "播完自动下一条",
+                    description = "视频播完自动滑到下一条；关闭后循环播放/停在片尾 · 立即生效",
+                    checked = autoNextOnComplete,
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        val previous = autoNextOnComplete
+                        autoNextOnComplete = enabled
+                        writeModulePref(
+                            FilterPreferences.KEY_AUTO_NEXT_ON_COMPLETE,
+                            enabled,
+                            onRollback = { autoNextOnComplete = previous },
+                        )
+                    },
+                )
+                RowDivider()
+                SettingsSwitchRow(
+                    title = "播放出错自动跳过",
+                    description = "视频播放出错时自动滑到下一条；关闭后停在错误帧 · 立即生效",
+                    checked = autoSkipOnError,
+                    enabled = moduleEditable,
+                    onChange = { enabled ->
+                        val previous = autoSkipOnError
+                        autoSkipOnError = enabled
+                        writeModulePref(
+                            FilterPreferences.KEY_AUTO_SKIP_ON_ERROR,
+                            enabled,
+                            onRollback = { autoSkipOnError = previous },
                         )
                     },
                 )
@@ -754,8 +991,8 @@ fun SettingsScreen(
                  * 同样只有 video_keywords 一个键：留空 = 不过滤（hook 侧 keywords 为空直接返回）。
                  */
                 SettingsSwitchRow(
-                    title = "视频关键词过滤",
-                    description = "标题或描述命中关键词的视频会被自动划走",
+                    title = "内容关键词过滤",
+                    description = "标题或描述命中关键词的内容会被自动划走（广告/图文/直播也一样）",
                     checked = videoKeywordText.isNotBlank(),
                     enabled = moduleEditable,
                     onChange = { enabled ->
@@ -802,7 +1039,7 @@ fun SettingsScreen(
                     )
                 }
                 RowDivider()
-                SettingsGroupLabel("下载")
+                SettingsGroupLabel("画质")
                 /*
                  * 下载画质。hook 侧只有 video_quality 一个字符串键，没有独立的「开/关」键：
                  * QualityHooks.enforcing() = moduleEnabled && !"auto".equals(qualitySetting)，
@@ -811,11 +1048,13 @@ fun SettingsScreen(
                  * 打开时不能替用户挑档位，直接弹选择器；没选就是没开。
                  */
                 SettingsSwitchRow(
-                    title = "指定下载画质",
-                    // 只影响抖音内 ↓ 按钮下载（QualityHooks/FeedContentTracker），
-                    // 不影响本应用粘贴链接后的下载 —— 不在入口写明，
-                    // 用户会以为这里管的是 App 内的下载清晰度
-                    description = "仅影响抖音内 ↓ 按钮下载的清晰度；本应用粘贴链接下载不受影响",
+                    title = "指定画质（播放+下载）",
+                    // QualityHooks 钉的是播放链路档位，FeedContentTracker
+                    // 同时按档位排下载地址 —— 播放和抖音内下载一起受影响
+                    //（条目 35，此前文案误写仅影响下载）。本应用粘贴链接
+                    // 下载不受影响，这点仍要写明。
+                    description = "同时影响抖音内播放清晰度和 ↓ 按钮下载清晰度；" +
+                        "本应用粘贴链接下载不受影响 · 改后新打开的视频生效",
                     checked = videoQuality != FilterPreferences.QUALITY_AUTO,
                     enabled = moduleEditable,
                     onChange = { enabled ->
@@ -853,8 +1092,8 @@ fun SettingsScreen(
                  * hook 侧每次执行前重读配置，所以这个开关本身不需要重启抖音。
                  */
                 SettingsSwitchRow(
-                    title = "续火花",
-                    description = "打开抖音时自动给快断的火花发消息",
+                    title = "续火花总开关",
+                    description = "总开关；自动触发与规则在续火花页设置",
                     checked = sparkEnabled,
                     enabled = moduleEditable,
                     onChange = { enabled -> writeSparkEnabled(enabled) },
@@ -865,6 +1104,124 @@ fun SettingsScreen(
                     value = if (sparkEnabled) "已开启" else "未开启",
                     description = "规则、名单和手动续都在里面",
                     onClick = onNavigateToSpark,
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+            BgSectionLabel("下载", accent = null)
+
+            SettingsCard(
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+            ) {
+                SettingsNavRow(
+                    title = "文件命名",
+                    value = when (namingTemplate) {
+                        NamingTemplate.CLASSIC -> "经典"
+                        NamingTemplate.AUTHOR_TITLE -> "作者+标题"
+                        NamingTemplate.TITLE -> "标题"
+                        NamingTemplate.AUTHOR_ID -> "作者+ID"
+                    },
+                    description = "本应用与抖音内下载共用同一套命名",
+                    onClick = { namingDialogOpen = true },
+                )
+                RowDivider()
+                SettingsNavRow(
+                    title = "相册名",
+                    value = albumName,
+                    description = "视频进 Movies/$albumName，图片进 Pictures/$albumName，音频进 Music/$albumName",
+                    onClick = {
+                        albumDraft = albumName
+                        albumDialogOpen = true
+                    },
+                )
+                RowDivider()
+                SettingsNavRow(
+                    title = "同时下载",
+                    value = when (concurrency) {
+                        2 -> "2 个（省流量）"
+                        8 -> "8 个（最快）"
+                        else -> "5 个（默认）"
+                    },
+                    description = "图集内部并发随档位调整",
+                    onClick = { concurrencyDialogOpen = true },
+                )
+                RowDivider()
+                SettingsNavRow(
+                    title = "移动网络下载",
+                    value = when (mobilePolicy) {
+                        MobilePolicy.ALLOW -> "不限"
+                        MobilePolicy.WARN -> "提醒我"
+                        MobilePolicy.WIFI_ONLY -> "仅 WiFi"
+                    },
+                    description = "用流量时下载前怎么处理",
+                    onClick = { mobileDialogOpen = true },
+                )
+                RowDivider()
+                SettingsSwitchRow(
+                    title = "自动解析剪贴板",
+                    description = "打开应用发现剪贴板有抖音链接时直接解析，不用再点",
+                    checked = autoParseClipboard,
+                    onChange = { want ->
+                        autoParseClipboard = want
+                        downloadSettings.setAutoParseClipboard(want)
+                    },
+                )
+                RowDivider()
+                SettingsSwitchRow(
+                    title = "分享即下载",
+                    description = "从抖音分享到本应用后，解析成功直接开始下载",
+                    checked = shareAutoDownload,
+                    onChange = { want ->
+                        shareAutoDownload = want
+                        downloadSettings.setShareAutoDownload(want)
+                    },
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+            BgSectionLabel("数据", accent = null)
+
+            SettingsCard(
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+            ) {
+                SettingsNavRow(
+                    title = "导出历史记录",
+                    value = "JSON",
+                    description = "保存到你选的文件，换机或重装后可导入",
+                    onClick = {
+                        pendingExportKind = "history"
+                        exportLauncher.launch("douyin-history.json")
+                    },
+                )
+                RowDivider()
+                SettingsNavRow(
+                    title = "导入历史记录",
+                    value = "",
+                    description = "从导出的 JSON 文件恢复；无效记录会跳过并报数",
+                    onClick = {
+                        pendingImportKind = "history"
+                        importLauncher.launch(arrayOf("application/json", "*/*"))
+                    },
+                )
+                RowDivider()
+                SettingsNavRow(
+                    title = "导出设置",
+                    value = "JSON",
+                    description = "下载、外观、抖音增强与续火花规则",
+                    onClick = {
+                        pendingExportKind = "settings"
+                        exportLauncher.launch("douyin-settings.json")
+                    },
+                )
+                RowDivider()
+                SettingsNavRow(
+                    title = "导入设置",
+                    value = "",
+                    description = "覆盖当前设置；抖音增强未连接时抖音内设置不会应用",
+                    onClick = {
+                        pendingImportKind = "settings"
+                        importLauncher.launch(arrayOf("application/json", "*/*"))
+                    },
                 )
             }
 
@@ -965,14 +1322,166 @@ fun SettingsScreen(
                 )
             }
 
-            if (keywordDialogOpen) {
+            if (namingDialogOpen) {
                 AlertDialog(
-                    onDismissRequest = { keywordDialogOpen = false },
-                    title = { Text("视频关键词过滤", fontWeight = FontWeight.Bold) },
+                    onDismissRequest = { namingDialogOpen = false },
+                    title = { Text("文件命名", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Column {
+                            listOf(
+                                NamingTemplate.CLASSIC to "经典（Douyin_Video_作品ID）",
+                                NamingTemplate.AUTHOR_TITLE to "作者+标题",
+                                NamingTemplate.TITLE to "标题",
+                                NamingTemplate.AUTHOR_ID to "作者+ID",
+                            ).forEach { (template, label) ->
+                                TextButton(onClick = {
+                                    namingTemplate = template
+                                    downloadSettings.setNaming(template)
+                                    namingDialogOpen = false
+                                    syncDownloadRemote(showToast = true)
+                                }) {
+                                    Text(
+                                        (if (template == namingTemplate) "● " else "○ ") + label,
+                                        fontSize = 14.sp,
+                                    )
+                                }
+                            }
+                            Text(
+                                "抖音内下载的命名同步同一模板；同名文件会自动加时间戳防覆盖。",
+                                fontSize = 12.sp,
+                                color = c.ink3,
+                            )
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { namingDialogOpen = false }) { Text("取消") }
+                    },
+                )
+            }
+
+            if (albumDialogOpen) {
+                AlertDialog(
+                    onDismissRequest = { albumDialogOpen = false },
+                    title = { Text("相册名", fontWeight = FontWeight.Bold) },
                     text = {
                         Column {
                             Text(
-                                "标题或描述命中任一关键词的视频会被自动划走。" +
+                                "下载文件放进这个相册文件夹；只能用一层名字，" +
+                                    "非法字符会自动替换。已下载的文件不会移动。",
+                                fontSize = 12.sp,
+                                color = c.ink3,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            BasicTextField(
+                                value = albumDraft,
+                                onValueChange = { albumDraft = it },
+                                singleLine = true,
+                                textStyle = TextStyle(fontSize = 14.sp, color = c.ink),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(c.surface, RoundedCornerShape(8.dp))
+                                    .padding(10.dp),
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            downloadSettings.setAlbumName(albumDraft)
+                            albumName = downloadSettings.albumName()
+                            albumDialogOpen = false
+                            Toast.makeText(
+                                context,
+                                "相册名已设为 ${albumName}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            syncDownloadRemote(showToast = true)
+                        }) { Text("保存") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { albumDialogOpen = false }) { Text("取消") }
+                    },
+                )
+            }
+
+            if (concurrencyDialogOpen) {
+                AlertDialog(
+                    onDismissRequest = { concurrencyDialogOpen = false },
+                    title = { Text("同时下载", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Column {
+                            listOf(
+                                2 to "2 个（省流量、发热少）",
+                                5 to "5 个（默认）",
+                                8 to "8 个（最快，费流量）",
+                            ).forEach { (value, label) ->
+                                TextButton(onClick = {
+                                    concurrency = value
+                                    downloadSettings.setConcurrency(value)
+                                    concurrencyDialogOpen = false
+                                }) {
+                                    Text(
+                                        (if (value == concurrency) "● " else "○ ") + label,
+                                        fontSize = 14.sp,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { concurrencyDialogOpen = false }) {
+                            Text("取消")
+                        }
+                    },
+                )
+            }
+
+            if (mobileDialogOpen) {
+                AlertDialog(
+                    onDismissRequest = { mobileDialogOpen = false },
+                    title = { Text("移动网络下载", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Column {
+                            listOf(
+                                MobilePolicy.ALLOW to "不限（和以前一样）",
+                                MobilePolicy.WARN to "提醒我（提示走流量后继续）",
+                                MobilePolicy.WIFI_ONLY to "仅 WiFi（流量时拦下）",
+                            ).forEach { (policy, label) ->
+                                TextButton(onClick = {
+                                    mobilePolicy = policy
+                                    downloadSettings.setMobilePolicy(policy)
+                                    mobileDialogOpen = false
+                                }) {
+                                    Text(
+                                        (if (policy == mobilePolicy) "● " else "○ ") + label,
+                                        fontSize = 14.sp,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { mobileDialogOpen = false }) { Text("取消") }
+                    },
+                )
+            }
+
+            if (keywordDialogOpen) {
+                AlertDialog(
+                    onDismissRequest = { keywordDialogOpen = false },
+                    title = { Text("内容关键词过滤", fontWeight = FontWeight.Bold) },
+                    text = {
+                        // 限高可滚（布局审查 L4）：长词表+键盘时不把保存/取消顶出屏
+                        Column(
+                            Modifier
+                                .heightIn(max = 360.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            Text(
+                                "标题或描述命中任一关键词的内容会被自动划走，" +
+                                    "广告、图文、直播也一样（不受上面三个开关影响）。" +
                                     "多个关键词用英文逗号分隔（输入中文逗号、顿号、分号会自动转换为英文逗号）；" +
                                     "留空表示不过滤。",
                                 fontSize = 12.sp,
@@ -985,8 +1494,12 @@ fun SettingsScreen(
                                 // 归一化结果直接反映在输入框里，不用等保存后才发现
                                 onValueChange = { keywordDraft = normalizeKeywords(it) },
                                 textStyle = TextStyle(fontSize = 14.sp, color = c.ink),
+                                // 限高：词表再长输入框也不无限长高，框内滚动到光标处
+                                maxLines = 8,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 48.dp, max = 180.dp)
+                                    .verticalScroll(rememberScrollState())
                                     .background(c.surface, RoundedCornerShape(8.dp))
                                     .padding(10.dp),
                             )
@@ -1017,20 +1530,27 @@ fun SettingsScreen(
                 )
             }
 
-            // 下载画质选择。这个键在 hook 侧一直生效（QualityHooks 钉档位、
-            // FeedContentTracker 按档位排 play_addr），但从来没有 UI —— 属于
-            // 用户完全看不见、也改不了的隐形行为。
+            // 画质选择（播放+下载）。这个键在 hook 侧一直生效
+            //（QualityHooks 钉播放档位、FeedContentTracker 按档位排
+            // play_addr），文案必须写明同时影响播放（条目 35）。
             if (qualityDialogOpen) {
                 AlertDialog(
                     onDismissRequest = { qualityDialogOpen = false },
-                    title = { Text("下载画质", fontWeight = FontWeight.Bold) },
+                    title = { Text("画质（播放+下载）", fontWeight = FontWeight.Bold) },
                     text = {
-                        Column {
+                        // 限高可滚（布局审查 L4）：横屏时说明+5 行选项超高，AlertDialog
+                        // text 区不自动滚动会裁掉后面的档位
+                        Column(
+                            Modifier
+                                .heightIn(max = 360.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
                             Text(
-                                "仅决定抖音内 ↓ 下载按钮拿到的文件清晰度，" +
+                                "同时决定抖音内播放清晰度和 ↓ 下载按钮拿到的文件清晰度，" +
                                     "不影响本应用粘贴链接后的下载（应用内下载固定 1080P）。" +
-                                    "「跟随抖音」即不干预当前播放档位；" +
-                                    "选具体档位时会尽量取该档，取不到则降级。",
+                                    "「跟随抖音」即不干预播放档位；" +
+                                    "选具体档位时会尽量取该档，取不到则降级。" +
+                                    "改档位后新打开的视频生效，正在播的可能要滑走再回来。",
                                 fontSize = 12.sp,
                                 color = c.ink3,
                             )
