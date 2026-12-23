@@ -61,7 +61,6 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -497,10 +496,12 @@ private fun DockBar(
             )
 
             // ── 跟手指示器 ──
-            // 静止横杠根因（Liu 2026-12-23 截图）：指示器本身没画下划线，
-            // 是页面分隔线透过 alpha .30 的半透明指示器显成一条横杠；
-            // 指示器底色加深到 .54/.48（深色 .40/.32）、Dock 模糊 20→26dp
-            // 且底色略提，背景线条不再透进按钮，仍透光晕。
+            // 横杠/白斑根因（Liu 2026-12-24 截图）：指示器是上下渐变面
+            // （.54→.48）+ 半透明 + graphicsLayer 阴影，Dock 背后的页面
+            // 分隔线/文字透过渐变下半部显成横杠，滑动时阴影与透出的
+            // 亮背景在下半部聚成白斑。改干净平面：单一均匀底色、无
+            // 渐变/高光/阴影，底色足够实，背景线条透不进来；深两档
+            // 毛玻璃感靠底色与边框，不靠渐变。
             val restW = tabWidthPx - with(density) { 16.dp.toPx() }
             val restH = dockHeightPx - with(density) { 16.dp.toPx() }
             // 按住只微放大（不超出 Dock），流动时轻微拉长变扁
@@ -534,36 +535,21 @@ private fun DockBar(
                     }
                     .width(with(density) { pillW.toDp() })
                     .height(with(density) { pillH.toDp() })
-                    .graphicsLayer {
-                        shadowElevation = with(density) {
-                            (2f + 8f * liftV).dp.toPx()
-                        }
-                        shape = pillShape
-                        clip = false
-                    }
                     .clip(pillShape)
                     .background(
-                        Brush.verticalGradient(
-                            colors = if (dark) {
-                                listOf(
-                                    Color.White.copy(alpha = 0.40f),
-                                    Color.White.copy(alpha = 0.32f),
-                                )
-                            } else {
-                                listOf(
-                                    Color(0xFF697687).copy(alpha = 0.54f),
-                                    Color(0xFF697687).copy(alpha = 0.48f),
-                                )
-                            },
-                        ),
+                        if (dark) {
+                            Color.White.copy(alpha = 0.42f)
+                        } else {
+                            Color(0xFF697687).copy(alpha = 0.72f)
+                        },
                     )
                     .border(
                         width = 1.dp,
                         color = Color.White.copy(
                             alpha = if (dark) {
-                                0.34f + 0.30f * liftV
+                                0.30f + 0.25f * liftV
                             } else {
-                                0.65f + 0.30f * liftV
+                                0.45f + 0.25f * liftV
                             },
                         ),
                         shape = pillShape,
