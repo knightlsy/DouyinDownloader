@@ -131,4 +131,5 @@ data class DownloadHistoryItem(
      * 与 contentType 一一对应，单独保留是为了导出/导入时不丢契约字段。
      */
     val kind: String = "",
+    val authorSecUid: String = "",
 )

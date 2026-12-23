@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import com.knightlsy.douyin.ui.components.AuthorNameText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -136,17 +137,21 @@ fun CollectionPreviewCard(
                 ),
         )
         Spacer(Modifier.height(5.dp))
-        Text(
-            text = buildString {
-                append("@${collection.author.ifBlank { "未知作者" }}")
-                append(" · 图集 · 共 $total 张")
-                if (liveCount > 0) append(" · ${liveCount}张实况")
-            },
-            fontSize = 12.sp,
-            color = c.ink3,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AuthorNameText(
+                author = collection.author,
+                secUid = collection.authorSecUid,
+                color = c.ink3,
+            )
+            Text(
+                text = " · 图集 · 共 $total 张" +
+                    if (liveCount > 0) " · ${liveCount}张实况" else "",
+                fontSize = 12.sp,
+                color = c.ink3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
 
         Spacer(Modifier.height(12.dp))
 

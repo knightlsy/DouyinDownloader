@@ -1378,6 +1378,7 @@ class MainViewModel @JvmOverloads constructor(
                                 contentType = historyContentType, originalUrl = originalUrl.ifEmpty { contentInfo.id },
                                 downloadTime = System.currentTimeMillis(), downloadedFiles = result.filePaths,
                                 source = "app", kind = historyKind,
+                                authorSecUid = contentInfo.authorSecUid,
                             ))
                         } catch (e: CancellationException) {
                             throw e

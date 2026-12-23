@@ -108,6 +108,7 @@ import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.data.HistoryFiles
 import com.knightlsy.douyin.data.ModuleHistoryReader
 import com.knightlsy.douyin.ui.components.BgHair
+import com.knightlsy.douyin.ui.components.openAuthorHome
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.pressFeedbackOnly
 import com.knightlsy.douyin.ui.components.pressable
@@ -773,9 +774,13 @@ fun HistoryScreen(
                                 onView = { viewHistoryItem(shown) },
                                 onShare = { shareHistoryItem(shown) },
                                 onAuthorClick = {
-                                    // 作者名填入搜索框，复用防抖过滤；关详情
-                                    searchQuery = shown.author
-                                    detailItem = null
+                                    if (shown.authorSecUid.isNotBlank()) {
+                                        openAuthorHome(context, shown.authorSecUid)
+                                    } else {
+                                        // 无 sec_uid：作者名填入搜索框，复用防抖过滤；关详情
+                                        searchQuery = shown.author
+                                        detailItem = null
+                                    }
                                 },
                                 onDelete = { deleteFiles ->
                                     detailItem = null
@@ -1492,7 +1497,7 @@ private fun HistoryDetailSheet(
                     }
                     Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        // 作者名可点 → 以作者名搜索；为空只展示「未知作者」
+                        // 作者名可点 → 有 sec_uid 进主页，否则以作者名搜索
                         if (item.author.isNotBlank()) {
                             Text(
                                 text = "@${item.author}",

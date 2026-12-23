@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import com.knightlsy.douyin.ui.components.AuthorNameText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -194,14 +195,18 @@ fun VideoPreviewCard(
                 // 画质文字可点打开保存画质 sheet（与统计条同一入口）；
                 // 其余元信息不可点，避免整行误触。画质段加粗一档示意可点。
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    AuthorNameText(
+                        author = video.author,
+                        secUid = video.authorSecUid,
+                        color = c.ink3,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     Text(
-                        text = "@${video.author.ifBlank { "未知作者" }} · 视频 · 无水印",
+                        text = " · 视频 · 无水印",
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
                         color = c.ink3,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (qualityLabel != null) {
                         Text(

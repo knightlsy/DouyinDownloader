@@ -13,7 +13,8 @@ data class HistoryEntity(
     val contentType: String,
     val originalUrl: String,
     val downloadTime: Long,
-    val downloadedFiles: String
+    val downloadedFiles: String,
+    val authorSecUid: String = ""
 ) {
     fun toDownloadHistoryItem(): DownloadHistoryItem {
         return DownloadHistoryItem(
@@ -26,7 +27,8 @@ data class HistoryEntity(
             originalUrl = originalUrl,
             downloadTime = downloadTime,
             downloadedFiles = if (downloadedFiles.isEmpty()) emptyList()
-            else downloadedFiles.split("\n")
+            else downloadedFiles.split("\n"),
+            authorSecUid = authorSecUid
         )
     }
 
@@ -41,7 +43,8 @@ data class HistoryEntity(
                 contentType = item.contentType.name,
                 originalUrl = item.originalUrl,
                 downloadTime = item.downloadTime,
-                downloadedFiles = item.downloadedFiles.joinToString("\n")
+                downloadedFiles = item.downloadedFiles.joinToString("\n"),
+                authorSecUid = item.authorSecUid
             )
         }
     }
