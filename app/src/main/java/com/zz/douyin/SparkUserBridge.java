@@ -407,11 +407,20 @@ final class SparkUserBridge {
              * 多一个构造出来的实例就多一条能查通的路径。
              */
             List<Object> repositories = new ArrayList<>();
-            Object instance = SparkReflect.singleton(CLS_REPO, loader);
+            // 实例来源逐项记诊断：类在不在、单例字段叫什么、构造为何失败，
+            // 三种失败分开写，下一轮日志一屏分诊，不再一句「都不行」。
+            StringBuilder instDiag = new StringBuilder();
+            Object instance = SparkReflect.singletonOf(repoClass);
             if (instance != null) {
                 repositories.add(instance);
+                instDiag.append("单例=拿到");
+            } else {
+                instDiag.append("单例=无（INSTANCE字段")
+                        .append(hasField(repoClass, "INSTANCE") ? "在但值空" : "不在")
+                        .append("，自类型静态字段=").append(selfFieldNames(repoClass)).append("）");
             }
             boolean hasCtor = false;
+            String ctorWhy;
             try {
                 Constructor<?> ctor = repoClass.getDeclaredConstructor();
                 ctor.setAccessible(true);
@@ -420,12 +429,30 @@ final class SparkUserBridge {
                     repositories.add(fresh);
                     hasCtor = true;
                 }
-            } catch (Throwable ignored) {
+                ctorWhy = fresh == null ? "构造返回 null" : "构造=拿到";
+            } catch (Throwable t) {
+                ctorWhy = "构造失败=" + t.getClass().getSimpleName();
             }
+            instDiag.append("，").append(ctorWhy);
             if (repositories.isEmpty()) {
-                buildSummary = "拿不到 IMUserRepository 实例（INSTANCE 和无参构造都不行）";
-                return null;
+                // 拿不到实例不等于查不了：样本里 getUser 等查询方法本身是
+                // static，attempt 对静态方法传 null 接收者即可。放一个 null
+                // 占位继续构建，非静态计划会在 attempt 里抛异常被逐个跳过。
+                boolean hasStatic = false;
+                for (Method m : repoClass.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) && m.getParameterTypes().length == 2) {
+                        hasStatic = true;
+                        break;
+                    }
+                }
+                if (!hasStatic) {
+                    buildSummary = "拿不到 IMUserRepository 实例且无静态查询方法 · " + instDiag;
+                    return null;
+                }
+                repositories.add(null);
+                instDiag.append("，无实例走静态方法");
             }
+            HookLog.i(TAG, "昵称实例来源 · " + instDiag);
 
             Class<?> imUser = SparkReflect.findClass(CLS_IM_USER, loader);
             Class<?> function1 = SparkReflect.findClass(CLS_FUNCTION1, loader);
@@ -566,7 +593,7 @@ final class SparkUserBridge {
             }
 
             StringBuilder sb = new StringBuilder();
-            sb.append("仓库实例 ").append(repositories.size()).append(" 个（INSTANCE=")
+            sb.append("仓库实例 ").append(repositories.size()).append(" 个（单例=")
                     .append(instance != null).append(" 构造=").append(hasCtor)
                     .append("），声明方法 ").append(all.size())
                     .append(" 个 · L1=").append(l1.size())
@@ -592,6 +619,29 @@ final class SparkUserBridge {
             HookLog.e(TAG, "构建昵称查询链路失败", t);
             return null;
         }
+    }
+
+    private static boolean hasField(Class<?> c, String name) {
+        try {
+            c.getDeclaredField(name);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 自类型静态字段名清单（单例字段被混淆改名时日志里能直接看到新名）。 */
+    private static String selfFieldNames(Class<?> c) {
+        StringBuilder sb = new StringBuilder();
+        for (Field f : c.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) && f.getType() == c) {
+                if (sb.length() > 0) {
+                    sb.append('/');
+                }
+                sb.append(f.getName());
+            }
+        }
+        return sb.length() == 0 ? "无" : sb.toString();
     }
 
     private static Plan firstNonEmpty(List<Plan> a, List<Plan> b, List<Plan> c) {

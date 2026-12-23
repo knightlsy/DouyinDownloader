@@ -183,14 +183,68 @@ public final class SparkReflect {
         if (c == null) {
             return null;
         }
+        return singletonOf(c);
+    }
+
+    /**
+     * 按结构找单例，不认字段名。
+     *
+     * 真机已证实：抖音新版把 IMUserRepository 的 INSTANCE 字段混淆成了短名
+     * （样本 41.6.0 里叫 LIZ，类型是它自己），只认 "INSTANCE" 三个字就全线
+     * 拿不到实例，下游修得再好也轮不到执行。顺序：INSTANCE 字段 →
+     * 任意「静态且类型是本类」的字段 → 任意「静态无参且返回本类」的方法。
+     * 结构特征不随混淆改名失效。
+     */
+    public static Object singletonOf(Class<?> c) {
+        if (c == null) {
+            return null;
+        }
         try {
             Field f = c.getDeclaredField("INSTANCE");
             f.setAccessible(true);
-            return f.get(null);
+            Object v = f.get(null);
+            if (v != null) {
+                return v;
+            }
         } catch (Throwable ignored) {
-            // 不是 Kotlin object：可能全是静态方法，交给调用方自己处理
-            return null;
         }
+        Class<?> cursor = c;
+        while (cursor != null && cursor != Object.class) {
+            for (Field f : cursor.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers()) || f.getType() != c) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(null);
+                    if (v != null) {
+                        return v;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            cursor = cursor.getSuperclass();
+        }
+        cursor = c;
+        while (cursor != null && cursor != Object.class) {
+            for (Method m : cursor.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())
+                        || m.getParameterTypes().length != 0
+                        || m.getReturnType() != c) {
+                    continue;
+                }
+                try {
+                    m.setAccessible(true);
+                    Object v = m.invoke(null);
+                    if (v != null) {
+                        return v;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            cursor = cursor.getSuperclass();
+        }
+        return null;
     }
 
     /** 调静态方法。 */
