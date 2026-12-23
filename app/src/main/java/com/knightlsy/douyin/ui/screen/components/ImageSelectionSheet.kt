@@ -263,6 +263,8 @@ fun ImageSelectionSheet(
                 .pressable(onClick = { dismissAnimated() }, pressedScale = 1f),
             contentAlignment = Alignment.BottomCenter,
         ) {
+            // Column 的 lambda 不带 BoxWithConstraints 接收者，先在这里取面板宽
+            val panelWidth = minOf(maxWidth, 640.dp)
             Column(
                 Modifier
                     // Dialog 不继承主界面 maxWidth（布局审查 L11）：折叠屏/平板
@@ -379,7 +381,6 @@ fun ImageSelectionSheet(
                 // 不存在嵌套滚动崩溃的问题（卡片内嵌版之所以手写 chunked(3) 就是怕这个）。
                 // 列数按面板宽算（面板限宽 640dp）：横屏/大屏 4–5 列，
                 // 竖屏手机仍 3 列，格子不被拉巨大
-                val panelWidth = minOf(maxWidth, 640.dp)
                 val gridColumns = when {
                     panelWidth >= 560.dp -> 5
                     panelWidth >= 430.dp -> 4
