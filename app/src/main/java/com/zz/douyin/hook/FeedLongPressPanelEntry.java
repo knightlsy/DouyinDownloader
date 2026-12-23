@@ -85,8 +85,22 @@ final class FeedLongPressPanelEntry {
     private FeedLongPressPanelEntry() {
     }
 
+    /** 装载真实结果（审查条目 9）：内部失败都 catch 后 return，外层看不出，必须自报。 */
+    private static volatile boolean installedOk;
+    private static volatile String installFailure;
+
+    static boolean isInstalled() { return installedOk; }
+    static String installFailure() { return installFailure; }
+
+    private static void markFailed(String reason) {
+        installedOk = false;
+        installFailure = reason;
+    }
+
     /** 装载。目标类不存在（宿主改版）时只记日志，不影响任何其它子系统。 */
     static void install(DouyinModule module, ClassLoader loader) {
+        installedOk = false;
+        installFailure = null;
         final Class<?> groupClass;
         final Class<?> downloadClass;
         try {
@@ -94,6 +108,7 @@ final class FeedLongPressPanelEntry {
             downloadClass = Class.forName(DOWNLOAD_MODULE, false, loader);
         } catch (Throwable absent) {
             HookFailure.record(HookFailure.TARGET_ABSENT, "LongPressPanelConfigGroupModule 或 LppDownloadModule 不存在", absent);
+            markFailed("宿主长按面板类不存在（抖音改版？）");
             return;
         }
 
@@ -101,6 +116,7 @@ final class FeedLongPressPanelEntry {
         if (listBuilder == null) {
             HookFailure.record(HookFailure.METHOD_ABSENT,
                     "LongPressPanelConfigGroupModule.LJJIIZ()/LJJIJ() 均不存在", null);
+            markFailed("宿主长按面板构建方法不存在");
             return;
         }
         try {
@@ -120,6 +136,7 @@ final class FeedLongPressPanelEntry {
         } catch (Throwable error) {
             HookFailure.record(HookFailure.METHOD_ABSENT,
                     "hook " + listBuilder.getName() + " 失败", error);
+            markFailed("长按面板挂钩失败: " + error);
             return;
         }
 
@@ -177,7 +194,8 @@ final class FeedLongPressPanelEntry {
                             } catch (Throwable error) {
                                 HookFailure.record(HookFailure.PARSE_FAILED, "FeedLongPressPanelEntry.onOurClick", error);
                             }
-                            return chain.proceed();
+                            // 我们自己的项点击一律吃掉：异常时交回宿主等于走宿主下载动作
+                            return null;
                         });
             } catch (Throwable error) {
                 HookFailure.record(HookFailure.METHOD_ABSENT,
@@ -186,6 +204,7 @@ final class FeedLongPressPanelEntry {
         } else {
             HookFailure.record(HookFailure.METHOD_ABSENT,
                     "LppDownloadModule.LJJIJ/LJJIJIIJIL 均不存在", null);
+            markFailed("长按下载项点击方法不存在，入口点了没反应");
         }
 
         // 标题：宿主下载模块建 View 时把标题写死成字符串资源「保存至相册」
@@ -217,6 +236,7 @@ final class FeedLongPressPanelEntry {
             }
         }
 
+        installedOk = installFailure == null;
         HostMenuInjector.log("长按面板注入已装载");
     }
 
@@ -254,12 +274,14 @@ final class FeedLongPressPanelEntry {
                 hostHasOwn = true;
             }
         }
-        // 宿主自己已经放了这个下载项（视频场景常见），不重复加；
-        // 同时记账，后续分组也不再注入，避免和宿主项并排出现两份。
+        /* 宿主已有下载项也照样注入我们的「无水印下载」（审查条目 15）：
+         * 旧判据是「List 里有 LppDownloadModule 实例就跳过」，但宿主先建 List
+         * 再按 visibility 过滤 —— 图文场景宿主项在 List 里却被隐藏（返回 8），
+         * 我们也跳过，结果一个下载入口都没有。且分组顺序不同时旧逻辑本来就会
+         * 两项并存（宿主项在后续分组时我们已先注入），行为不一致。
+         * 标题已区分（保存至相册 vs 无水印下载），并存可接受；跨分组去重记账不变。 */
         if (hostHasOwn) {
-            markPanelHandled(panelKey);
-            HostMenuInjector.log("长按面板：宿主已有下载项，跳过注入");
-            return;
+            HostMenuInjector.log("长按面板：宿主已有下载项，仍注入无水印下载（标题区分）");
         }
         Object ours = buildItem(group, downloadClass, list);
         if (ours == null) {
@@ -425,11 +447,13 @@ final class FeedLongPressPanelEntry {
         Context context = contextOf(self);
         if (context == null) {
             HookFailure.record(HookFailure.EMPTY_RESULT, "长按面板点击拿不到 Context", null);
-            return false;
+            // 我们自己的项：点击一律吃掉，失败也不能交回宿主模板动作（那是宿主下载）
+            return true;
         }
         closePanel(self);
-        // 走现成的下载链路：有作品对象就用它现算快照，没有就退回「当前占屏作品」。
-        return SharePanelInjector.startDownloadWithAweme(context, aweme);
+        // 只认面板自带的作品对象；读不到就拒绝，不退回「当前占屏作品」防下错（条目 2）。
+        SharePanelInjector.startDownloadWithAweme(context, aweme);
+        return true;
     }
 
     /** 关掉面板。失败不影响下载，最多是面板多留一层。 */

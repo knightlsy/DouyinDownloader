@@ -48,6 +48,8 @@ class UpdateChecker(private val context: Context) {
         const val GITHUB_CHECK_URL = GITHUB_RELEASES_API
         /** 检查竞速总超时（毫秒）。超时按检查失败报，不阻塞界面。 */
         private const val CHECK_TIMEOUT_MS = 12_000L
+        /** 首个有效结果到达后等其余线路的收集窗口（毫秒），窗口内取最高版本。 */
+        private const val COLLECT_GRACE_MS = 2_500L
         /** 下载选线竞速总预算（毫秒）。全部线路都没应答时，到点回退原始地址。 */
         private const val PROBE_BUDGET_MS = 5_000L
         /**
@@ -112,46 +114,49 @@ class UpdateChecker(private val context: Context) {
         registry: CallRegistry?,
     ): Call = httpClient.newCall(request).also { registry?.add(it) }
 
+    // 字段全可空：JSON 显式 null 时 Gson 绕过 Kotlin 非空声明与默认值
+    // 直接塞 null（审查条目 50），消费处一律 ?: 兜底而不是 NPE 整单失败。
     private data class GithubRelease(
-        @SerializedName("tag_name") val tagName: String = "",
-        @SerializedName("html_url") val htmlUrl: String = "",
-        @SerializedName("published_at") val publishedAt: String = "",
-        val body: String = "",
+        @SerializedName("tag_name") val tagName: String? = "",
+        @SerializedName("html_url") val htmlUrl: String? = "",
+        @SerializedName("published_at") val publishedAt: String? = "",
+        val body: String? = "",
         val draft: Boolean = false,
         val prerelease: Boolean = false,
-        val assets: List<GithubAsset> = emptyList()
+        val assets: List<GithubAsset?>? = emptyList()
     ) {
         fun toEntry(): ReleaseEntry {
-            val apk = assets.firstOrNull { it.name.endsWith(".apk") }
+            val apk = assets?.filterNotNull()
+                ?.firstOrNull { (it.name ?: "").endsWith(".apk") }
             return ReleaseEntry(
-                tagName = tagName,
-                body = body,
+                tagName = tagName ?: "",
+                body = body ?: "",
                 draft = draft,
                 prerelease = prerelease,
                 // 没有 apk 包的版本用户根本装不上，不该出现在更新日志里
                 hasApk = apk != null,
-                publishedAt = publishedAt,
+                publishedAt = publishedAt ?: "",
                 downloadUrl = apk?.browserDownloadUrl ?: ""
             )
         }
     }
 
     private data class GithubAsset(
-        val name: String = "",
-        @SerializedName("browser_download_url") val browserDownloadUrl: String = "",
+        val name: String? = "",
+        @SerializedName("browser_download_url") val browserDownloadUrl: String? = "",
         /** 形如 "sha256:abc..."，GitHub 从 2024 年起提供 */
-        val digest: String = "",
+        val digest: String? = "",
         val size: Long = 0L
     )
 
     data class ServerApiResponse(
         @SerializedName("has_update") val hasUpdate: Boolean = false,
-        val version: String = "",
-        @SerializedName("download_url") val downloadUrl: String = "",
-        @SerializedName("release_notes") val releaseNotes: String = "",
-        val sha256: String = "",
+        val version: String? = "",
+        @SerializedName("download_url") val downloadUrl: String? = "",
+        @SerializedName("release_notes") val releaseNotes: String? = "",
+        val sha256: String? = "",
         val size: Long = 0L,
-        @SerializedName("published_at") val publishedAt: String = ""
+        @SerializedName("published_at") val publishedAt: String? = ""
     )
 
     /**
@@ -181,13 +186,13 @@ class UpdateChecker(private val context: Context) {
     )
 
     /**
-     * 检查更新：三条线路并发竞速，最先返回有效结果的采纳，其余立即取消。
+     * 检查更新：三条线路并发，收集窗口内全部有效结果取最高版本。
      *
      * 线路一自有服务器、线路二 GitHub 直连、线路三镜像加速同时发起；
-     * 某条先返回错误/不可解析不算赢，继续等其余线路；三条全失败或
-     * 总超时才报检查失败（[UpdateResult.checkFailed]）。有效结果指能成功
-     * 解析出更新信息——「已是最新」同样是有效结果，先到先采纳。
-     * 冷启动自动检查走同一套逻辑，行为不变：没新版不打扰。
+     * 首个有效结果到达后开 2.5 秒收集窗口等其余线路，窗口内取版本最高者
+     * （自有服务器数据滞后时不会把 GitHub 的真新版判没）。三条全失败或
+     * 总超时才报检查失败（[UpdateResult.checkFailed]）。「已是最新」同样是
+     * 有效结果。冷启动自动检查走同一套逻辑：没新版不打扰。
      */
     suspend fun checkForUpdate(currentVersion: String): UpdateResult = coroutineScope {
         val startedAt = System.nanoTime()
@@ -220,13 +225,29 @@ class UpdateChecker(private val context: Context) {
                 channel.trySend(result)
             }
         }
-        var winner: UpdateResult? = null
+        // 收集窗口取最高版本（审查条目 17）：以前第一个非空结果即 winner，
+        // 自有服务器数据滞后先回「无更新」时，GitHub 线路的真新版被丢弃。
+        // 现在首个有效结果到达后再等一个短窗口收齐其余线路，取版本最高者；
+        // 三条全到/窗口到期/总超时任一触发即定案，不无限等慢线路。
+        val collected = mutableListOf<UpdateResult>()
         try {
-            withTimeoutOrNull(CHECK_TIMEOUT_MS) {
-                var failures = 0
-                while (winner == null && failures < lines.size) {
-                    val result = channel.receive()
-                    if (result != null) winner = result else failures++
+            val deadline = System.nanoTime() + CHECK_TIMEOUT_MS * 1_000_000L
+            var graceDeadline = Long.MAX_VALUE
+            var received = 0
+            while (received < lines.size) {
+                val now = System.nanoTime()
+                val waitMs = (minOf(deadline, graceDeadline) - now) / 1_000_000L
+                if (waitMs <= 0L) break
+                val wrapped = withTimeoutOrNull(waitMs) {
+                    Result.success(channel.receive())
+                } ?: break
+                received++
+                val result = wrapped.getOrNull()
+                if (result != null) {
+                    if (collected.isEmpty()) {
+                        graceDeadline = System.nanoTime() + COLLECT_GRACE_MS * 1_000_000L
+                    }
+                    collected += result
                 }
             }
         } finally {
@@ -237,8 +258,14 @@ class UpdateChecker(private val context: Context) {
             registry.cancelAll()
         }
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+        // 有新版的结果里取版本最高；都没有新版时取版本最高的有效结果（已是最新）
+        val winner = collected.maxWithOrNull { a, b ->
+            val byUpdate = a.hasUpdate.compareTo(b.hasUpdate)
+            if (byUpdate != 0) byUpdate
+            else ReleaseNotes.compareVersions(a.version, b.version)
+        }
         winner?.copy(checkElapsedMs = elapsedMs)
-            ?.also { Log.d(TAG, "Update check adopted: ${it.sourceLine} ${elapsedMs}ms") }
+            ?.also { Log.d(TAG, "Update check adopted: ${it.sourceLine} v${it.version} ${elapsedMs}ms") }
             ?: UpdateResult(hasUpdate = false, checkFailed = true, checkElapsedMs = elapsedMs)
     }
 
@@ -267,7 +294,7 @@ class UpdateChecker(private val context: Context) {
 
                     val json = response.body?.string() ?: return@withContext null
                     // 403 的响应体是个对象而不是数组，fromJson 会抛异常，被下面的 catch 兜住
-                    val releases = gson.fromJson(json, Array<GithubRelease>::class.java)?.toList()
+                    val releases = gson.fromJson(json, Array<GithubRelease?>::class.java)?.filterNotNull()
                         ?: return@withContext null
 
                     val entries = releases.map { it.toEntry() }
@@ -276,9 +303,10 @@ class UpdateChecker(private val context: Context) {
 
                     // 取最新那一版的 apk 资源：下载地址 / SHA256 / 大小都来自它
                     val latestRaw = releases.firstOrNull {
-                        ReleaseNotes.normalizeVersion(it.tagName) == latestVersion
+                        ReleaseNotes.normalizeVersion(it.tagName ?: "") == latestVersion
                     }
-                    val apk = latestRaw?.assets?.firstOrNull { it.name.endsWith(".apk") }
+                    val apk = latestRaw?.assets?.filterNotNull()
+                        ?.firstOrNull { (it.name ?: "").endsWith(".apk") }
 
                     GithubReleaseInfo(
                         latestVersion = latestVersion,
@@ -317,7 +345,7 @@ class UpdateChecker(private val context: Context) {
                     ?: return@withContext CheckOutcome.Unreachable
                 val apiResponse = gson.fromJson(json, ServerApiResponse::class.java)
                     ?: return@withContext CheckOutcome.Unreachable
-                if (apiResponse.version.isBlank()) {
+                if (apiResponse.version.isNullOrBlank()) {
                     return@withContext CheckOutcome.Unreachable
                 }
 
@@ -325,20 +353,20 @@ class UpdateChecker(private val context: Context) {
                 // 服务器若因缓存/回滚返回了更旧的版本号，!="" 会把它当成
                 // 「有新版本」，用户点下去反而装回旧版。
                 val hasNewer = apiResponse.hasUpdate &&
-                    compareVersions(apiResponse.version, currentVersion) > 0
+                    compareVersions(apiResponse.version ?: "", currentVersion) > 0
 
                 CheckOutcome.Valid(
                     UpdateResult(
                         hasUpdate = hasNewer,
-                        version = apiResponse.version,
+                        version = apiResponse.version ?: "",
                         // 不在检查阶段探测下载线路：点「立即更新」时再竞速选线
-                        downloadUrl = apiResponse.downloadUrl,
+                        downloadUrl = apiResponse.downloadUrl ?: "",
                         // 这条路只有最新一版的内容，过一遍 markdown 清理，
                         // 和 GitHub 那条路显示出来的格式保持同一套
-                        releaseNotes = ReleaseNotes.toPlainText(apiResponse.releaseNotes),
-                        sha256 = apiResponse.sha256,
+                        releaseNotes = ReleaseNotes.toPlainText(apiResponse.releaseNotes ?: ""),
+                        sha256 = apiResponse.sha256 ?: "",
                         size = apiResponse.size,
-                        packagedAt = apiResponse.publishedAt.take(10),
+                        packagedAt = (apiResponse.publishedAt ?: "").take(10),
                     )
                 )
             }

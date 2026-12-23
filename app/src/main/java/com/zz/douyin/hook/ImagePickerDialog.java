@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.Gravity;
@@ -72,7 +73,27 @@ final class ImagePickerDialog {
      * 这份多余的内存直接吃掉宿主预算。由 ImmersiveUi.onActivityPaused 统一收掉。
      */
     private static volatile Dialog activeDialog;
-    private static final LruCache<String, Bitmap> CACHE = new LruCache<>(48);
+
+    /**
+     * 缩略图缓存按字节限额（审查条目 47）：此前 LruCache(48) 按条数，
+     * 单张降采样后仍约 0.8MB，48 张峰值数十 MB 吃宿主堆。
+     * 8MB 够一屏多图集来回滑，又不至于把抖音进程顶爆。
+     */
+    private static final int CACHE_MAX_BYTES = 8 * 1024 * 1024;
+    private static final LruCache<String, Bitmap> CACHE =
+            new LruCache<String, Bitmap>(CACHE_MAX_BYTES) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    return value.getByteCount();
+                }
+            };
+
+    /** 在途缩略图 URL 去重：getView 每次勾选重绘都会对未命中格子重复入队。 */
+    private static final Set<String> IN_FLIGHT =
+            Collections.synchronizedSet(new HashSet<>());
+
+    /** 弹窗代次：关闭后递增，在途任务回来发现代次变了就丢弃，不再塞回缓存。 */
+    private static volatile int generation;
 
     private ImagePickerDialog() {
     }
@@ -144,6 +165,8 @@ final class ImagePickerDialog {
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(activity);
         title.setText("选择要下载的图片");
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.END);
         title.setTextSize(17f);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setTextColor(contentColor);
@@ -153,9 +176,13 @@ final class ImagePickerDialog {
         toggleAll.setTextSize(13.5f);
         toggleAll.setTextColor(contentColor);
         toggleAll.setBackground(GlassStyle.capsule(density, palette.chip, palette.chipStroke, 999));
-        toggleAll.setMinHeight(px(density, 36));
+        // 44dp（布局审查 L5）：全选挪标题行后曾降到 36dp，低于自家触控标准；
+        // 网格高度预留同步 250->258dp（见下 gridHeight）
+        toggleAll.setMinHeight(px(density, 44));
+        toggleAll.setMaxLines(1);
+        toggleAll.setEllipsize(TextUtils.TruncateAt.END);
         toggleAll.setGravity(Gravity.CENTER);
-        toggleAll.setPadding(px(density, 14), px(density, 6), px(density, 14), px(density, 6));
+        toggleAll.setPadding(px(density, 14), px(density, 8), px(density, 14), px(density, 8));
         header.addView(toggleAll);
         root.addView(header);
 
@@ -181,7 +208,7 @@ final class ImagePickerDialog {
         // 封顶后网格自己滚动，至少露 80dp
         int gridHeight = Math.min(
                 visibleRows * cellSize + Math.max(0, visibleRows - 1) * px(density, 6),
-                Math.max(px(density, 80), screenHeight - px(density, 250)));
+                Math.max(px(density, 80), screenHeight - px(density, 258)));
         grid.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, gridHeight));
 
@@ -320,7 +347,10 @@ final class ImagePickerDialog {
         });
 
         dialog.setOnDismissListener(d -> {
-            // 关掉时清掉这一批缩略图，别把宿主的堆占着
+            // 关掉时清掉这一批缩略图，别把宿主的堆占着；在途任务靠代次丢弃，
+            // 不会 evictAll 之后又把结果塞回来（审查条目 47）
+            generation++;
+            IN_FLIGHT.clear();
             CACHE.evictAll();
             // 只注销自己：万一期间又开了一个新 Dialog，别把新的引用清掉
             if (activeDialog == dialog) {
@@ -465,7 +495,8 @@ final class ImagePickerDialog {
                 cell.addView(border);
 
                 TextView badge = new TextView(activity);
-                badge.setTextSize(9.5f);
+                // 10.5sp 下限（布局审查 L5）：注入侧角标与主 UI 条目 33 同步
+                badge.setTextSize(10.5f);
                 badge.setTextColor(Color.WHITE);
                 badge.setGravity(Gravity.CENTER);
                 badge.setPadding(px(density, 6), px(density, 2), px(density, 6), px(density, 2));
@@ -494,7 +525,7 @@ final class ImagePickerDialog {
                 cell.addView(check, checkParams);
 
                 TextView live = new TextView(activity);
-                live.setTextSize(8.5f);
+                live.setTextSize(10.5f);
                 live.setTextColor(Color.WHITE);
                 live.setGravity(Gravity.CENTER);
                 live.setPadding(px(density, 6), px(density, 2), px(density, 6), px(density, 2));
@@ -569,28 +600,40 @@ final class ImagePickerDialog {
          * 而且单遍解码，不像上一版先 probe 一次再真解一次、白跑一趟网络。
          */
         private void loadThumb(FeedContentTracker.ImageUrl image, ImageView target) {
+            final String key = image.primary();
+            if (!IN_FLIGHT.add(key)) {
+                return; // 同 URL 已在下载，重复入队只会抢线程池
+            }
+            final int gen = generation;
             POOL.execute(() -> {
-                Bitmap bitmap = null;
-                for (String candidate : image.urls) {
-                    bitmap = decode(candidate);
-                    if (bitmap != null) {
-                        break;
+                try {
+                    Bitmap bitmap = null;
+                    for (String candidate : image.urls) {
+                        bitmap = decode(candidate);
+                        if (bitmap != null) {
+                            break;
+                        }
                     }
-                }
-                if (bitmap == null) {
-                    Log.w(TAG, "缩略图全部镜像都失败，格子留灰底 urls=" + image.urls.size());
-                    return;
-                }
-                final Bitmap loaded = bitmap;
-                CACHE.put(image.primary(), loaded);
-                activity.runOnUiThread(() -> {
+                    if (bitmap == null) {
+                        Log.w(TAG, "缩略图全部镜像都失败，格子留灰底 urls=" + image.urls.size());
+                        return;
+                    }
+                    if (gen != generation) {
+                        return; // 弹窗已关闭，结果丢弃，不塞回已清空的缓存
+                    }
+                    final Bitmap loaded = bitmap;
+                    CACHE.put(key, loaded);
+                    activity.runOnUiThread(() -> {
                     // 只在这个 ImageView 还挂着同一张图时才贴，否则复用时会把
                     // A 图的缩略图贴到 B 格上
-                    if (image.primary().equals(target.getTag())) {
-                        target.setBackgroundColor(0);
-                        target.setImageBitmap(loaded);
-                    }
-                });
+                        if (key.equals(target.getTag())) {
+                            target.setBackgroundColor(0);
+                            target.setImageBitmap(loaded);
+                        }
+                    });
+                } finally {
+                    IN_FLIGHT.remove(key);
+                }
             });
         }
 

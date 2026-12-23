@@ -15,10 +15,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -234,7 +239,7 @@ fun ImageSelectionSheet(
             dismissOnClickOutside = true,
         ),
     ) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxSize()
                 // 遮罩和面板一起淡入淡出（§12）：alpha 挂在最外层、draw 阶段读值，
@@ -249,10 +254,15 @@ fun ImageSelectionSheet(
         ) {
             Column(
                 Modifier
+                    // Dialog 不继承主界面 maxWidth（布局审查 L11）：折叠屏/平板
+                    // 面板限宽 640dp 居中，格子不再巨大；挖孔侧靠 displayCutoutPadding
+                    .widthIn(max = 640.dp)
                     .fillMaxWidth()
-                    // 高度按张数收：3 张图固定占 88% 屏高大半屏是空的
+                    // 高度按张数收：3 张图固定占 88% 屏高大半屏是空的。
+                    // 横屏/矮屏（布局审查 L13）：55% 只剩一截网格，比例下限抬到 92%
                     .fillMaxHeight(
-                        when {
+                        if (maxHeight < 480.dp) 0.92f
+                        else when {
                             total <= 6 -> 0.55f
                             total <= 12 -> 0.75f
                             else -> 0.88f
@@ -281,6 +291,7 @@ fun ImageSelectionSheet(
                     // 纯吞噬区同样不缩放（pressedScale = 1f）。
                     .pressable(onClick = {}, pressedScale = 1f)
                     .navigationBarsPadding()
+                    .displayCutoutPadding()
                     .padding(horizontal = BgSpace.gutter),
             ) {
                 // 顶部的拖拽条：真实的下拉把手（手势挂在它和标题区上）
@@ -390,12 +401,13 @@ fun ImageSelectionSheet(
                     Box(
                         Modifier
                             .weight(1f)
-                            .height(46.dp)
+                            .heightIn(min = 46.dp)
                             // pressable 放在 clip/background 之前：按压缩放把底色一起带上，
                             // 否则只有文字缩、色块不缩，看着像坏了
                             .pressable(onClick = { dismissAnimated() })
                             .clip(RoundedCornerShape(BgRadius.r2))
-                            .background(c.raise),
+                            .background(c.raise)
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -407,7 +419,7 @@ fun ImageSelectionSheet(
                     Box(
                         Modifier
                             .weight(1.6f)
-                            .height(46.dp)
+                            .heightIn(min = 46.dp)
                             .pressable(
                                 onClick = {
                                     if (selected.isNotEmpty()) {
@@ -421,7 +433,8 @@ fun ImageSelectionSheet(
                                 enabled = selected.isNotEmpty(),
                             )
                             .clip(RoundedCornerShape(BgRadius.r2))
-                            .background(if (selected.isEmpty()) c.raise else c.accent),
+                            .background(if (selected.isEmpty()) c.raise else c.accent)
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -486,9 +499,12 @@ private fun SelectionCell(
             Modifier
                 .padding(4.dp)
                 .align(Alignment.TopStart)
-                .size(16.dp)
+                // sizeIn(min)+padding（布局审查 L9）：三位数/大字体序号不再裁字，
+                // 与图集卡内 wrap-content 角标口径一致
+                .sizeIn(minWidth = 16.dp, minHeight = 16.dp)
                 .clip(RoundedCornerShape(4.dp))
-                .background(Color.Black.copy(alpha = 0.45f)),
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 4.dp, vertical = 1.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -520,14 +536,14 @@ private fun SelectionCell(
         BgCheckBox(
             checked = isSelected,
             overlay = true,
+            // 40dp（布局审查 L16）：格子小的时候 44dp 热区占近半宽易误触；
+            // 视觉框仍 17dp。外层 size 与内部 touchSize 必须一致，否则外层钳住热区。
+            touchSize = 40.dp,
             onToggle = onToggle,
             modifier = Modifier
                 .padding(4.dp)
                 .align(Alignment.TopEnd)
-                // 20dp：BgCheckBox 内部自带 44dp 热区，但外层 size(20) 排在前面，
-                // 把热区直接钳到 20dp —— 缩略图上的勾选框因此极难点中。
-                // 视觉上框还是 17dp，热区恢复 44dp。
-                .size(44.dp),
+                .size(40.dp),
         )
     }
 }
