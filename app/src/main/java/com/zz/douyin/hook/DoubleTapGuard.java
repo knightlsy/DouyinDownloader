@@ -70,18 +70,33 @@ final class DoubleTapGuard {
                 });
     }
 
-    private static synchronized void hookListener(DouyinModule module, Class<?> type)
-            throws NoSuchMethodException {
+    private static synchronized void hookListener(DouyinModule module, Class<?> type) {
         for (String name : new String[]{"onDoubleTap", "onDoubleTapEvent"}) {
-            Method method = type.getMethod(name, MotionEvent.class);
+            Method method;
+            try {
+                /*
+                 * 只认监听器类自己声明的方法（条目 5）：原来 getMethod
+                 * 在未覆写时拿到父类/接口方法，hook 面放大到所有共用
+                 * 该父类的监听器（图片缩放、直播等全进程双击被吞）。
+                 * 实现在父类里的监听器宁可漏掉这一条平台通路 —— Feed
+                 * 主通路是 installFeedInterceptor，不依赖这里。
+                 */
+                method = type.getDeclaredMethod(name, MotionEvent.class);
+            } catch (NoSuchMethodException notDeclaredHere) {
+                continue;
+            }
+            if (method.getDeclaringClass() != type
+                    || method.getReturnType() != boolean.class) {
+                continue;
+            }
             if (HOOKED.contains(method)) continue;
             module.hook(method)
                     .setId("douyin-block-" + method.toGenericString())
                     .setExceptionMode(DouyinModule.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         // DPlayer can dispatch from a parent before LongPressLayout.
-                        // The module is installed only inside Douyin, so include these
-                        // native video/zoom callbacks regardless of the current child.
+                        // shouldBlock/shouldOpen 内部已限定 Feed 占屏（条目 5），
+                        // 非 Feed 场景（图片缩放/直播/个人页）双击放行宿主。
                         if (ImmersiveUi.shouldOpenCommentsOnDoubleTap()) {
                             if (name.equals("onDoubleTap")) {
                                 ImmersiveUi.onDoubleTapForComments();

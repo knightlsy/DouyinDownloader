@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  备份排除规则（审查条目 18，API 30 及以下 fullBackupContent）。
+
+  续火花快照/流水、模块下载历史、日志、自定义背景图、Room 历史库
+  不随系统云备份/换机迁移：恢复后会出现与新机状态对不上的幽灵数据
+  （会话快照是旧的、历史指向不存在的文件）。设置类偏好照常备份。
+-->
+<full-backup-content>
+    <exclude domain="file" path="spark/" />
+    <exclude domain="file" path="shared/" />
+    <exclude domain="file" path="logs/" />
+    <exclude domain="file" path="backdrop/" />
+    <exclude domain="database" path="douyin_downloader_db" />
+    <exclude domain="database" path="douyin_downloader_db-journal" />
+    <exclude domain="database" path="douyin_downloader_db-wal" />
+    <exclude domain="database" path="douyin_downloader_db-shm" />
+    <exclude domain="sharedpref" path="log_store_prefs.xml" />
+    <exclude domain="sharedpref" path="daily_update.xml" />
+    <exclude domain="sharedpref" path="force_update_guard.xml" />
+</full-backup-content>

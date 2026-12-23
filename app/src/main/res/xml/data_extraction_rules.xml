@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  数据提取规则（审查条目 18，API 31+ dataExtractionRules）。
+  排除清单与 backup_rules.xml 一致：云备份和换机迁移都不带
+  续火花快照/流水、模块历史、日志、背景图与 Room 历史库。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="spark/" />
+        <exclude domain="file" path="shared/" />
+        <exclude domain="file" path="logs/" />
+        <exclude domain="file" path="backdrop/" />
+        <exclude domain="database" path="douyin_downloader_db" />
+        <exclude domain="database" path="douyin_downloader_db-journal" />
+        <exclude domain="database" path="douyin_downloader_db-wal" />
+        <exclude domain="database" path="douyin_downloader_db-shm" />
+        <exclude domain="sharedpref" path="log_store_prefs.xml" />
+        <exclude domain="sharedpref" path="daily_update.xml" />
+        <exclude domain="sharedpref" path="force_update_guard.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="spark/" />
+        <exclude domain="file" path="shared/" />
+        <exclude domain="file" path="logs/" />
+        <exclude domain="file" path="backdrop/" />
+        <exclude domain="database" path="douyin_downloader_db" />
+        <exclude domain="database" path="douyin_downloader_db-journal" />
+        <exclude domain="database" path="douyin_downloader_db-wal" />
+        <exclude domain="database" path="douyin_downloader_db-shm" />
+        <exclude domain="sharedpref" path="log_store_prefs.xml" />
+        <exclude domain="sharedpref" path="daily_update.xml" />
+        <exclude domain="sharedpref" path="force_update_guard.xml" />
+    </device-transfer>
+</data-extraction-rules>

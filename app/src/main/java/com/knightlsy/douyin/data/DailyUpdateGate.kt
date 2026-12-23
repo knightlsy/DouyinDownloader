@@ -27,6 +27,7 @@ object DailyUpdateGate {
 
     private const val PREFS = "daily_update"
     private const val KEY_LAST_DAY = "last_check_day"
+    private const val KEY_CACHED = "cached_result"
 
     /** 同一天内即使并发触发也只查一次（比如用户连点解析）。 */
     @Volatile
@@ -68,6 +69,42 @@ object DailyUpdateGate {
     /** 记「今天查过了」。无论查到什么、查没查成功，都算查过，避免一天内反复请求。 */
     fun markChecked(context: Context) {
         prefs(context).edit().putString(KEY_LAST_DAY, today()).apply()
+    }
+
+    /**
+     * 缓存最近一次检查结果（JSON）。每日闸门生效时，同日冷启动直接用缓存：
+     * 已是最新/已延后就不打扰；已知有未延后的新版本则照常弹窗——
+     * 闸门省的是三线竞速的流量，不能把强制更新一起省掉。
+     */
+    fun cacheResult(context: Context, result: UpdateResult) {
+        val json = org.json.JSONObject()
+            .put("hasUpdate", result.hasUpdate)
+            .put("version", result.version)
+            .put("downloadUrl", result.downloadUrl)
+            .put("releaseNotes", result.releaseNotes)
+            .put("notesVersionCount", result.notesVersionCount)
+            .put("sha256", result.sha256)
+            .put("size", result.size)
+            .put("packagedAt", result.packagedAt)
+        prefs(context).edit().putString(KEY_CACHED, json.toString()).apply()
+    }
+
+    fun cachedResult(context: Context): UpdateResult? {
+        val raw = prefs(context).getString(KEY_CACHED, null) ?: return null
+        return runCatching {
+            val json = org.json.JSONObject(raw)
+            UpdateResult(
+                hasUpdate = json.optBoolean("hasUpdate"),
+                version = json.optString("version"),
+                downloadUrl = json.optString("downloadUrl"),
+                releaseNotes = json.optString("releaseNotes"),
+                notesVersionCount = json.optInt("notesVersionCount", 1),
+                sha256 = json.optString("sha256"),
+                size = json.optLong("size"),
+                packagedAt = json.optString("packagedAt"),
+                sourceLine = "今日已检查",
+            )
+        }.getOrNull()
     }
 
     /** 有新版本：推给 ForceUpdateFlow 弹窗。 */

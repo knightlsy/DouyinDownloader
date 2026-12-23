@@ -5,7 +5,6 @@
 # Keep data models
 -keepattributes Signature
 -keepattributes *Annotation*
--keep class com.douyin.downloader.data.** { *; }
 -keep class com.knightlsy.douyin.data.** { *; }
 
 # OkHttp
@@ -30,9 +29,7 @@
 -keep class * implements com.google.gson.JsonSerializer
 -keep class * implements com.google.gson.JsonDeserializer
 
-# Retrofit
--dontwarn retrofit2.**
--keep class retrofit2.** { *; }
+# Retrofit 未引入（审查条目 41）：原 retrofit2 keep 规则已删
 -keepattributes Exceptions
 
 # Coroutines
@@ -55,7 +52,6 @@
 -keep interface androidx.** { *; }
 
 # Keep Application
--keep class com.douyin.downloader.** { *; }
 -keep class com.knightlsy.douyin.** { *; }
 
 # General

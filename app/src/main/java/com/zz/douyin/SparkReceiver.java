@@ -79,17 +79,9 @@ public final class SparkReceiver extends BroadcastReceiver {
             return;
         }
         final long at = intent.getLongExtra(SparkEvents.EXTRA_AT, 0L);
-        if (at > 0L) {
-            // 旧包后到直接丢弃：覆盖写快照最怕旧状态盖掉新状态
-            if (isSnapshot && at < lastSnapshotAt) {
-                Log.w(TAG, "丢弃过期的会话快照 at=" + at);
-                return;
-            }
-            if (isResult && at < lastResultAt) {
-                Log.w(TAG, "丢弃过期的执行结果 at=" + at);
-                return;
-            }
-        }
+        // 乱序判定不在这里做（审查条目 20）：lastSnapshotAt 要等 writer 写完才更新，
+        // 新包先入队、旧包后到时这里看到的还是旧时间戳，旧包能通过检查并排在
+        // 新包后面落盘把新快照盖掉。判定移进 writer 线程串行执行，见下方。
 
         final PendingResult pending = goAsync();
         final Context appContext = context.getApplicationContext();
@@ -97,6 +89,12 @@ public final class SparkReceiver extends BroadcastReceiver {
             WRITER.execute(() -> {
                 try {
                     if (isSnapshot) {
+                        // writer 单线程串行：这里的判定与落盘是原子的，
+                        // 排在新包后面的旧包到这里必然被时间戳拦下。
+                        if (at > 0L && at < lastSnapshotAt) {
+                            Log.w(TAG, "丢弃过期的会话快照 at=" + at);
+                            return;
+                        }
                         if (SparkStore.writeSnapshot(appContext, json)) {
                             if (at > lastSnapshotAt) {
                                 lastSnapshotAt = at;
@@ -104,6 +102,10 @@ public final class SparkReceiver extends BroadcastReceiver {
                             Log.i(TAG, "收到会话快照");
                         }
                     } else {
+                        if (at > 0L && at < lastResultAt) {
+                            Log.w(TAG, "丢弃过期的执行结果 at=" + at);
+                            return;
+                        }
                         if (at > lastResultAt) {
                             lastResultAt = at;
                         }

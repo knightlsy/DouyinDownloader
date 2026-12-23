@@ -5,6 +5,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import coil.decode.VideoFrameDecoder
 import com.knightlsy.douyin.data.LogStore
 import com.zz.douyin.XposedServiceBridge
 
@@ -15,6 +16,8 @@ class App : Application(), ImageLoaderFactory {
         // 绑定 LSPosed 服务。设置页里那些开关必须通过它写远程偏好，
         // 直接写 SharedPreferences 是另一套存储，hook 侧读不到。
         XposedServiceBridge.attach(this)
+        // 补发积压的模块下载上报（outbox，审查条目 39）
+        com.knightlsy.douyin.data.ModuleReporter.flush(this)
     }
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
@@ -29,6 +32,8 @@ class App : Application(), ImageLoaderFactory {
                     .maxSizePercent(0.02)
                     .build()
             }
+            // coil-video 已引入但此前没注册解码器：历史封面回退到视频文件时抽不了帧
+            .components { add(VideoFrameDecoder.Factory()) }
             .crossfade(true)
             .build()
     }

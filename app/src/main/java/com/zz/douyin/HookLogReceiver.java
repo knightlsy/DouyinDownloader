@@ -56,6 +56,12 @@ public final class HookLogReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (intent != null && HookHealth.ACTION.equals(intent.getAction())) {
+            if (isTrustedSender(context, intent)) {
+                HookHealth.store(context, intent.getStringExtra(HookHealth.EXTRA_JSON));
+            }
+            return;
+        }
         if (intent == null || !HookLog.ACTION.equals(intent.getAction())) {
             return;
         }

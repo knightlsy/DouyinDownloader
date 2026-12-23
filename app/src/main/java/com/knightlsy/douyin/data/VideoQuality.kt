@@ -68,19 +68,4 @@ object VideoQuality {
         return LADDER.map { rewrite(url, it) }.distinct()
     }
 
-    /**
-     * 由 bit_rate 数组（App 私有接口 / 未来接口变化时可能出现）生成候选。
-     *
-     * 若接口真的给出了多档位，优先用它的地址（带真实宽高，最准），
-     * 并把它排在最前面。
-     */
-    fun candidatesFromBitRates(
-        bitRates: List<Pair<String, Pair<Int, Int>>>,  // url to (width, height)
-    ): List<String> {
-        val sorted = bitRates
-            .filter { it.first.isNotEmpty() }
-            .sortedByDescending { it.second.first * it.second.second }
-            .map { it.first }
-        return sorted.distinct()
-    }
 }

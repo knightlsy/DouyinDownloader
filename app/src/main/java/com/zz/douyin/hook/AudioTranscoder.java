@@ -11,10 +11,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
-final class AudioTranscoder {
+/** public：App 内「下载音频」与 hook 评论语音共用同一条转码链（审查 23）。 */
+public final class AudioTranscoder {
     private AudioTranscoder() {}
 
-    static void toMp3(File input, File output) throws IOException {
+    public static void toMp3(File input, File output) throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec codec = null;
         Mp3Encoder encoder = null;
