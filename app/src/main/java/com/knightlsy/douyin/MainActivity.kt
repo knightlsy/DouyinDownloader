@@ -59,6 +59,15 @@ class MainActivity : ComponentActivity() {
      */
     private val wallpaperTick = mutableIntStateOf(0)
 
+    // 权限 launcher 必须在 STARTED 之前注册，所以放字段初始化；
+    // 第一次下载时（已 RESUMED）再 registerForActivityResult 会抛异常。
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val legacyStoragePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) mainViewModel.onLegacyStoragePermissionDenied()
+        }
+
     override fun onResume() {
         super.onResume()
         // 每次回到前台都看一眼剪贴板。autoPasteFromClipboard 内部只在
@@ -85,14 +94,26 @@ class MainActivity : ComponentActivity() {
      * 提取与解析复用 ViewModel 的剪贴板同款逻辑（extractUrl + parseAndPreview）。
      */
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: return
+        // 三个入口同一条处理链（审查条目 21）：
+        //  SEND         分享到本应用，文本在 EXTRA_TEXT
+        //  VIEW         点开 v.douyin.com 等链接，链接在 data
+        //  PROCESS_TEXT 长按选中文本「用下载器解析」，文本在 EXTRA_PROCESS_TEXT
+        // launchMode=singleTop：App 已打开时走 onNewIntent，不再叠新 Activity。
+        val text = when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_PROCESS_TEXT ->
+                intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            else -> null
+        }?.takeIf { it.isNotBlank() } ?: return
         mainViewModel.onSharedText(text)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestNotificationPermission()
+        // 通知权限不在冷启动申请（审查条目 18）：新用户还没看到价值先被要权限，
+        // 拒绝后完成通知永久静默。改到第一次下载时由 MainScreen 触发
+        // requestNotificationPermissionIfNeeded，并先说明用途。
         requestLegacyStoragePermission()
         // 只在冷启动处理分享：重建（savedInstanceState != null）时 intent 还是
         // 旧的那条，重复处理会把用户正在看的解析结果冲掉再解析一遍。
@@ -181,12 +202,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
+    /**
+     * 第一次下载时申请通知权限（只申请一次）。
+     *
+     * 用途先说清再弹系统框：下载进度和完成提醒走通知。拒绝后不再反复弹，
+     * 下载本身不受影响（任务卡仍有进度），只是没有通知栏提醒。
+     */
+    fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        ) return
+        val settings = com.knightlsy.douyin.data.DownloadSettings(this)
+        if (settings.notificationAsked()) return
+        settings.setNotificationAsked()
+        android.widget.Toast.makeText(
+            this,
+            "下载进度和完成提醒需要通知权限",
+            android.widget.Toast.LENGTH_SHORT,
+        ).show()
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     /**
@@ -199,9 +235,7 @@ class MainActivity : ComponentActivity() {
     private fun requestLegacyStoragePermission() {
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-                    if (!granted) mainViewModel.onLegacyStoragePermissionDenied()
-                }.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
     }

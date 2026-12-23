@@ -52,15 +52,20 @@ class DownloadKeepAliveService : Service() {
                 } else {
                     context.startService(intent)
                 }
+            }.onFailure {
+                // 启动失败不是致命问题：最坏退化成「和以前一样没有保活」，
+                // 不能因为保活失败把下载本身拦下来。但必须进日志（审查 42：
+                // 旧版 runCatching 全吞，个别 ROM 保活失效无从排查）。
+                LogStore.w("dl", "保活服务启动失败，切后台可能被回收: ${it.message}")
             }
-            // 启动失败不是致命问题：最坏退化成「和以前一样没有保活」，
-            // 不能因为保活失败把下载本身拦下来。
         }
 
         /** 没有活跃任务时撤掉保活。 */
         fun stop(context: Context) {
             runCatching {
                 context.stopService(Intent(context, DownloadKeepAliveService::class.java))
+            }.onFailure {
+                LogStore.w("dl", "保活服务停止失败: ${it.message}")
             }
         }
     }
@@ -79,6 +84,11 @@ class DownloadKeepAliveService : Service() {
             } else {
                 startForeground(FOREGROUND_NOTIFICATION_ID, buildNotification())
             }
+        }.onFailure {
+            // startForeground 失败还赖着不走会被系统以超时杀进程（审查 42）：
+            // 记日志并立即自停，下载本身继续（只是没保活）。
+            LogStore.e("dl", "保活 startForeground 失败，服务自停: ${it.message}")
+            stopSelf()
         }
     }
 

@@ -164,10 +164,9 @@ dependencies {
     implementation("dev.chrisbanes.haze:haze:1.5.3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.navigation:navigation-compose:2.7.5")
+    implementation("androidx.compose.material:material-icons-core") // 只用 Close/Delete/Refresh/PlayArrow 四个图标，extended 全量图标包没必要
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.6.2")
     
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -178,7 +177,7 @@ dependencies {
 
     // media3 1.11.1 + Compose material3 播放器（Player / PlayerDefaults / MiniController）
     implementation("androidx.media3:media3-exoplayer:1.11.1")
-    implementation("androidx.media3:media3-ui:1.11.1")
+    // media3-ui 无直接引用（播放器走 ui-compose-material3），传递依赖足够
     implementation("androidx.media3:media3-ui-compose:1.11.1")
     implementation("androidx.media3:media3-ui-compose-material3:1.11.1")
 

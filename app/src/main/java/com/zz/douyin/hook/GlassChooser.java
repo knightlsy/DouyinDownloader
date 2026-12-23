@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -82,7 +83,7 @@ final class GlassChooser {
                     GlassStyle.dp(density, CONTENT_PADDING_DP),
                     GlassStyle.dp(density, 20),
                     GlassStyle.dp(density, CONTENT_PADDING_DP),
-                    GlassStyle.dp(density, CONTENT_PADDING_DP)
+                    GlassStyle.dp(density, 10)
             );
             card.setOnClickListener(v -> { });
 
@@ -117,6 +118,7 @@ final class GlassChooser {
                 row.setTextColor(primary ? palette.accentInk : palette.item);
                 row.setGravity(Gravity.CENTER);
                 row.setMaxLines(2);
+                row.setEllipsize(TextUtils.TruncateAt.END);
                 row.setMinHeight(GlassStyle.dp(density, ROW_MIN_HEIGHT_DP));
                 row.setPadding(GlassStyle.dp(density, 16), 0, GlassStyle.dp(density, 16), 0);
                 row.setBackground(primary
@@ -161,30 +163,44 @@ final class GlassChooser {
                 handled[0] = true;
                 exitThen(shown, columnRef[0], null);
             });
-            LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            cancelParams.topMargin = GlassStyle.dp(density, 10);
-            card.addView(cancel, cancelParams);
-
-            // 横屏/大字体时选项多会超高：卡片外套限高 ScrollView，超了内部滚，
-            // 不把取消按钮顶出屏幕。玻璃背景挂在 ScrollView 上随卡片一起。
+            // 取消移出滚动区固定卡片底部（布局审查 L17）：横屏/大字体时选项多，
+            // 取消曾沉到滚动区下方且无滚动提示，看不出可滚也找不到出口。
+            // 结构：outer(玻璃底) = ScrollView(标题+选项) + 取消胶囊。
             ScrollView scroll = new ScrollView(activity) {
                 @Override
                 protected void onMeasure(int widthSpec, int heightSpec) {
-                    int cap = Math.max(GlassStyle.dp(density, 200),
-                            screenHeight - GlassStyle.dp(density, 96));
+                    // 预留取消胶囊(50+10) + 卡片上下边距，滚动区封顶不顶出取消
+                    int cap = Math.max(GlassStyle.dp(density, 160),
+                            screenHeight - GlassStyle.dp(density, 180));
                     super.onMeasure(widthSpec,
                             MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST));
                 }
             };
-            scroll.setBackground(GlassStyle.panelBackground(palette, density, GlassStyle.RADIUS_DP));
             scroll.setVerticalScrollBarEnabled(false);
+            // 渐隐边缘提示可滚（滚动条关着时唯一的滚动暗示）
+            scroll.setVerticalFadingEdgeEnabled(true);
+            scroll.setFadingEdgeLength(GlassStyle.dp(density, 24));
             scroll.addView(card, new ScrollView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
-            FrameLayout column = GlassStyle.shadowed(activity, scroll, density, GlassStyle.RADIUS_DP);
+
+            LinearLayout outerCard = new LinearLayout(activity);
+            outerCard.setOrientation(LinearLayout.VERTICAL);
+            outerCard.setBackground(GlassStyle.panelBackground(palette, density, GlassStyle.RADIUS_DP));
+            outerCard.setOnClickListener(v -> { });
+            outerCard.addView(scroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            cancelParams.setMargins(
+                    GlassStyle.dp(density, CONTENT_PADDING_DP), 0,
+                    GlassStyle.dp(density, CONTENT_PADDING_DP),
+                    GlassStyle.dp(density, CONTENT_PADDING_DP));
+            outerCard.addView(cancel, cancelParams);
+            FrameLayout column = GlassStyle.shadowed(activity, outerCard, density, GlassStyle.RADIUS_DP);
             columnRef[0] = column;
             FrameLayout.LayoutParams columnParams = new FrameLayout.LayoutParams(
                     panelWidth + shadowMargin * 2,

@@ -118,7 +118,11 @@ public final class SharedHistoryStore {
             boolean removed = false;
             for (String line : all) {
                 String id = parseId(line);
-                if (id != null && ids.contains(id)) {
+                // App 侧对旧记录推断 kind 时给内存 id 加了 #kind 后缀保证唯一，
+                // 落盘的原 id 没有后缀：匹配时把后缀剥掉再比。
+                boolean hit = id != null && (ids.contains(id)
+                        || ids.stream().anyMatch(want -> want.startsWith(id + "#")));
+                if (hit) {
                     removed = true;
                 } else {
                     kept.add(line);

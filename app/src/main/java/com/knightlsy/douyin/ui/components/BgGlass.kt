@@ -22,7 +22,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.remember
 import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -129,26 +128,6 @@ fun BgGlassCard(
     }
 }
 
-/** 玻璃容器。不带 padding，给需要自己控制布局的场景。 */
-@Composable
-fun BgGlassBox(
-    modifier: Modifier = Modifier,
-    radius: Dp = BgRadius.r3,
-    tier: BgGlassTier = BgGlassTier.INTERACTIVE,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    val c = LocalBgColors.current
-    val shape = RoundedCornerShape(radius)
-    Box(
-        modifier
-            .clip(shape)
-            .background(glassTintFor(tier))
-            .border(1.dp, c.glassEdge, shape)
-            .bgTopHighlight(c.glassTop)
-    ) {
-        content()
-    }
-}
 
 /**
  * 直接给任意 modifier 加玻璃底。用于不方便套 BgGlassCard 的地方
@@ -240,8 +219,6 @@ fun BgBackdrop(
    */
 
 /** 全局共享的 Haze 源。源头在 AppNavigation 建一次，各层玻璃共用。 */
-val LocalBgHaze = staticCompositionLocalOf<HazeState?> { null }
-
 @Composable
 fun rememberBgHaze(): HazeState = remember { HazeState() }
 
