@@ -1,9 +1,11 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -48,12 +50,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -187,7 +187,7 @@ fun HistoryScreen(
 
     LaunchedEffect(vmMessage) {
         vmMessage?.let {
-            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            AppToast.show(it)
             viewModel.clearMessage()
         }
     }
@@ -589,8 +589,7 @@ fun HistoryScreen(
                                 onConfirmDeleteChange = { detailConfirmDelete = it },
                                 onCopyLink = {
                                     copyToClipboard(context, shown.originalUrl)
-                                    Toast.makeText(context, "链接已复制", Toast.LENGTH_SHORT)
-                                        .show()
+                                    AppToast.show("链接已复制")
                                     detailItem = null
                                 },
                                 onResave = {
@@ -608,11 +607,7 @@ fun HistoryScreen(
                                             }
                                             if (existing.isEmpty()) {
                                                 missingIds = missingIds + shown.id
-                                                Toast.makeText(
-                                                    context,
-                                                    "本地文件已不存在",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
+                                                AppToast.show("本地文件已不存在")
                                             } else {
                                                 detailItem = null
                                                 viewingItem =
@@ -639,47 +634,23 @@ fun HistoryScreen(
     /* ── 清空确认（含同时删文件选项，默认不勾）── */
     if (showClearDialog) {
         var clearDeleteFiles by remember(showClearDialog) { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { showClearDialog = false },
-            containerColor = scheme.surface,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    "清空历史",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = scheme.onSurface,
+        BgConfirmSheet(
+            title = "清空历史",
+            message = "共 ${totalCount ?: items.size} 条，清空后不可恢复。" +
+                if (clearDeleteFiles) "本地文件会同时删除。"
+                else "已下载的文件不会被删除。",
+            confirmText = "清空",
+            danger = true,
+            onConfirm = {
+                viewModel.clearAll(clearDeleteFiles)
+                showClearDialog = false
+            },
+            onDismiss = { showClearDialog = false },
+            extra = {
+                DeleteFilesOption(
+                    checked = clearDeleteFiles,
+                    onToggle = { clearDeleteFiles = !clearDeleteFiles },
                 )
-            },
-            text = {
-                Column {
-                    Text(
-                        text = "共 ${totalCount ?: items.size} 条，清空后不可恢复。" +
-                            if (clearDeleteFiles) "本地文件会同时删除。"
-                            else "已下载的文件不会被删除。",
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = scheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    DeleteFilesOption(
-                        checked = clearDeleteFiles,
-                        onToggle = { clearDeleteFiles = !clearDeleteFiles },
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.clearAll(clearDeleteFiles)
-                    showClearDialog = false
-                }) {
-                    Text("清空", color = c.danger, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearDialog = false }) {
-                    Text("取消", color = scheme.onSurfaceVariant)
-                }
             },
         )
     }
@@ -687,52 +658,28 @@ fun HistoryScreen(
     /* ── 删除选中确认 ── */
     if (showDeleteDialog) {
         var deleteFiles by remember(showDeleteDialog) { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
-            containerColor = scheme.surface,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    "删除 ${selectedIds.size} 条记录",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = scheme.onSurface,
+        BgConfirmSheet(
+            title = "删除 ${selectedIds.size} 条记录",
+            message = buildString {
+                if (allSelected) append("当前过滤下的全部记录。")
+                append("删除后不可恢复。")
+                append(
+                    if (deleteFiles) "本地文件会同时删除。"
+                    else "已下载的文件不会被删除。"
                 )
             },
-            text = {
-                Column {
-                    Text(
-                        text = buildString {
-                            if (allSelected) append("当前过滤下的全部记录。")
-                            append("删除后不可恢复。")
-                            append(
-                                if (deleteFiles) "本地文件会同时删除。"
-                                else "已下载的文件不会被删除。"
-                            )
-                        },
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = scheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    DeleteFilesOption(
-                        checked = deleteFiles,
-                        onToggle = { deleteFiles = !deleteFiles },
-                    )
-                }
+            confirmText = "删除",
+            danger = true,
+            onConfirm = {
+                viewModel.deleteSelected(deleteFiles)
+                showDeleteDialog = false
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.deleteSelected(deleteFiles)
-                    showDeleteDialog = false
-                }) {
-                    Text("删除", color = c.danger, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteDialog = false }) {
-                    Text("取消", color = scheme.onSurfaceVariant)
-                }
+            onDismiss = { showDeleteDialog = false },
+            extra = {
+                DeleteFilesOption(
+                    checked = deleteFiles,
+                    onToggle = { deleteFiles = !deleteFiles },
+                )
             },
         )
     }

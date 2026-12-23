@@ -1,7 +1,8 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -201,7 +202,7 @@ fun SparkScreen() {
         val now = System.currentTimeMillis()
         if (now - lastPersistFailToastAt > 3000L) {
             lastPersistFailToastAt = now
-            Toast.makeText(context, "保存失败，已恢复原来的设置", Toast.LENGTH_SHORT).show()
+            AppToast.show("保存失败，已恢复原来的设置")
         }
         return false
     }
@@ -233,7 +234,7 @@ fun SparkScreen() {
         }
         if (!accepted) {
             statusMessage = "请求没写进去：模块未连接。先连接，再重试。"
-            Toast.makeText(context, "模块未连接，请求没写进去", Toast.LENGTH_SHORT).show()
+            AppToast.show("模块未连接，请求没写进去")
         } else {
             if (selectedOnly) pickedList = emptyList()
             val launched = launchDouyin(context)
@@ -418,11 +419,7 @@ fun SparkScreen() {
                         LogStore.i("spark", "点击「让抖音重新读取」（只读不发消息）")
                         if (!SparkConfigStore.forceRefresh()) {
                             statusMessage = "刷新请求没写进去：模块未连接。"
-                            Toast.makeText(
-                                context,
-                                "模块未连接，刷新请求没写进去",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            AppToast.show("模块未连接，刷新请求没写进去")
                         } else {
                             val launched = launchDouyin(context)
                             LogStore.i(
@@ -530,15 +527,11 @@ fun SparkScreen() {
                                     else -> "按规则"
                                 }
                                 LogStore.i("spark", "手动指定 ${s.name} → $label")
-                                Toast.makeText(
-                                    context,
-                                    when (label) {
+                                AppToast.show(when (label) {
                                         "必续" -> "已设为必续：${s.name}"
                                         "不续" -> "已设为不续：${s.name}（手动勾选仍可续）"
                                         else -> "已恢复按规则：${s.name}"
-                                    },
-                                    Toast.LENGTH_SHORT,
-                                ).show()
+                                    })
                             }
                         }
                     },

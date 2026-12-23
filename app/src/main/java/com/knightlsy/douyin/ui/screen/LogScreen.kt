@@ -1,10 +1,12 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Canvas
@@ -32,11 +34,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -129,13 +129,13 @@ fun LogScreen(
     fun copyText(text: String, toast: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("app-log", text))
-        Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
+        AppToast.show(toast)
     }
 
     fun export(redacted: Boolean) {
         val text = if (redacted) LogStore.dumpRedacted() else LogStore.dump()
         if (text.isBlank()) {
-            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+            AppToast.show("暂无日志")
             return
         }
         try {
@@ -146,8 +146,7 @@ fun LogScreen(
             }
             context.startActivity(Intent.createChooser(send, "导出日志"))
         } catch (e: Exception) {
-            Toast.makeText(context, "没有可用的分享应用，请改用复制日志", Toast.LENGTH_SHORT)
-                .show()
+            AppToast.show("没有可用的分享应用，请改用复制日志")
         }
     }
 
@@ -316,9 +315,7 @@ fun LogScreen(
                                 LogStore.setEnabled(!enabled)
                                 refresh()
                                 if (!enabled) {
-                                    Toast.makeText(
-                                        context, "已有日志已清空", Toast.LENGTH_SHORT
-                                    ).show()
+                                    AppToast.show("已有日志已清空")
                                 }
                             },
                         )
@@ -343,7 +340,7 @@ fun LogScreen(
                     LogPillButton("复制日志", Modifier.weight(1f)) {
                         val text = LogStore.dump()
                         if (text.isBlank()) {
-                            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+                            AppToast.show("暂无日志")
                         } else {
                             copyText(text, "已复制 $lineCount 条日志")
                         }
@@ -356,7 +353,7 @@ fun LogScreen(
                     contentColor = scheme.error,
                 ) {
                     if (lineCount == 0) {
-                        Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+                        AppToast.show("暂无日志")
                     } else {
                         showClearDialog = true
                     }
@@ -412,41 +409,18 @@ fun LogScreen(
 
     /* ── 清空确认（带条数与不可恢复）── */
     if (showClearDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearDialog = false },
-            containerColor = scheme.surface,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    "清空日志",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = scheme.onSurface,
-                )
+        BgConfirmSheet(
+            title = "清空日志",
+            message = "共 $lineCount 条，清空后不可恢复。",
+            confirmText = "清空",
+            danger = true,
+            onConfirm = {
+                LogStore.clear()
+                refresh()
+                showClearDialog = false
+                AppToast.show("日志已清空")
             },
-            text = {
-                Text(
-                    "共 $lineCount 条，清空后不可恢复。",
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                    color = scheme.onSurfaceVariant,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    LogStore.clear()
-                    refresh()
-                    showClearDialog = false
-                    Toast.makeText(context, "日志已清空", Toast.LENGTH_SHORT).show()
-                }) {
-                    Text("清空", color = scheme.error, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearDialog = false }) {
-                    Text("取消", color = scheme.onSurfaceVariant)
-                }
-            },
+            onDismiss = { showClearDialog = false },
         )
     }
 }

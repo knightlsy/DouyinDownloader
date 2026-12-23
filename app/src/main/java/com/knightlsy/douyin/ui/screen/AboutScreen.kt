@@ -1,8 +1,9 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -141,7 +142,7 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (e: Exception) {
-            Toast.makeText(context, fallback, Toast.LENGTH_LONG).show()
+            AppToast.show(fallback, long = true)
         }
     }
 
@@ -170,11 +171,7 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                 val result = UpdateChecker(context)
                     .checkForUpdate(BuildConfig.VERSION_NAME)
                 when {
-                    result.checkFailed -> Toast.makeText(
-                        context,
-                        "检查失败，请检查网络后重试",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    result.checkFailed -> AppToast.show("检查失败，请检查网络后重试")
                     result.hasUpdate && result.downloadUrl.isNotBlank() -> {
                         if (changelog.isEmpty() && result.releaseNotes.isNotBlank()) {
                             changelog = parseChangelog(result.releaseNotes, result.version)
@@ -188,21 +185,13 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                                 result.version.ifBlank { BuildConfig.VERSION_NAME },
                             )
                         }
-                        Toast.makeText(
-                            context,
-                            "已是最新版本",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        AppToast.show("已是最新版本")
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Toast.makeText(
-                    context,
-                    "检查失败，请检查网络后重试",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                AppToast.show("检查失败，请检查网络后重试")
             } finally {
                 isChecking = false
             }

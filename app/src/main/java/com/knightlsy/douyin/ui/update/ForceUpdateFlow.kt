@@ -1,7 +1,8 @@
 package com.knightlsy.douyin.ui.update
 
+import com.knightlsy.douyin.ui.components.AppToast
+
 import android.content.Context
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -239,11 +240,7 @@ fun ForceUpdateFlow(context: Context) {
                             pausedWhileInstalling
                         ) {
                             stage = UpdateStage.Idle
-                            Toast.makeText(
-                                context,
-                                "安装未完成，可再次点击更新",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            AppToast.show("安装未完成，可再次点击更新")
                         }
                         pausedWhileInstalling = false
                     }
@@ -290,11 +287,7 @@ fun ForceUpdateFlow(context: Context) {
         } else {
             // 这台机器没有授权页，只能让用户自己去系统设置里开
             apkUpdater.openInstallPermissionSettings()
-            Toast.makeText(
-                context,
-                "请允许安装未知应用，回来后继续安装",
-                Toast.LENGTH_LONG,
-            ).show()
+            AppToast.show("请允许安装未知应用，回来后继续安装", long = true)
         }
     }
 
@@ -305,7 +298,7 @@ fun ForceUpdateFlow(context: Context) {
             pendingInstall = null
             startInstall(file)
         } else {
-            Toast.makeText(context, "尚未授权", Toast.LENGTH_SHORT).show()
+            AppToast.show("尚未授权")
         }
     }
 
@@ -326,7 +319,7 @@ fun ForceUpdateFlow(context: Context) {
                 true
             }
             is ApkUpdater.VerifyResult.Degraded -> {
-                Toast.makeText(context, v.reason, Toast.LENGTH_LONG).show()
+                AppToast.show(v.reason, long = true)
                 verifiedFile = file
                 startInstall(file)
                 true
@@ -377,11 +370,7 @@ fun ForceUpdateFlow(context: Context) {
                 passRemaining = if (passed) ForceUpdateGuard.remainingMinutes(context) else 0L
                 showDialog = !passed
                 if (passed) {
-                    Toast.makeText(
-                        context,
-                        "已暂时放行 ${passRemaining / 60} 小时",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    AppToast.show("已暂时放行 ${passRemaining / 60} 小时", long = true)
                 }
             }
             if (showDialog) startLineProbe(result)
@@ -550,13 +539,13 @@ fun ForceUpdateFlow(context: Context) {
             onLater = {
                 ForceUpdateGuard.defer(context, result.version)
                 closeUpdatePage()
-                Toast.makeText(context, "明天再提醒", Toast.LENGTH_SHORT).show()
+                AppToast.show("明天再提醒")
             },
             // 跳过此版本：这个版本不再弹（既有 skipped 键，语义不变）
             onSkipVersion = {
                 ForceUpdateGuard.skipVersion(context, result.version)
                 closeUpdatePage()
-                Toast.makeText(context, "已跳过此版本", Toast.LENGTH_SHORT).show()
+                AppToast.show("已跳过此版本")
             },
             onCancelDownload = { cancelActiveDownload() },
             onDismiss = {
@@ -593,11 +582,7 @@ fun ForceUpdateFlow(context: Context) {
                     try {
                         val again = updateChecker.checkForUpdate(BuildConfig.VERSION_NAME)
                         when {
-                            again.checkFailed -> Toast.makeText(
-                                context,
-                                "检查失败，请检查网络后重试",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            again.checkFailed -> AppToast.show("检查失败，请检查网络后重试")
                             again.hasUpdate -> {
                                 // 保留 manual 标记：手动进来的重查后仍可关闭
                                 val refreshed = again.copy(manual = manualUpdate)
@@ -610,11 +595,7 @@ fun ForceUpdateFlow(context: Context) {
                                 startLineProbe(refreshed)
                             }
                             else -> {
-                                Toast.makeText(
-                                    context,
-                                    "已是最新版本",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
+                                AppToast.show("已是最新版本")
                                 stage = UpdateStage.Idle
                                 downloadId = null
                                 closeUpdatePage()
@@ -623,11 +604,7 @@ fun ForceUpdateFlow(context: Context) {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Toast.makeText(
-                            context,
-                            "检查失败，请检查网络后重试",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        AppToast.show("检查失败，请检查网络后重试")
                     } finally {
                         isRechecking = false
                     }

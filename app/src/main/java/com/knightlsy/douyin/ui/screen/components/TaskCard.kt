@@ -1,5 +1,8 @@
 package com.knightlsy.douyin.ui.screen.components
 
+import com.knightlsy.douyin.ui.components.AppToast
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
+
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,9 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -269,38 +270,16 @@ fun TaskCard(
     }
 
     if (showDeleteDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
-            containerColor = c.surface,
-            shape = RoundedCornerShape(BgRadius.r3),
-            title = {
-                Text(
-                    "删除任务",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = c.ink,
-                )
+        BgConfirmSheet(
+            title = "删除任务",
+            message = "已下载的文件不会被删除。",
+            confirmText = "删除",
+            danger = true,
+            onConfirm = {
+                showDeleteDialog = false
+                onRemove()
             },
-            text = {
-                Text(
-                    "已下载的文件不会被删除。",
-                    fontSize = 14.sp,
-                    color = c.ink2,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showDeleteDialog = false
-                    onRemove()
-                }) {
-                    Text("删除", color = c.danger, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteDialog = false }) {
-                    Text("取消", color = c.ink3)
-                }
-            },
+            onDismiss = { showDeleteDialog = false },
         )
     }
 }
@@ -399,7 +378,7 @@ private fun openTaskFile(
         else -> null
     }
     if (uri == null) {
-        android.widget.Toast.makeText(context, "文件位置不可用", android.widget.Toast.LENGTH_SHORT).show()
+        AppToast.show("文件位置不可用")
         return
     }
     val mime = when (task.kind) {
@@ -425,8 +404,6 @@ private fun openTaskFile(
             android.content.Intent.createChooser(intent, if (share) "分享" else "打开")
         )
     }.onFailure {
-        android.widget.Toast.makeText(
-            context, "没有可用的应用打开这个文件", android.widget.Toast.LENGTH_SHORT
-        ).show()
+        AppToast.show("没有可用的应用打开这个文件")
     }
 }
