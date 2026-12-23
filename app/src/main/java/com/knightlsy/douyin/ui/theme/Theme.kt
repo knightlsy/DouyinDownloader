@@ -1,6 +1,7 @@
 package com.knightlsy.douyin.ui.theme
 
 import android.app.Activity
+import android.graphics.drawable.ColorDrawable
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -19,7 +20,9 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -311,9 +314,19 @@ fun DouyinDownloaderTheme(
     val tokens = lerpBgColors(LightTokens, DarkTokens, mix)
 
     val view = LocalView.current
+    // window 背景跟随当前 paper：res 的 windowBackground 只按系统
+    // 明暗选（跟随系统时与首帧对齐），用户强制浅/深与系统相反时，
+    // Compose 首帧后把 window 底色换成实际主题色，过渡/过滚/切后台
+    // 回来不再露出系统档的底色。只在色值变化时换 drawable。
+    var lastWindowBg by remember { mutableStateOf<Int?>(null) }
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as Activity).window
+            val paperArgb = tokens.paper.toArgb()
+            if (lastWindowBg != paperArgb) {
+                lastWindowBg = paperArgb
+                window.setBackgroundDrawable(ColorDrawable(paperArgb))
+            }
             WindowCompat.setDecorFitsSystemWindows(window, false)
             window.statusBarColor = Color.Transparent.toArgb()
             window.navigationBarColor = Color.Transparent.toArgb()

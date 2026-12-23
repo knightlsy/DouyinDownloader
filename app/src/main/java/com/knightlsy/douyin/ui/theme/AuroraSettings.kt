@@ -48,13 +48,15 @@ object AuroraStore {
         _config.value = AuroraConfig(
             lightColors = parse(p.getString("aurora_light", null), AuroraConfig.DefaultLight),
             darkColors = parse(p.getString("aurora_dark", null), AuroraConfig.DefaultDark),
-            speed = p.getFloat("aurora_speed", 1f).coerceIn(0f, 2.5f),
+            speed = p.getFloat("aurora_speed", 1f)
+                .takeIf { it.isFinite() }?.coerceIn(0f, 2.5f) ?: 1f,
         )
     }
 
     private fun parse(raw: String?, fallback: List<Color>): List<Color> {
         val colors = raw?.split(",")?.mapNotNull {
-            it.trim().toLongOrNull(16)?.let { v -> Color(v.toInt()) }
+            // alpha 强制不透明：存了 00xxxxxx 时光晕会整团消失
+            it.trim().toLongOrNull(16)?.let { v -> Color(v.toInt()).copy(alpha = 1f) }
         }?.take(4).orEmpty()
         return if (colors.isEmpty()) fallback else colors
     }

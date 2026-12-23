@@ -161,6 +161,21 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     val historyViewModel: HistoryViewModel = viewModel()
     val themeMode by mainViewModel.themeMode.collectAsState()
 
+    // 分享进来切首页：VM 只递增 homeRequest 计数，导航层执行切换。
+    // last 值 rememberSaveable 保存，转屏/重建恢复后计数未变不重复
+    // 切页（否则用户在历史页转个屏就被弹回首页）；进程重建后 VM
+    // 计数归零、小于保存值时只同步不切页，同理不弹回。
+    val homeRequest by mainViewModel.homeRequest.collectAsState()
+    var lastHomeRequest by rememberSaveable { mutableStateOf(0) }
+    LaunchedEffect(homeRequest) {
+        if (homeRequest > lastHomeRequest) {
+            lastHomeRequest = homeRequest
+            currentScreen = "main"
+        } else if (homeRequest < lastHomeRequest) {
+            lastHomeRequest = homeRequest
+        }
+    }
+
     BackHandler(enabled = currentScreen != "main") {
         currentScreen = parentOf(currentScreen, sparkFrom)
     }
@@ -682,8 +697,23 @@ private fun DockBar(
                                     haptic.performHapticFeedback(
                                         HapticFeedbackType.TextHandleMove
                                     )
-                                    if (nearest != selectedNow) {
+                                    if (nearest != selectedNow || nearest == dragIndex) {
+                                        // 三级页时高亮的是父级格：拖回父级格松手
+                                        // 也要真的切回父级，不能因「已选中」吞掉。
+                                        // AppNavigation 侧对同页 route 有守卫。
                                         onSelectNow(MainTabs[nearest].first)
+                                        if (nearest == selectedNow) {
+                                            scope.launch {
+                                                if (reducedMotion) {
+                                                    pillCenter.snapTo(centerOf(nearest))
+                                                } else {
+                                                    pillCenter.animateTo(
+                                                        centerOf(nearest),
+                                                        spring(dampingRatio = 0.58f, stiffness = 320f),
+                                                    )
+                                                }
+                                            }
+                                        }
                                     } else {
                                         scope.launch {
                                             if (reducedMotion) {
@@ -701,9 +731,10 @@ private fun DockBar(
                                         .coerceIn(0, MainTabs.size - 1)
                                     // 四按钮逐个可靠：读最新 selectedNow，
                                     // 点首页（0）与点其它格同一路径。
-                                    if (tapped != selectedNow) {
-                                        onSelectNow(MainTabs[tapped].first)
-                                    }
+                                    // 高亮格也照样上报：三级页（日志/续火花）
+                                    // 高亮父级，点父级应切回父级页；同页
+                                    // 重复点由 AppNavigation 守卫吞掉。
+                                    onSelectNow(MainTabs[tapped].first)
                                 }
                             }
                         }

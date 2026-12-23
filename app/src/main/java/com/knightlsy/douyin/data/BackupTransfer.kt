@@ -1,6 +1,10 @@
 package com.knightlsy.douyin.data
 
 import android.content.Context
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import com.knightlsy.douyin.ui.theme.AuroraConfig
+import com.knightlsy.douyin.ui.theme.AuroraStore
 import com.zz.douyin.FilterPreferences
 import com.zz.douyin.SparkPreferences
 import com.zz.douyin.XposedServiceBridge
@@ -141,7 +145,8 @@ object BackupTransfer {
             coverUrl = obj.optString("coverUrl").take(MAX_TEXT),
             contentType = contentType,
             originalUrl = obj.optString("originalUrl").take(MAX_TEXT),
-            downloadTime = obj.optLong("downloadTime", 0L).coerceAtLeast(0L),
+            downloadTime = obj.optLong("downloadTime", 0L)
+                .coerceIn(0L, System.currentTimeMillis()),
             downloadedFiles = files,
             source = source,
             kind = kind,
@@ -202,6 +207,8 @@ object BackupTransfer {
     fun exportSettings(context: Context): String {
         val download = DownloadSettings(context)
         val theme = ThemePreferences(context)
+        AuroraStore.init(context)
+        val aurora = AuroraStore.config.value
         val root = JSONObject()
             .put("version", FORMAT_VERSION)
             .put("type", "settings")
@@ -221,7 +228,17 @@ object BackupTransfer {
             .put(
                 "appearance",
                 JSONObject()
-                    .put("themeMode", theme.mode().name),
+                    .put("themeMode", theme.mode().name)
+                    // 背景光晕也是外观设置，漏导会让导入后配色悄悄回默认
+                    .put(
+                        "auroraLight",
+                        JSONArray(aurora.lightColors.map { "%08X".format(it.toArgb()) }),
+                    )
+                    .put(
+                        "auroraDark",
+                        JSONArray(aurora.darkColors.map { "%08X".format(it.toArgb()) }),
+                    )
+                    .put("auroraSpeed", aurora.speed.toDouble()),
             )
         // 远程偏好拿不到（增强未连接）就不写这两节，导入时只应用本地部分
         XposedServiceBridge.prefs()?.let { prefs ->
@@ -279,7 +296,10 @@ object BackupTransfer {
                     if (value != null) { download.setNaming(value); applied++ } else skipped++
                 }
                 if (obj.has("albumName")) {
-                    download.setAlbumName(obj.optString("albumName")); applied++
+                    val album = obj.opt("albumName")
+                    if (album is String && album.length <= 200) {
+                        download.setAlbumName(album); applied++
+                    } else skipped++
                 }
                 if (obj.has("concurrency")) {
                     val value = obj.optInt("concurrency", -1)
@@ -292,10 +312,16 @@ object BackupTransfer {
                     if (value != null) { download.setMobilePolicy(value); applied++ } else skipped++
                 }
                 if (obj.has("autoParseClipboard")) {
-                    download.setAutoParseClipboard(obj.optBoolean("autoParseClipboard")); applied++
+                    val v = obj.opt("autoParseClipboard")
+                    if (v is Boolean) {
+                        download.setAutoParseClipboard(v); applied++
+                    } else skipped++
                 }
                 if (obj.has("shareAutoDownload")) {
-                    download.setShareAutoDownload(obj.optBoolean("shareAutoDownload")); applied++
+                    val v = obj.opt("shareAutoDownload")
+                    if (v is Boolean) {
+                        download.setShareAutoDownload(v); applied++
+                    } else skipped++
                 }
                 if (obj.has("saveQuality")) {
                     // fromKey 对非法值回默认，导入校验不能靠它：
@@ -311,6 +337,28 @@ object BackupTransfer {
                 obj.optString("themeMode").takeIf { it.isNotEmpty() }?.let { raw ->
                     themeMode = runCatching { ThemeMode.valueOf(raw) }.getOrNull()
                     if (themeMode != null) applied++ else skipped++
+                }
+                val light = parseAuroraColors(obj.optJSONArray("auroraLight"))
+                val dark = parseAuroraColors(obj.optJSONArray("auroraDark"))
+                val speedRaw = obj.opt("auroraSpeed")
+                val speed = (speedRaw as? Number)?.toFloat()
+                    ?.takeIf { it.isFinite() }?.coerceIn(0f, 2.5f)
+                if (obj.has("auroraLight") || obj.has("auroraDark") ||
+                    obj.has("auroraSpeed")
+                ) {
+                    if (light != null || dark != null || speed != null) {
+                        AuroraStore.init(context)
+                        AuroraStore.update { cur ->
+                            AuroraConfig(
+                                lightColors = light ?: cur.lightColors,
+                                darkColors = dark ?: cur.darkColors,
+                                speed = speed ?: cur.speed,
+                            )
+                        }
+                        applied++
+                    } else {
+                        skipped++
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -336,25 +384,28 @@ object BackupTransfer {
                 if (filterPrefs == null) {
                     remoteApplied = false
                 } else {
-                    val (ok, bad) = applyPrefs(
+                    val (ok, bad, committed) = applyPrefs(
                         filterPrefs, filterObj, filterBoolKeys, emptyList(), filterStringKeys,
                     )
                     applied += ok; skipped += bad
+                    if (!committed) remoteApplied = false
                     // 命名/相册名与本地保持一致（本地是事实源）
-                    filterPrefs.edit()
+                    val synced = filterPrefs.edit()
                         .putString(FilterPreferences.KEY_DOWNLOAD_NAMING, download.naming().name)
                         .putString(FilterPreferences.KEY_ALBUM_NAME, download.albumName())
                         .commit()
+                    if (!synced) remoteApplied = false
                 }
             }
             if (sparkObj != null) {
                 if (sparkPrefs == null) {
                     remoteApplied = false
                 } else {
-                    val (ok, bad) = applyPrefs(
+                    val (ok, bad, committed) = applyPrefs(
                         sparkPrefs, sparkObj, sparkBoolKeys, sparkIntKeys, sparkStringKeys,
                     )
                     applied += ok; skipped += bad
+                    if (!committed) remoteApplied = false
                 }
             }
         }
@@ -364,6 +415,19 @@ object BackupTransfer {
             remoteApplied = remoteApplied,
             themeMode = themeMode,
         )
+    }
+
+    /** 光晕颜色数组：1–4 个 8 位十六进制 ARGB，非法整组作废。 */
+    private fun parseAuroraColors(array: JSONArray?): List<Color>? {
+        if (array == null || array.length() == 0 || array.length() > 4) return null
+        val colors = mutableListOf<Color>()
+        for (i in 0 until array.length()) {
+            val raw = array.optString(i).trim()
+            val value = raw.toLongOrNull(16) ?: return null
+            if (raw.length > 8) return null
+            colors += Color(value.toInt()).copy(alpha = 1f)
+        }
+        return colors
     }
 
     private data class Snapshot(
@@ -376,14 +440,17 @@ object BackupTransfer {
         val saveQuality: SaveQuality,
     )
 
-    /** 按白名单把 JSON 里的键写回远程偏好；类型不对的跳过计数。 */
+    /**
+     * 按白名单把 JSON 里的键写回远程偏好；类型不对的跳过计数。
+     * 返回 (成功数, 跳过数, commit 是否成功)。
+     */
     private fun applyPrefs(
         prefs: android.content.SharedPreferences,
         obj: JSONObject,
         boolKeys: List<String>,
         intKeys: List<String>,
         stringKeys: List<String>,
-    ): Pair<Int, Int> {
+    ): Triple<Int, Int, Boolean> {
         var ok = 0
         var bad = 0
         val editor = prefs.edit()
@@ -398,7 +465,18 @@ object BackupTransfer {
                 val value = obj.opt(key)
                 // 时段/间隔类数值统一钳在合理范围，防导入文件写出离谱值
                 if (value is Number) {
-                    editor.putInt(key, value.toInt().coerceIn(0, 100_000)); ok++
+                    // 按字段钳到 hook 侧同一范围（SparkPreferences.Config），
+                    // 时段写进 100000 这种值界面与实际行为会对不上
+                    val range = when (key) {
+                        SparkPreferences.KEY_WINDOW_START_MIN,
+                        SparkPreferences.KEY_WINDOW_END_MIN -> 0..1439
+                        SparkPreferences.KEY_GAP_MIN_SEC,
+                        SparkPreferences.KEY_GAP_MAX_SEC -> 0..600
+                        SparkPreferences.KEY_MAX_FAILURES -> 1..10
+                        SparkPreferences.KEY_SEND_TIMEOUT_SEC -> 3..120
+                        else -> 0..999
+                    }
+                    editor.putInt(key, value.toInt().coerceIn(range.first, range.last)); ok++
                 } else bad++
             }
         }
@@ -411,8 +489,8 @@ object BackupTransfer {
             }
         }
         if (!editor.commit()) {
-            return 0 to (ok + bad)
+            return Triple(0, ok + bad, false)
         }
-        return ok to bad
+        return Triple(ok, bad, true)
     }
 }

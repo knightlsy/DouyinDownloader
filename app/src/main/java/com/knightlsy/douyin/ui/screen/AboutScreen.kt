@@ -132,6 +132,7 @@ fun AboutScreen() {
 
     var isChecking by remember { mutableStateOf(false) }
     var changelog by remember { mutableStateOf<List<ChangelogEntry>>(emptyList()) }
+    var changelogLoaded by remember { mutableStateOf(false) }
     var panel by remember { mutableStateOf<AboutPanel?>(null) }
 
     fun openUrl(url: String, fallback: String) {
@@ -156,17 +157,28 @@ fun AboutScreen() {
             throw e
         } catch (e: Exception) {
             // 拉不到日志就只显示当前版本行，不打扰
+        } finally {
+            changelogLoaded = true
         }
     }
 
     fun runCheck() {
         if (isChecking) return
+        // 与启动检查共用闸门，避免两轮三线竞速同时跑、结果互相覆盖
+        if (!DailyUpdateGate.tryAcquire()) {
+            AppToast.show("正在检查更新…")
+            return
+        }
         scope.launch {
             isChecking = true
             try {
                 val result = UpdateChecker(context)
                     .checkForUpdate(BuildConfig.VERSION_NAME)
                 when {
+                    result.undownloadable -> AppToast.show(
+                        "发现新版本 v${result.version}，但下载地址暂不可用，请稍后重新检查",
+                        long = true,
+                    )
                     result.checkFailed -> AppToast.show("检查失败，请检查网络后重试")
                     result.hasUpdate && result.downloadUrl.isNotBlank() -> {
                         if (changelog.isEmpty() && result.releaseNotes.isNotBlank()) {
@@ -174,6 +186,10 @@ fun AboutScreen() {
                         }
                         DailyUpdateGate.publish(result.copy(manual = true))
                     }
+                    result.hasUpdate -> AppToast.show(
+                        "发现新版本 v${result.version}，但下载地址暂不可用，请稍后重新检查",
+                        long = true,
+                    )
                     else -> {
                         if (changelog.isEmpty() && result.releaseNotes.isNotBlank()) {
                             changelog = parseChangelog(
@@ -190,6 +206,7 @@ fun AboutScreen() {
                 AppToast.show("检查失败，请检查网络后重试")
             } finally {
                 isChecking = false
+                DailyUpdateGate.release()
             }
         }
     }
@@ -287,7 +304,7 @@ fun AboutScreen() {
                     listOf(
                         ChangelogEntry(
                             version = BuildConfig.VERSION_NAME,
-                            summary = "暂无更新内容",
+                            summary = if (changelogLoaded) "暂无更新内容" else "加载中…",
                             body = "",
                         )
                     )
@@ -335,7 +352,6 @@ fun AboutScreen() {
                         listOf(
                             "App 本体：Kotlin + Compose",
                             "模块层：Xposed Hook 抖音进程",
-                            "服务端：Cloudflare Workers + D1",
                             "更新：多线路测速、完整性校验",
                         ).joinToString("\n") { "· $it" },
                     )

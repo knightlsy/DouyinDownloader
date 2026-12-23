@@ -44,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -84,6 +85,9 @@ import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 预览上限：与旧版一致，只画最近 400 条，复制/导出为全部。 */
 private const val PREVIEW_LIMIT = 400
@@ -110,6 +114,7 @@ fun LogScreen(
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
 
     var enabled by remember { mutableStateOf(LogStore.isEnabled()) }
     var entries by remember { mutableStateOf(LogStore.entries()) }
@@ -154,27 +159,41 @@ fun LogScreen(
     }
 
     fun export(redacted: Boolean) {
-        val text = if (redacted) LogStore.dumpRedacted() else LogStore.dump()
-        if (text.isBlank()) {
-            AppToast.show("暂无日志")
-            return
-        }
-        try {
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "抖音下载器日志")
-                putExtra(Intent.EXTRA_TEXT, text)
+        // dump 读盘 + 脱敏正则在 IO 线程做，不卡主线程
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                if (redacted) LogStore.dumpRedacted() else LogStore.dump()
             }
-            context.startActivity(Intent.createChooser(send, "导出日志"))
-        } catch (e: Exception) {
-            AppToast.show("没有可用的分享应用，请改用复制日志")
+            if (raw.isBlank()) {
+                AppToast.show("暂无日志")
+                return@launch
+            }
+            // 分享文本走 Binder，整包可达 1MB 会 TransactionTooLarge：
+            // 只分享最近约 400KB 并注明截断，全量走复制。
+            val text = if (raw.length > 400_000) {
+                "（日志较长，仅分享最近部分）\n" + raw.takeLast(400_000)
+                    .substringAfter('\n')
+            } else {
+                raw
+            }
+            try {
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "抖音下载器日志")
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                context.startActivity(Intent.createChooser(send, "导出日志"))
+            } catch (e: Exception) {
+                AppToast.show("没有可用的分享应用，请改用复制日志")
+            }
         }
     }
 
-    // 最近 400 条、新到旧；再叠分级/搜索过滤
+    // 先分级/搜索过滤再取最近 400 条：先截断会把 400 条之外的
+    // 匹配项藏掉，搜旧错误只会看到「没有匹配」。
     val visible = remember(entries, levelFilter, query) {
         val q = query.trim()
-        entries.takeLast(PREVIEW_LIMIT).asReversed().filter { entry ->
+        entries.asReversed().filter { entry ->
             val levelOk = when (levelFilter) {
                 LogLevelFilter.ALL -> true
                 LogLevelFilter.INFO ->
@@ -187,7 +206,7 @@ fun LogScreen(
                 entry.msg.contains(q, ignoreCase = true) ||
                 entry.tag.contains(q, ignoreCase = true)
             levelOk && queryOk
-        }
+        }.take(PREVIEW_LIMIT)
     }
 
     LazyColumn(
@@ -364,12 +383,16 @@ fun LogScreen(
                     // 排查，与「脱敏导出」同口径；要原文走「原文导出」
                     // 这个显式入口，不让标题/昵称/路径随手就贴出去。
                     LogPillButton("复制日志", Modifier.weight(1f)) {
-                        val text = LogStore.dumpRedacted()
-                        if (text.isBlank()) {
-                            AppToast.show("暂无日志")
-                        } else {
-                            val count = text.count { it == '\n' } + 1
-                            copyText(text, "已复制 $count 条日志（已脱敏）")
+                        scope.launch {
+                            val text = withContext(Dispatchers.IO) {
+                                LogStore.dumpRedacted()
+                            }
+                            if (text.isBlank()) {
+                                AppToast.show("暂无日志")
+                            } else {
+                                val count = text.count { it == '\n' } + 1
+                                copyText(text, "已复制 $count 条日志（已脱敏）")
+                            }
                         }
                     }
                 }

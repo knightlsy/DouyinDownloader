@@ -69,7 +69,11 @@ data class DownloadTask(
     val etaSeconds: Long? = null,
 ) {
     val overallProgress: Float
-        get() = if (totalFiles > 0) (completedFiles.toFloat() + progress) / totalFiles.toFloat() else progress
+        get() = (if (totalFiles > 0) {
+            (completedFiles.toFloat() + progress) / totalFiles.toFloat()
+        } else {
+            progress
+        }).coerceIn(0f, 1f)
     val displayTitle: String
         get() = contentInfo.title
 }

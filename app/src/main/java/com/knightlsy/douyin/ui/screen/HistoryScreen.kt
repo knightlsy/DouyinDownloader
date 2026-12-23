@@ -85,10 +85,12 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -240,12 +242,45 @@ fun HistoryScreen(
     BackHandler(enabled = isSelectMode) { viewModel.exitSelectMode() }
 
     /* 搜索 + 类型过滤下推数据层（分页后 UI 只有已加载页，本地过滤会漏）。
-       输入框本地文本 rememberSaveable，敲字防抖 300ms 才查。 */
+       输入框本地文本 rememberSaveable，敲字防抖 300ms 才查。
+       搜索与多选互斥：多选期间搜索框/类型 chips 禁用（过滤范围在
+       操作条明示，全选只选过滤子集）；改过滤会清选中，进多选前先
+       把防抖未落地的搜索词立即落地，避免进多选后被防抖清掉选中。 */
     var searchQuery by rememberSaveable { mutableStateOf(vmQuery) }
-    LaunchedEffect(searchQuery) {
+    LaunchedEffect(searchQuery, isSelectMode) {
+        if (isSelectMode) return@LaunchedEffect
         if (searchQuery == viewModel.query.value) return@LaunchedEffect
         delay(300)
         viewModel.setFilter(searchQuery, viewModel.typeFilter.value)
+    }
+    // TextFieldValue 保光标（同链接输入框）：String 版外部回写
+    // （作者名搜索、清除）会把光标甩尾，改中间字符没法改。
+    var searchField by remember {
+        mutableStateOf(TextFieldValue(searchQuery, TextRange(searchQuery.length)))
+    }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery != searchField.text) {
+            val old = searchField
+            searchField = if (searchQuery.isNotEmpty() && old.text.contains(searchQuery)) {
+                TextFieldValue(
+                    searchQuery,
+                    TextRange(
+                        old.selection.start.coerceIn(0, searchQuery.length),
+                        old.selection.end.coerceIn(0, searchQuery.length),
+                    ),
+                )
+            } else {
+                TextFieldValue(searchQuery, TextRange(searchQuery.length))
+            }
+        }
+    }
+    // 进多选统一入口：先落地未防抖的搜索词，再进多选
+    val enterSelectMode: () -> Unit = {
+        if (searchQuery != viewModel.query.value) {
+            viewModel.setFilter(searchQuery, viewModel.typeFilter.value)
+        }
+        focusManager.clearFocus()
+        viewModel.enterSelectMode()
     }
 
     // 查看/分享共用：先 IO resolve 出尚存文件并校准缺失数，
@@ -409,18 +444,30 @@ fun HistoryScreen(
                     Box(Modifier.weight(1f)) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = "搜索标题或作者",
+                                text = if (isSelectMode) "多选中，退出后可搜索"
+                                else "搜索标题或作者",
                                 fontSize = 14.sp,
                                 color = c.ink3,
                             )
                         }
                         BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
+                            value = searchField,
+                            onValueChange = { newValue ->
+                                searchField = newValue
+                                if (newValue.text != searchQuery) {
+                                    searchQuery = newValue.text
+                                }
+                            },
+                            // 多选期间禁用：改搜索会清选中，与多选打架
+                            enabled = !isSelectMode,
                             singleLine = true,
                             textStyle = TextStyle(
                                 fontSize = 14.sp,
-                                color = scheme.onSurface,
+                                color = if (isSelectMode) {
+                                    scheme.onSurfaceVariant
+                                } else {
+                                    scheme.onSurface
+                                },
                             ),
                             cursorBrush = SolidColor(scheme.onSurface),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -435,7 +482,7 @@ fun HistoryScreen(
                     }
                     // 清除键有内容才出现；槽位常驻，文本区宽度不突缩
                     Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                        if (searchQuery.isNotEmpty()) {
+                        if (searchQuery.isNotEmpty() && !isSelectMode) {
                             // 可点区扩满 44dp 槽位（触控下限），视觉圆仍 26dp 不变
                             Box(
                                 Modifier
@@ -480,19 +527,32 @@ fun HistoryScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        HistoryChip("全部", vmTypeFilter == null) {
+                        // 多选期间类型 chips 禁用（同搜索框互斥）
+                        HistoryChip("全部", vmTypeFilter == null, enabled = !isSelectMode) {
                             viewModel.setFilter(searchQuery, null)
                         }
-                        HistoryChip("视频", vmTypeFilter == ContentType.VIDEO) {
+                        HistoryChip(
+                            "视频", vmTypeFilter == ContentType.VIDEO,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.VIDEO)
                         }
-                        HistoryChip("图集", vmTypeFilter == ContentType.IMAGE_COLLECTION) {
+                        HistoryChip(
+                            "图集", vmTypeFilter == ContentType.IMAGE_COLLECTION,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.IMAGE_COLLECTION)
                         }
-                        HistoryChip("实况", vmTypeFilter == ContentType.LIVE) {
+                        HistoryChip(
+                            "实况", vmTypeFilter == ContentType.LIVE,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.LIVE)
                         }
-                        HistoryChip("音频", vmTypeFilter == ContentType.AUDIO) {
+                        HistoryChip(
+                            "音频", vmTypeFilter == ContentType.AUDIO,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.AUDIO)
                         }
                     }
@@ -502,7 +562,7 @@ fun HistoryScreen(
                         selected = false,
                     ) {
                         if (isSelectMode) viewModel.exitSelectMode()
-                        else viewModel.enterSelectMode()
+                        else enterSelectMode()
                     }
                 }
 
@@ -563,14 +623,45 @@ fun HistoryScreen(
 
             if (vmError != null && !(loadError != null && items.isEmpty())) {
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    text = vmError ?: "",
-                    fontSize = 12.sp,
-                    color = c.danger,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = BgSpace.gutter),
-                )
+                // 错误行带重试：文案说「点重试」就得真有重试键，
+                // 重试 = 重新读历史（loadHistory 先清错误再查）
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = BgSpace.gutter),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = vmError ?: "",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = c.danger,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(1.dp, c.danger.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                            .pressable(
+                                onClick = { viewModel.loadHistory() },
+                                pressedScale = 0.94f,
+                            )
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "重试",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = c.danger,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
 
             /* ── 列表三态 ── */
@@ -641,7 +732,7 @@ fun HistoryScreen(
                                 },
                                 onLongClick = {
                                     if (!isSelectMode) {
-                                        viewModel.enterSelectMode()
+                                        enterSelectMode()
                                         viewModel.toggleSelect(item.id)
                                     } else {
                                         viewModel.toggleSelect(item.id)
@@ -1012,12 +1103,14 @@ private fun SearchGlyph(color: Color) {
 private fun HistoryChip(
     text: String,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     Box(
         Modifier
             .heightIn(min = 44.dp)
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(RoundedCornerShape(999.dp))
             .then(
                 if (selected) Modifier.background(scheme.primary)
@@ -1031,7 +1124,7 @@ private fun HistoryChip(
                 role = Role.Tab
                 this.selected = selected
             }
-            .pressable(onClick = onClick)
+            .pressable(onClick = onClick, enabled = enabled)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {

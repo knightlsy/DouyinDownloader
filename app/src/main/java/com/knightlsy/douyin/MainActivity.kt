@@ -6,6 +6,8 @@ import com.knightlsy.douyin.ui.components.BgConfirmSheet
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -31,10 +33,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.navigation.AppNavigation
+import com.knightlsy.douyin.ui.theme.BackgroundDark
+import com.knightlsy.douyin.ui.theme.BackgroundLight
 import com.knightlsy.douyin.ui.theme.DouyinDownloaderTheme
 import com.knightlsy.douyin.ui.theme.LocalThemeReveal
 import com.knightlsy.douyin.ui.theme.ThemeRevealState
@@ -116,6 +121,22 @@ class MainActivity : ComponentActivity() {
         // 只在冷启动处理分享：重建（savedInstanceState != null）时 intent 还是
         // 旧的那条，重复处理会把用户正在看的解析结果冲掉再解析一遍。
         if (savedInstanceState == null) handleShareIntent(intent)
+        // 冷启动首帧 window 背景按主题偏好设：res 的 windowBackground
+        // 只按系统明暗选，用户强制浅/深与系统相反时首帧会先闪系统档
+        // 底色。颜色取 Theme 的 paper 同源值（BackgroundLight/Dark），
+        // Compose 首帧后 Theme 的 SideEffect 会接管跟随。
+        val systemDark = (resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val darkFirstFrame = when (mainViewModel.themeMode.value) {
+            ThemeMode.SYSTEM -> systemDark
+            ThemeMode.LIGHT -> false
+            ThemeMode.DARK -> true
+        }
+        window.setBackgroundDrawable(
+            ColorDrawable(
+                (if (darkFirstFrame) BackgroundDark else BackgroundLight).toArgb(),
+            ),
+        )
         setContent {
             val mainViewModel: MainViewModel = viewModel()
             val themeMode by mainViewModel.themeMode.collectAsState()

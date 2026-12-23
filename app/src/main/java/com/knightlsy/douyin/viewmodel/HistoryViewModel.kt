@@ -175,7 +175,10 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         _error.value = null
         _query.value = newQuery
         _typeFilter.value = newType
-        // 过滤变了，旧的全选结果/收集任务全部作废
+        // 搜索与多选互斥：过滤变了就退出多选（界面多选期间已禁用
+        // 搜索/chips，这里兜底其它入口），不留「多选开着、选中被
+        // 静默清掉」的打架状态。旧全选结果/收集任务一并作废。
+        if (_isSelectMode.value) exitSelectMode()
         selectAllJob?.cancel()
         _isSelectingAll.value = false
         _allSelected.value = false
@@ -266,8 +269,11 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     fun toggleSelect(id: String) {
         _selectedIds.value = if (id in _selectedIds.value) _selectedIds.value - id
         else _selectedIds.value + id
-        // 手动增减后不再是「全选」状态，按钮文案回到「全选」
-        _allSelected.value = false
+        // 全选态按真实总数重算：手动勾满也算全选（按钮变「取消全选」），
+        // 总数未知（还有下一页）时保守为非全选
+        val total = _totalFiltered.value
+        _allSelected.value = total != null && total > 0 &&
+            _selectedIds.value.size == total
     }
 
     /**

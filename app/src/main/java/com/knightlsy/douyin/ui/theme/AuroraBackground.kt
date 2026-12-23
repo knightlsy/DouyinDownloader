@@ -155,6 +155,9 @@ fun AuroraBackground(
                 // 只在 draw 阶段读时间与 mix：重绘不重组，滚动不卡
                 val t = timeSec.floatValue
                 val mix = mixProvider().coerceIn(0f, 1f)
+                if (config.lightColors.isEmpty() || config.darkColors.isEmpty()) {
+                    return@drawBehind
+                }
                 val count = maxOf(config.lightColors.size, config.darkColors.size)
                     .coerceIn(1, 4)
                 // 单遍 Normal 绘制：颜色/透明度随 mix 直接插值。

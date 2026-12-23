@@ -396,6 +396,8 @@ object LogStore {
      */
     internal fun redact(text: String): String {
         var out = text
+        // 邮箱先抹（域名正则只会抹掉 @ 后半截，留下用户名）
+        out = out.replace(Regex("[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+"), "<email>")
         // 链接与 Uri（含短链、content:// 媒体 Uri）
         out = out.replace(Regex("https?://\\S+"), "<url>")
         out = out.replace(Regex("content://\\S+"), "<uri>")
@@ -476,17 +478,25 @@ object LogStore {
             generation++
             gen = generation
             memory.clear()
+            // 与代次同临界区置位：dump 若在两者之间读盘，
+            // 会把刚清掉的旧日志又导出来
+            if (dir != null) diskStale = true
         }
         val target = dir ?: return
-        diskStale = true
         submit {
             closeWriter()
-            File(target, FILE).delete()
-            File(target, FILE + BACKUP_SUFFIX).delete()
+            deleteOrTruncate(File(target, FILE))
+            deleteOrTruncate(File(target, FILE + BACKUP_SUFFIX))
             writtenBytes = 0L
             // 期间又清过一次时，更新的那次删除任务负责复位
             if (generation == gen) diskStale = false
         }
+    }
+
+    /** 删不掉就截断：旧日志不能在下次启动时复活。 */
+    private fun deleteOrTruncate(file: File) {
+        if (!file.exists() || file.delete()) return
+        runCatching { FileOutputStream(file, false).close() }
     }
 
     fun lineCount(): Int = synchronized(lock) { memory.size }
@@ -542,7 +552,10 @@ object LogStore {
         val current = File(target, FILE)
         val backup = File(target, FILE + BACKUP_SUFFIX)
         if (backup.exists()) backup.delete()
-        if (current.exists()) current.renameTo(backup)
+        if (current.exists() && !current.renameTo(backup)) {
+            // 改名失败还继续 append 会让文件无上限增长，截断保上限
+            deleteOrTruncate(current)
+        }
         writtenBytes = 0L
     }
 
@@ -641,8 +654,17 @@ object LogStore {
     private fun parseTime(text: String, millis: Boolean): Long {
         val pattern = if (millis) "yyyy-MM-dd HH:mm:ss.SSS" else "yyyy-MM-dd HH:mm:ss"
         return try {
-            val withYear = "${java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)}-$text"
-            SimpleDateFormat(pattern, Locale.US).parse(withYear)?.time ?: 0L
+            val cal = java.util.Calendar.getInstance()
+            val withYear = "${cal.get(java.util.Calendar.YEAR)}-$text"
+            val parsed = SimpleDateFormat(pattern, Locale.US).parse(withYear)?.time ?: 0L
+            // 12 月的日志 1 月读回不能变成今年 12 月（未来）：退一年
+            if (parsed > System.currentTimeMillis() + 24L * 3600_000L) {
+                cal.timeInMillis = parsed
+                cal.add(java.util.Calendar.YEAR, -1)
+                cal.timeInMillis
+            } else {
+                parsed
+            }
         } catch (_: Throwable) {
             0L
         }
@@ -666,8 +688,8 @@ object LogStore {
     private fun cleanMsg(msg: String): String {
         val flat = msg
             .replace("\r\n", "\\n")
-            .replace('\n', ' ')
-            .replace('\r', ' ')
+            .replace("\n", "\\n")
+            .replace("\r", "\\n")
         return if (flat.length <= MAX_MSG_CHARS) flat else flat.substring(0, MAX_MSG_CHARS) + "…(截断)"
     }
 }

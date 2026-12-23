@@ -1,10 +1,12 @@
 package com.knightlsy.douyin.data
 
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import com.knightlsy.douyin.MainActivity
 
 /**
@@ -30,28 +32,60 @@ class DownloadActionReceiver : BroadcastReceiver() {
         const val EXTRA_FILE_URI = "file_uri"
         const val EXTRA_MIME_TYPE = "mime_type"
 
+        /** 返回是否受理（任务存在且状态允许），接收器据此给反馈。 */
         @Volatile
-        var cancelHandler: ((String) -> Unit)? = null
+        var cancelHandler: ((String) -> Boolean)? = null
 
         @Volatile
-        var retryHandler: ((String) -> Unit)? = null
+        var retryHandler: ((String) -> Boolean)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_CANCEL -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
-                cancelHandler?.invoke(taskId)
+                val handler = cancelHandler
+                // 动作必须有反馈：受理了明说已取消；进程被杀/任务已
+                // 结束时清掉这条通知并明说，不点了没反应。
+                if (handler != null && handler.invoke(taskId)) {
+                    toast(context, "已取消下载")
+                } else {
+                    cancelNotification(context, taskId)
+                    toast(context, "任务已结束")
+                }
             }
             ACTION_RETRY -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID)
                 val handler = retryHandler
                 // 进程被杀后 handler 为空、任务也不在内存里：回退打开 App，
                 // 不静默吞掉这次点击。
-                if (taskId == null || handler == null) openApp(context)
-                else handler.invoke(taskId)
+                when {
+                    taskId == null || handler == null -> {
+                        toast(context, "打开应用后可重新下载")
+                        openApp(context)
+                    }
+                    handler.invoke(taskId) -> toast(context, "已开始重试")
+                    else -> {
+                        toast(context, "当前状态不能重试，打开应用查看")
+                        openApp(context)
+                    }
+                }
             }
             ACTION_OPEN_FILE -> openFile(context, intent)
+        }
+    }
+
+    private fun toast(context: Context, text: String) {
+        runCatching {
+            Toast.makeText(context.applicationContext, text, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun cancelNotification(context: Context, taskId: String) {
+        runCatching {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            manager.cancel(taskId.hashCode())
         }
     }
 
@@ -73,8 +107,10 @@ class DownloadActionReceiver : BroadcastReceiver() {
         try {
             context.startActivity(view)
         } catch (_: ActivityNotFoundException) {
+            toast(context, "没有可打开此文件的应用")
             openApp(context)
         } catch (_: SecurityException) {
+            toast(context, "文件无法打开")
             openApp(context)
         }
     }

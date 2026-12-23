@@ -63,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -367,8 +368,9 @@ fun SettingsScreen(
         saveQuality = downloadSettings.saveQuality()
     }
 
-    var pendingExportKind by remember { mutableStateOf("history") }
-    var pendingImportKind by remember { mutableStateOf("history") }
+    // 文件选择器期间转屏/进程重建不能丢 kind，否则设置导出会写成历史内容
+    var pendingExportKind by rememberSaveable { mutableStateOf("history") }
+    var pendingImportKind by rememberSaveable { mutableStateOf("history") }
     // 导入设置先确认再覆盖：选完文件先存 uri，确认 sheet 点了才真正导入
     var pendingImportSettingsUri by remember { mutableStateOf<Uri?>(null) }
     val exportLauncher = rememberLauncherForActivityResult(
@@ -400,8 +402,20 @@ fun SettingsScreen(
     fun doImport(uri: Uri, kind: String) {
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
+                // 限读 32MB：误选大文件不能整包读进内存把应用撑爆。
+                // 历史上限 5000 条，正常导出远小于此。
                 val json = context.contentResolver.openInputStream(uri)?.use { input ->
-                    input.readBytes().toString(Charsets.UTF_8)
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > 32 * 1024 * 1024) error("文件过大，不是导出文件")
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray().toString(Charsets.UTF_8)
                 } ?: error("打不开所选文件")
                 if (kind == "history") {
                     BackupTransfer.importHistory(context, json)
@@ -420,8 +434,12 @@ fun SettingsScreen(
                         val base = if (kind == "history") {
                             "已导入 ${r.imported} 条历史" +
                                 if (r.skipped > 0) "，跳过 ${r.skipped} 条无效记录" else ""
+                        } else if (r.imported == 0) {
+                            "没有可导入的设置" +
+                                if (r.skipped > 0) "，跳过 ${r.skipped} 项无效内容" else ""
                         } else {
                             "设置已导入" +
+                                (if (r.skipped > 0) "，跳过 ${r.skipped} 项无效内容" else "") +
                                 if (r.remoteApplied) "" else "（模块未连接，抖音内设置未应用）"
                         }
                         AppToast.show(base, long = true)
@@ -1011,11 +1029,15 @@ fun SettingsScreen(
                                                     enabled = moduleEditable &&
                                                         keywordDraft.isNotBlank(),
                                                     onClick = {
-                                                        val word = keywordDraft.trim()
-                                                            .trim(',')
-                                                        if (word.isEmpty()) return@pressable
+                                                        // 一次粘贴多个词按分隔符拆开，
+                                                        // 不能存成一行「a,b」删一个全没
+                                                        val words = keywordDraft
+                                                            .split(",")
+                                                            .map { it.trim() }
+                                                            .filter { it.isNotEmpty() }
+                                                        if (words.isEmpty()) return@pressable
                                                         val previousText = videoKeywordText
-                                                        val next = (keywords + word)
+                                                        val next = (keywords + words)
                                                             .distinct()
                                                             .joinToString(",")
                                                         videoKeywordText = next
@@ -1209,8 +1231,7 @@ fun SettingsScreen(
                     cacheDialogOpen = false
                     scope.launch(Dispatchers.IO) {
                         val ok = try {
-                            cacheDirs(context).forEach { clearDirContents(it) }
-                            true
+                            cacheDirs(context).all { clearDirContents(it) }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Throwable) {
@@ -1783,7 +1804,9 @@ private fun ThemeSegmented(
         selectedIndex = modes.indexOf(selected).coerceAtLeast(0),
         onSelect = { index ->
             val mode = modes[index]
-            if (reveal != null && segBounds.width > 0f) {
+            if (mode == selected) {
+                // 已是当前主题，不重播切换动画
+            } else if (reveal != null && segBounds.width > 0f) {
                 val segWidth = segBounds.width / modes.size
                 val origin = Offset(
                     x = segBounds.left + segWidth * (index + 0.5f),
@@ -1837,14 +1860,23 @@ private fun dirSize(file: File): Long {
     return file.listFiles()?.sumOf { dirSize(it) } ?: 0L
 }
 
-private fun clearDirContents(dir: File) {
+private fun containsResume(file: File): Boolean =
+    isResumeDir(file) || isResumeFile(file) ||
+        (file.isDirectory && file.listFiles()?.any { containsResume(it) } == true)
+
+/** 返回是否全清掉（断点目录/文件不算失败）；删不掉要如实报，不能假装成功。 */
+private fun clearDirContents(dir: File): Boolean {
+    var ok = true
     dir.listFiles()?.forEach { child ->
         if (isResumeDir(child) || isResumeFile(child)) return@forEach
-        if (child.isDirectory) clearDirContents(child)
+        if (child.isDirectory && !clearDirContents(child)) ok = false
         // 目录里还留着断点子目录时 delete 会失败，留着即可，
-        // 不能为了删空目录把断点一起带走
-        child.delete()
+        // 不能为了删空目录把断点一起带走；这种情况不算清除失败
+        if (!child.delete() && child.exists() && !containsResume(child)) {
+            ok = false
+        }
     }
+    return ok
 }
 
 private fun formatBytes(bytes: Long): String = when {
@@ -1865,6 +1897,7 @@ private fun AuroraSettingsRows(themeMode: ThemeMode) {
     }
     val colors = if (dark) config.darkColors else config.lightColors
     var editing by remember(dark) { mutableStateOf(-1) }
+    var resetConfirmOpen by remember { mutableStateOf(false) }
 
     fun setColors(next: List<Color>) {
         AuroraStore.update {
@@ -1883,7 +1916,7 @@ private fun AuroraSettingsRows(themeMode: ThemeMode) {
                 Modifier
                     .heightIn(min = 44.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .pressable(onClick = { AuroraStore.reset(); editing = -1 })
+                    .pressable(onClick = { resetConfirmOpen = true })
                     .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1940,6 +1973,7 @@ private fun AuroraSettingsRows(themeMode: ThemeMode) {
         ExpandGroup(visible = editing in colors.indices) {
             if (editing in colors.indices) {
                 AuroraPalette(
+                    slot = editing * 2 + if (dark) 1 else 0,
                     color = colors[editing],
                     canRemove = colors.size > 1,
                     onColor = { picked ->
@@ -1980,30 +2014,47 @@ private fun AuroraSettingsRows(themeMode: ThemeMode) {
             ),
         )
     }
+    if (resetConfirmOpen) {
+        BgConfirmSheet(
+            title = "恢复默认光晕",
+            message = "深色、浅色配色与流动速度都会恢复默认，当前自定义会丢失。",
+            confirmText = "恢复默认",
+            danger = true,
+            onConfirm = {
+                resetConfirmOpen = false
+                AuroraStore.reset()
+                editing = -1
+            },
+            onDismiss = { resetConfirmOpen = false },
+        )
+    }
 }
 
 /** 调色盘：预设色 + 色相/饱和/明度滑杆，选色实时预览。 */
 @Composable
 private fun AuroraPalette(
+    slot: Int,
     color: Color,
     canRemove: Boolean,
     onColor: (Color) -> Unit,
     onRemove: () -> Unit,
 ) {
-    val hsv = remember(color) {
-        FloatArray(3).also {
-            android.graphics.Color.colorToHSV(
-                android.graphics.Color.rgb(
-                    (color.red * 255).toInt(),
-                    (color.green * 255).toInt(),
-                    (color.blue * 255).toInt(),
-                ), it,
-            )
-        }
+    // 按色位记忆而不是按 color：滑杆拖动每步都改 color，
+    // remember(color) 会把 HSV 从取整后的颜色重算，灰色时色相归零、
+    // 拖动抖动。换色位（slot 变）才重新取初值。
+    fun hsvOf(c: Color): FloatArray = FloatArray(3).also {
+        android.graphics.Color.colorToHSV(
+            android.graphics.Color.rgb(
+                (c.red * 255).toInt(),
+                (c.green * 255).toInt(),
+                (c.blue * 255).toInt(),
+            ), it,
+        )
     }
-    var hue by remember(color) { mutableStateOf(hsv[0]) }
-    var sat by remember(color) { mutableStateOf(hsv[1]) }
-    var value by remember(color) { mutableStateOf(hsv[2]) }
+    val hsv = remember(slot) { hsvOf(color) }
+    var hue by remember(slot) { mutableStateOf(hsv[0]) }
+    var sat by remember(slot) { mutableStateOf(hsv[1]) }
+    var value by remember(slot) { mutableStateOf(hsv[2]) }
 
     fun emit() {
         onColor(Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value))))
@@ -2029,7 +2080,12 @@ private fun AuroraPalette(
                                 MaterialTheme.colorScheme.outlineVariant,
                                 CircleShape,
                             )
-                            .pressable(onClick = { onColor(Color(argb)) }),
+                            .pressable(onClick = {
+                                val picked = Color(argb)
+                                val p = hsvOf(picked)
+                                hue = p[0]; sat = p[1]; value = p[2]
+                                onColor(picked)
+                            }),
                     )
                     Spacer(Modifier.width(8.dp))
                 }

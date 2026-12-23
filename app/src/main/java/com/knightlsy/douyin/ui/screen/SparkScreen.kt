@@ -203,6 +203,12 @@ fun SparkScreen() {
             SparkConfigStore.load()?.let { config = it }
         }
         sessions = SparkRepository.loadSessions(context)
+        // 勾选名单跨重建保留，但已不在会话列表里的 id 要剔掉，
+        // 否则按钮计数与实际能续的人对不上
+        if (sessions.isNotEmpty() && pickedList.isNotEmpty()) {
+            val ids = sessions.map { it.id }.toSet()
+            pickedList = pickedList.filter { it in ids }
+        }
         results = SparkRepository.loadResults(context, 5)
         today = currentDay()
         snapshotAt = snapshotUpdatedAt(context)
@@ -304,6 +310,8 @@ fun SparkScreen() {
     val cfg = config
     val pending = sessions.count { it.needsRenew }
     val doneToday = sessions.count { it.kind == SparkRepository.SparkKind.LIT }
+    // 快照不是今天的时，「已燃」不能说成「今日已续」
+    val snapshotIsToday = isSameDay(snapshotAt, today)
     val longestDays = sessions.maxOfOrNull { it.days } ?: 0
     val lastRun = results.firstOrNull()
     val orderedSessions = sessions.sortedWith(
@@ -338,9 +346,11 @@ fun SparkScreen() {
             AppToast.show("模块未连接，请求没写进去")
         } else {
             if (selectedOnly) pickedList = emptyList()
+            // 起始时刻在拉起前记：结果 at 可能早于拉起后取的时刻，
+            // 那样运行态要等 90 秒超时才恢复
+            renewStartedAt = System.currentTimeMillis()
             val launched = launchDouyin(context)
             if (launched) {
-                renewStartedAt = System.currentTimeMillis()
                 renewRunning = true
             }
             LogStore.i(
@@ -422,7 +432,11 @@ fun SparkScreen() {
             SparkCard {
                 Column(Modifier.padding(vertical = 16.dp)) {
                     Row(verticalAlignment = Alignment.Bottom) {
-                        OverviewStat("今日已续", doneToday.toString(), scheme.onSurface)
+                        OverviewStat(
+                            if (snapshotIsToday) "今日已续" else "已燃",
+                            doneToday.toString(),
+                            scheme.onSurface,
+                        )
                         Spacer(Modifier.width(28.dp))
                         OverviewStat("待续", pending.toString(), scheme.onSurface)
                         Spacer(Modifier.weight(1f))
@@ -468,7 +482,7 @@ fun SparkScreen() {
                         )
                         Spacer(Modifier.width(7.dp))
                         Text(
-                            if (ranToday) "今天已自动执行" else "今天尚未执行",
+                            if (ranToday) "今天已执行" else "今天尚未执行",
                             fontSize = 12.sp,
                             color = scheme.onSurfaceVariant,
                         )
@@ -644,6 +658,7 @@ fun SparkScreen() {
             ) {
                 SessionRow(
                     session = s,
+                    snapshotIsToday = snapshotIsToday,
                     checked = s.id in pickedIds,
                     onCheck = { want ->
                         pickedList =
@@ -782,6 +797,7 @@ private fun PrimaryAction(text: String, enabled: Boolean, onClick: () -> Unit) {
 @Composable
 private fun SessionRow(
     session: SparkRepository.Session,
+    snapshotIsToday: Boolean,
     checked: Boolean,
     onCheck: (Boolean) -> Unit,
     forceState: ForceState,
@@ -832,12 +848,22 @@ private fun SessionRow(
                 Spacer(Modifier.width(6.dp))
                 Text(
                     buildString {
-                        append(if (lit) "今日已续" else "待续")
-                        if (session.days > 0) append(" · ${session.days} 天")
-                        if (!lit && session.kind != SparkRepository.SparkKind.NONE) {
-                            append(" · ${session.kind.label}")
+                        // 状态以抖音原话为准：有 stateText 就原样显示
+                        // （如重燃倒计时），没有才用本地标签
+                        append(
+                            when {
+                                session.stateText.isNotBlank() -> session.stateText
+                                lit && snapshotIsToday -> "今日已续"
+                                lit -> "已燃"
+                                else -> session.kind.label
+                            }
+                        )
+                        if (session.stateText.isBlank() && session.days > 0) {
+                            append(" · ${session.days} 天")
                         }
                     },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     fontSize = 11.5.sp,
                     color = scheme.onSurfaceVariant,
                 )
@@ -1065,7 +1091,7 @@ private fun RulesCard(
                     value = cfg.windowStartMin / 60,
                     step = 1,
                     range = 0..23,
-                    suffix = ":00",
+                    suffix = ":%02d".format(cfg.windowStartMin % 60),
                     enabled = enabled,
                     nested = true,
                 ) { onChange(cfg.copy(windowStartMin = it * 60 + cfg.windowStartMin % 60)) }
@@ -1077,7 +1103,7 @@ private fun RulesCard(
                     value = cfg.windowEndMin / 60,
                     step = 1,
                     range = 0..23,
-                    suffix = ":00",
+                    suffix = ":%02d".format(cfg.windowEndMin % 60),
                     enabled = enabled,
                     nested = true,
                 ) { onChange(cfg.copy(windowEndMin = it * 60 + cfg.windowEndMin % 60)) }
@@ -1362,7 +1388,10 @@ private fun StepperRow(
     var pressBase by remember { mutableIntStateOf(value) }
     fun applySteps(direction: Int, totalSteps: Int) {
         if (totalSteps == 1) pressBase = value
-        onChange((pressBase + direction * step * totalSteps).coerceIn(range.first, range.last))
+        val next = (pressBase + direction * step * totalSteps)
+            .coerceIn(range.first, range.last)
+        // 已到界还长按：不重复保存同一值
+        if (next != value) onChange(next)
     }
     Row(
         Modifier

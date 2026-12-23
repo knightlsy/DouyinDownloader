@@ -109,6 +109,10 @@ public final class HookHealth {
             if (root.optJSONArray("entries") == null) {
                 return;
             }
+            // 未来时间戳不能落盘，否则之后所有正常状态都被当旧的丢弃
+            if (root.optLong("at", 0L) > System.currentTimeMillis() + 5 * 60_000L) {
+                return;
+            }
             // 旧广播后到不能盖新状态
             SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             long prevAt = 0L;

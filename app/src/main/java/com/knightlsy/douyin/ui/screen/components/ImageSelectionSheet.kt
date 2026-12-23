@@ -97,16 +97,18 @@ private const val MaterializeScaleFrom = 0.96f
  * - 初始勾选由调用方传入（与图集卡片共用同一份状态），浮层内增减实时回写；
  *   空选择就是空选择，绝不解释成全选（卡片里取消几张，进浮层不能变回全部）
  * - 顶部显示「已选 3/12」，右侧一键全选/取消
- * - 点遮罩或返回键关闭，勾选已回写卡片保留；拖拽条 / 标题区下拉也能关闭
- *   （1:1 跟手、速度交接、惯性投影吸附，见下方 dragY 的说明）
- * - 确认后把选中的 URL 列表交给调用方，浮层自己不碰下载逻辑
+ * - 点图看大图、点右上勾选才增减选择，与图集卡片同一语义
+ * - 「取消」回滚到打开时的勾选；点遮罩/返回/下拉关闭则保留已回写
+ *   的勾选（拖拽 1:1 跟手、速度交接、惯性投影吸附，见 dragY 说明）
+ * - 确认后把选中的下标列表交给调用方（按下标取图/实况，不靠
+ *   URL 反查，重复 URL 不串实况），浮层自己不碰下载逻辑
  */
 @Composable
 fun ImageSelectionSheet(
     collection: ContentInfo.ImageCollection,
     initialSelection: Set<Int>,
     onDismiss: () -> Unit,
-    onConfirm: (List<String>) -> Unit,
+    onConfirm: (List<Int>) -> Unit,
     /** 勾选变化回写调用方：关掉浮层后卡片上的勾选与浮层里一致。 */
     onSelectionChange: (Set<Int>) -> Unit = {},
 ) {
@@ -114,9 +116,13 @@ fun ImageSelectionSheet(
     val total = collection.imageUrls.size
     // 以图集 id 为 key：同一张卡复用时不要沿用上一次的勾选。
     // 空选择不自动全选 —— 用户在卡片里明确取消了全部，进浮层应看到空选。
-    var selected by remember(collection.id) {
-        mutableStateOf(initialSelection.filter { it in collection.imageUrls.indices }.toSet())
+    // 打开时的勾选快照：「取消」回滚到这一份
+    val initial = remember(collection.id) {
+        initialSelection.filter { it in collection.imageUrls.indices }.toSet()
     }
+    var selected by remember(collection.id) { mutableStateOf(initial) }
+    // 点图看大图的当前下标（null = 没开看图器）
+    var viewingIndex by remember(collection.id) { mutableStateOf<Int?>(null) }
     // 实时回写（含初始值，幂等）：状态归属在调用方，浮层只是编辑器
     LaunchedEffect(selected) { onSelectionChange(selected) }
 
@@ -371,8 +377,16 @@ fun ImageSelectionSheet(
                 // ── 网格 ──
                 // 这里可以用 LazyVerticalGrid：浮层是独立的一屏，不在外层的 LazyColumn 里，
                 // 不存在嵌套滚动崩溃的问题（卡片内嵌版之所以手写 chunked(3) 就是怕这个）。
+                // 列数按面板宽算（面板限宽 640dp）：横屏/大屏 4–5 列，
+                // 竖屏手机仍 3 列，格子不被拉巨大
+                val panelWidth = minOf(maxWidth, 640.dp)
+                val gridColumns = when {
+                    panelWidth >= 560.dp -> 5
+                    panelWidth >= 430.dp -> 4
+                    else -> 3
+                }
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
+                    columns = GridCells.Fixed(gridColumns),
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -385,6 +399,7 @@ fun ImageSelectionSheet(
                             index = index,
                             isLive = collection.animatedUrls.getOrNull(index) != null,
                             isSelected = index in selected,
+                            onClick = { viewingIndex = index },
                             onToggle = {
                                 selected = if (index in selected) {
                                     selected - index
@@ -408,8 +423,16 @@ fun ImageSelectionSheet(
                             .weight(1f)
                             .heightIn(min = 46.dp)
                             // pressable 放在 clip/background 之前：按压缩放把底色一起带上，
-                            // 否则只有文字缩、色块不缩，看着像坏了
-                            .pressable(onClick = { dismissAnimated() })
+                            // 否则只有文字缩、色块不缩，看着像坏了。
+                            // 「取消」回滚：先把勾选恢复成打开时快照（实时回写
+                            // effect 与退场回调双路都写 initial，不被旧值覆盖）
+                            .pressable(onClick = {
+                                selected = initial
+                                dismissAnimated {
+                                    onSelectionChange(initial)
+                                    onDismiss()
+                                }
+                            })
                             .clip(RoundedCornerShape(50))
                             .background(c.ink.copy(alpha = 0.07f))
                             .padding(horizontal = 10.dp, vertical = 10.dp),
@@ -431,7 +454,7 @@ fun ImageSelectionSheet(
                                         // §7：先播退场（反向 materialize）再交回调用方，
                                         // 让确认的关闭也沿进来的同一条路退出
                                         dismissAnimated {
-                                            onConfirm(selected.sorted().map { collection.imageUrls[it] })
+                                            onConfirm(selected.sorted())
                                         }
                                     }
                                 },
@@ -457,15 +480,26 @@ fun ImageSelectionSheet(
             }
         }
     }
+
+    // 点图看大图（与图集卡片同一语义）：看图器叠在浮层之上，
+    // 关闭回浮层继续选，不带下载键（下载走浮层确认）。
+    viewingIndex?.let { index ->
+        ImageViewerDialog(
+            urls = collection.imageUrls,
+            initialIndex = index,
+            onDismiss = { viewingIndex = null },
+        )
+    }
 }
 
-/** 浮层里的单张图。勾选圈叠在右上角，序号在左上角。 */
+/** 浮层里的单张图。点图看大图，勾选圈叠在右上角，序号在左上角。 */
 @Composable
 private fun SelectionCell(
     url: String,
     index: Int,
     isLive: Boolean,
     isSelected: Boolean,
+    onClick: () -> Unit,
     onToggle: () -> Unit,
 ) {
     val c = LocalBgColors.current
@@ -473,8 +507,9 @@ private fun SelectionCell(
         Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
+            // 点图看大图（同图集卡片）；增减选择只走右上勾选圈。
             // 大面积格子缩放轻一点（0.985），整片网格一起晃会很闹
-            .pressable(onClick = onToggle, pressedScale = 0.985f)
+            .pressable(onClick = onClick, pressedScale = 0.985f)
             .clip(RoundedCornerShape(14.dp))
             .background(c.raise)
     ) {

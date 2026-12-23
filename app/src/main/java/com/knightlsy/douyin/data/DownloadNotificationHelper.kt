@@ -59,19 +59,21 @@ class DownloadNotificationHelper(private val context: Context) {
         taskId: String, title: String, progress: Int, total: Int,
         speedText: String? = null,
     ) {
+        // 进度一律 clamp 到 0..100：上层比例算错也不能在通知栏报 105%
+        val percent = progress.coerceIn(0, 100)
         val now = System.currentTimeMillis()
         val last = lastUpdateTime[taskId] ?: 0
-        if (now - last < MIN_UPDATE_INTERVAL && progress < 100) return
+        if (now - last < MIN_UPDATE_INTERVAL && percent < 100) return
         lastUpdateTime[taskId] = now
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
             .setContentTitle(title)
             .setContentText(
-                if (speedText.isNullOrBlank()) "下载中 $progress%"
-                else "下载中 $progress% · $speedText"
+                if (speedText.isNullOrBlank()) "下载中 $percent%"
+                else "下载中 $percent% · $speedText"
             )
-            .setProgress(total, progress, false)
+            .setProgress(100, percent, false)
             .setOngoing(true)
             .setSilent(true)
             .setOnlyAlertOnce(true)
@@ -102,6 +104,9 @@ class DownloadNotificationHelper(private val context: Context) {
         taskId: String, title: String, count: Int,
         firstFile: String? = null, mimeType: String? = null,
         allFiles: List<String> = emptyList(),
+        // 部分完成说明（如「成功 8 张，失败 2 张」）：非空时标题与文案
+        // 明示部分完成，不报「下载完成」误导用户以为全下好了
+        partialNote: String? = null,
     ) {
         lastUpdateTime.remove(taskId)
         // 点通知本体直接打开文件（视频进播放器、图片进相册）：
@@ -114,13 +119,17 @@ class DownloadNotificationHelper(private val context: Context) {
         } else {
             contentIntent
         }
+        val partial = !partialNote.isNullOrBlank()
+        val contentText = when {
+            partial -> "$title · 已保存 $count 个文件，$partialNote，点按打开"
+            count > 1 -> "$title · $count 个文件，点按打开"
+            else -> "$title，点按打开"
+        }
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
-            .setContentTitle("下载完成")
-            .setContentText(
-                if (count > 1) "$title · $count 个文件，点按打开"
-                else "$title，点按打开"
-            )
+            .setContentTitle(if (partial) "部分完成" else "下载完成")
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)
@@ -188,18 +197,23 @@ class DownloadNotificationHelper(private val context: Context) {
         )
     }
 
-    fun showError(taskId: String, error: String) {
+    fun showError(taskId: String, error: String, title: String? = null) {
         lastUpdateTime.remove(taskId)
         // 失败文案与任务卡同一套人话分类（humanizeError），
         // 不再把 HTTP 码/英文异常原文直接甩到通知栏；长文案用
         // BigText 展开看全。带「重试」Action，经接收器回 ViewModel，
-        // 进程被杀时接收器回退打开 App。
+        // 进程被杀时接收器回退打开 App。标题带作品名，多条失败
+        // 通知并存时能分清是哪条。
         val message = humanizeError(error)
+        val workTitle = title?.takeIf { it.isNotBlank() }
+        val contentText = if (workTitle != null) "$workTitle\n$message" else message
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
-            .setContentTitle("下载失败")
+            .setContentTitle(
+                if (workTitle != null) "下载失败 · $workTitle" else "下载失败"
+            )
             .setContentText(message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)

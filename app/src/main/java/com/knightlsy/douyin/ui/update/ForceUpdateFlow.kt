@@ -277,9 +277,10 @@ fun ForceUpdateFlow(context: Context) {
         val file = (stage as? UpdateStage.NeedsPermission)?.file ?: return
         pendingInstall = file
         val intent = apkUpdater.installPermissionIntent()
-        if (intent != null) {
+        val launched = intent != null && runCatching {
             installPermLauncher.launch(intent)
-        } else {
+        }.isSuccess
+        if (!launched) {
             // 这台机器没有授权页，只能让用户自己去系统设置里开
             apkUpdater.openInstallPermissionSettings()
             AppToast.show("请允许安装未知应用，回来后继续安装", long = true)
@@ -449,9 +450,18 @@ fun ForceUpdateFlow(context: Context) {
                         }
                     )
                     if (stalledMs >= STALL_LIMIT_MS) {
-                                    if (fallbackUrl.isNotBlank()) apkUpdater.openInBrowser(fallbackUrl)
+                        // 先停系统任务再走浏览器：不停的话它可能在后台
+                        // 继续下完，与浏览器重复下载、文件互相覆盖
+                        downloadId = null
+                        apkUpdater.cancelDownload(id)
+                        val opened = fallbackUrl.isNotBlank() &&
+                            apkUpdater.openInBrowser(fallbackUrl)
                         stage = UpdateStage.FallbackToBrowser(
-                            "下载无进展，已用浏览器打开。本次未做完整性校验。"
+                            if (opened) {
+                                "下载无进展，已用浏览器打开。本次未做完整性校验。"
+                            } else {
+                                "下载无进展，浏览器也打不开。可换线路重试应用内下载。"
+                            }
                         )
                         break
                     }
@@ -492,7 +502,11 @@ fun ForceUpdateFlow(context: Context) {
                         ?: apkUpdater.findExisting(result.version)
                     if (existing != null && existing.exists()) {
                         updateJob = scope.launch {
-                            verifyThenInstall(existing, result.sha256, result.size, result.version)
+                            val ok = verifyThenInstall(
+                                existing, result.sha256, result.size, result.version,
+                            )
+                            // 现成包校验不过同样排除来源线路，避免重试选回坏线
+                            if (!ok) markLineFailed(selectedUrl)
                         }
                     } else {
                         // ② 没有现成的包 → 选线下载。
@@ -561,12 +575,16 @@ fun ForceUpdateFlow(context: Context) {
                 // 反复失败的浏览器兜底：用原始下载地址（不用已失败的镜像线），
                 // 明说无完整性校验；页面不关，回来还能继续应用内下载/重新检查。
                 if (result.downloadUrl.isNotBlank()) {
-                    apkUpdater.openInBrowser(result.downloadUrl)
-                    AppToast.show("已用浏览器打开下载，本次未做完整性校验", long = true)
+                    if (apkUpdater.openInBrowser(result.downloadUrl)) {
+                        AppToast.show("已用浏览器打开下载，本次未做完整性校验", long = true)
+                    } else {
+                        AppToast.show("打不开浏览器，可换线路重试", long = true)
+                    }
                 }
             },
             onContinueInstall = { continueInstall() },
             onRetry = {
+                if (isRechecking) return@ForceUpdateDialog
                 // 只重新检查，不跳过：检查到更新仍然停在这个界面。
                 // 但查到「已是最新」（比如服务端撤下了坏版本）必须有反馈
                 // 并关弹窗 —— 原来这种结果什么都不发生，用户以为按钮坏了，

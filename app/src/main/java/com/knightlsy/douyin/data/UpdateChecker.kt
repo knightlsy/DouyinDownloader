@@ -24,8 +24,8 @@ class UpdateChecker(private val context: Context) {
         // 公开给 AboutScreen 复用 —— 那边原来直接问 GitHub 匿名 API，
         // 国内被限流（403）时更新日志整块变空，改为先问这里。
         const val API_URL = "https://douyinapi.knightlsy.cn"
-        /** 自建代理在线路列表里的名字（界面显示用；竞速时和其它线路平等竞争）。 */
-        private const val SELF_HOSTED_NAME = "自建代理"
+        /** 加速线路在线路列表里的名字（界面显示用；竞速时和其它线路平等竞争）。 */
+        private const val SELF_HOSTED_NAME = "加速线路"
         // 备选：GitHub Release 列表
         //
         // 用列表接口而不是 /releases/latest：跨版本升级时只看得到最新一版的 body，
@@ -75,6 +75,9 @@ class UpdateChecker(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        // 总时限兜底：DNS 卡住/滴数据时 connect/read 超时管不住，
+        // 关于页拉日志是串行两条线，没它能挂几十秒
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     // 测速客户端：超时要短。并发探测时最慢的那条决定总耗时，

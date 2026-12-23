@@ -43,6 +43,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,7 +53,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -74,6 +74,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.SubcomposeAsyncImage
@@ -146,18 +149,44 @@ fun MainScreen(
     var viewer by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
     var recentViewing by remember { mutableStateOf<DownloadHistoryItem?>(null) }
     var pickingCollection by remember { mutableStateOf(false) }
-    // 错误条「重新粘贴」聚焦链接输入框
-    val inputFocusRequester = remember { FocusRequester() }
     var collectionSelection by remember(uiState.contentInfo?.id, uiState.parsedUrl) {
         mutableStateOf<Set<Int>?>(null)
     }
 
-    // 最近保存：分页取 3 条；有任务完成时重取，刚下完的立刻出现。
+    // 最近保存：分页取 3 条。重取时机：任务完成、回前台（模块下载/
+    // 历史页删除等首页看不见的变化）、完成提示出现——任务先置
+    // COMPLETED、历史后落盘，只盯 completedCount 会抢在落盘前读到旧
+    // 列表且不再重读；successMessage 在历史落盘后才置位，作第二触发。
     // recentLoaded 区分「还没读完」和「真的没有」。
     var recentHistory by remember { mutableStateOf<List<DownloadHistoryItem>>(emptyList()) }
     var recentLoaded by remember { mutableStateOf(false) }
+    var resumeTick by remember { mutableStateOf(0) }
+    val lifecycleOwner = remember(context) {
+        generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<LifecycleOwner>()
+            .firstOrNull()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+                // 设置页/后台期间改的保存画质回前台一并同步；
+                // 今日下载数同理（后台模块下载/跨零点后不能停在旧值）
+                viewModel.refreshSaveQuality()
+                viewModel.refreshTodayCount()
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
     val completedCount = tasks.count { it.status == DownloadStatus.COMPLETED }
-    LaunchedEffect(completedCount) {
+    // 清空已完成只清全下完的（部分完成是补下入口，数据层保留）：
+    // 按钮显隐/计数/确认文案都按这个口径，不再按全部 COMPLETED 算
+    val clearableCompletedCount = tasks.count {
+        it.status == DownloadStatus.COMPLETED && it.errorMessage.isNullOrBlank()
+    }
+    val partialCompletedCount = completedCount - clearableCompletedCount
+    LaunchedEffect(completedCount, resumeTick, uiState.successMessage) {
         try {
             recentHistory = withContext(Dispatchers.IO) {
                 HistoryRepository(context).getPage("", null, 3, 0).items
@@ -165,7 +194,8 @@ fun MainScreen(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            recentHistory = emptyList()
+            // 刷新失败保留上次列表，不把已有最近保存抹成空/引导页
+            if (!recentLoaded) recentHistory = emptyList()
         }
         recentLoaded = true
     }
@@ -214,6 +244,7 @@ fun MainScreen(
     // 从设置页回来时同步保存画质/模块状态/今日数
     LaunchedEffect(Unit) {
         viewModel.refreshSaveQuality()
+        viewModel.refreshTodayCount()
     }
 
     LaunchedEffect(uiState.successMessage) {
@@ -277,7 +308,6 @@ fun MainScreen(
                         onPaste = viewModel::pasteFromClipboard,
                         onParse = viewModel::parseAndPreview,
                         onCancel = viewModel::cancelParse,
-                        focusRequester = inputFocusRequester,
                     )
 
                     // 批量解析进度：常驻一行（toast 会消失，逐条解析要几十秒）
@@ -332,11 +362,28 @@ fun MainScreen(
                                     error = error,
                                     onRetry = viewModel::retryError,
                                     onDismiss = viewModel::clearError,
-                                    onFocusInput = {
-                                        runCatching { inputFocusRequester.requestFocus() }
-                                    },
+                                    onPaste = viewModel::pasteFromClipboard,
                                 )
                             }
+                        }
+                    }
+
+                    // 批量解析失败：常驻入口（重试走多链接确认、放弃清掉），
+                    // 保留最后一份计数渲染退场动画，同上方错误条。
+                    var lastBatchFailedCount by remember { mutableStateOf(0) }
+                    LaunchedEffect(uiState.batchFailedUrls.size) {
+                        if (uiState.batchFailedUrls.isNotEmpty()) {
+                            lastBatchFailedCount = uiState.batchFailedUrls.size
+                        }
+                    }
+                    BgDisclosure(visible = uiState.batchFailedUrls.isNotEmpty()) {
+                        Column {
+                            Spacer(Modifier.height(14.dp))
+                            BatchFailedBanner(
+                                count = lastBatchFailedCount,
+                                onRetry = viewModel::retryBatchFailed,
+                                onDismiss = viewModel::dismissBatchFailed,
+                            )
                         }
                     }
 
@@ -355,6 +402,7 @@ fun MainScreen(
                             tasks = interruptedTasks,
                             onReparse = { viewModel.reparseInterrupted(it) },
                             onDismiss = { viewModel.clearInterruptedNotice() },
+                            onDiscard = { viewModel.discardInterruptedTasks() },
                         )
                     }
                 }
@@ -480,15 +528,11 @@ fun MainScreen(
                                 onImageClick = { idx -> viewer = info.imageUrls to idx },
                                 onRequestPick = { pickingCollection = true },
                                 // 主按钮真下载已选：勾选状态就在这里，
-                                // startDownloadSelected 与选图浮层确认同一接线
+                                // 按下标下（实况同下标对应），与选图浮层确认同一接线
                                 onDownloadSelected = {
                                     val sel = collectionSelection
                                         ?: info.imageUrls.indices.toSet()
-                                    viewModel.startDownloadSelected(
-                                        sel.sorted().mapNotNull {
-                                            info.imageUrls.getOrNull(it)
-                                        },
-                                    )
+                                    viewModel.startDownloadSelectedIndices(sel.sorted())
                                 },
                                 alreadyDownloaded =
                                     uiState.alreadyDownloadedFile != null,
@@ -527,7 +571,7 @@ fun MainScreen(
                             text = "下载任务",
                             modifier = Modifier.weight(1f),
                         )
-                        if (tasks.any { it.status == DownloadStatus.COMPLETED }) {
+                        if (clearableCompletedCount > 0) {
                             Box(
                                 Modifier
                                     .heightIn(min = 44.dp)
@@ -537,7 +581,7 @@ fun MainScreen(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "清空已完成",
+                                    text = "清空已完成（$clearableCompletedCount）",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = c.ink3,
@@ -683,22 +727,30 @@ fun MainScreen(
             urls = urls,
             initialIndex = idx,
             downloadLabel = if (recentViewing != null) "重新解析下载" else "下载当前张",
+            // 图集预览里下当前张不关看图器：翻到下一张还能接着下，
+            // 按钮在看图器内变「已加入下载」给反馈。最近保存是整条
+            // 重新解析，要回首页看解析过程，仍关闭。
+            keepOpenAfterDownload = recentViewing == null,
             onDismiss = {
                 viewer = null
                 recentViewing = null
             },
-            onDownloadCurrent = { url ->
+            onDownloadCurrent = { index, _ ->
                 val recent = recentViewing
-                viewer = null
-                recentViewing = null
                 if (recent != null) {
+                    viewer = null
+                    recentViewing = null
                     if (recent.originalUrl.isNotBlank()) {
                         viewModel.downloadFromUrl(recent.originalUrl)
                     } else {
                         AppToast.show("这条记录没有原链接，无法重新下载")
                     }
                 } else {
-                    viewModel.startDownloadSelected(listOf(url))
+                    // 按当前页下标下当前张，保留解析预览逐张接着下
+                    viewModel.startDownloadSelectedIndices(
+                        listOf(index),
+                        preservePreview = true,
+                    )
                 }
             },
         )
@@ -711,9 +763,9 @@ fun MainScreen(
             initialSelection = collectionSelection
                 ?: pickingTarget.imageUrls.indices.toSet(),
             onDismiss = { pickingCollection = false },
-            onConfirm = { urls ->
+            onConfirm = { indices ->
                 pickingCollection = false
-                viewModel.startDownloadSelected(urls)
+                viewModel.startDownloadSelectedIndices(indices)
             },
             onSelectionChange = { collectionSelection = it },
         )
@@ -736,7 +788,12 @@ fun MainScreen(
     if (showClearCompletedDialog) {
         BgConfirmSheet(
             title = "清空已完成任务",
-            message = "已下载的文件不受影响。",
+            message = "清空 $clearableCompletedCount 条已完成任务，已下载的文件不受影响。" +
+                if (partialCompletedCount > 0) {
+                    "部分完成的 $partialCompletedCount 条会保留，可重试补齐。"
+                } else {
+                    ""
+                },
             confirmText = "清空",
             danger = true,
             onConfirm = {
@@ -963,21 +1020,32 @@ private fun ErrorBanner(
     error: MainError,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
-    /** INVALID_LINK「重新粘贴」时聚焦链接输入框。 */
-    onFocusInput: () -> Unit = {},
+    /** 「重新粘贴」真读剪贴板（粘贴并解析），不是只清框聚焦。 */
+    onPaste: () -> Unit = {},
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     // 标题按错误类型变：一律「解析失败」用户分不清是链接贴错、
-    // 没权限还是断网，处置完全不同
+    // 没权限还是断网，处置完全不同。INVALID_LINK / PARSE_FAILED
+    // 是大类，再按文案细分（空输入不是「不是抖音链接」，
+    // 超时/断网不该只写「解析失败」）。
     val title = when (error.kind) {
-        MainErrorKind.INVALID_LINK -> "不是抖音链接"
+        MainErrorKind.INVALID_LINK -> when {
+            error.message.contains("没有原链接") -> "没有原链接"
+            error.message.contains("请先粘贴") -> "还没粘贴链接"
+            error.message.contains("无法识别") -> "链接无法识别"
+            else -> "不是抖音链接"
+        }
         MainErrorKind.PERMISSION -> "没有存储权限"
         MainErrorKind.NO_NETWORK -> "网络不可用"
         MainErrorKind.PASTE_NO_LINK -> "剪贴板里没有链接"
         MainErrorKind.SHARE_NO_LINK -> "分享内容里没有链接"
-        MainErrorKind.PARSE_FAILED -> "解析失败"
+        MainErrorKind.PARSE_FAILED -> when {
+            error.message.contains("超时") -> "解析超时"
+            error.message.contains("网络") -> "网络连接失败"
+            else -> "解析失败"
+        }
     }
     val retryLabel = when (error.kind) {
         MainErrorKind.PARSE_FAILED, MainErrorKind.NO_NETWORK -> "重试"
@@ -1060,11 +1128,12 @@ private fun ErrorBanner(
                             }
                             onDismiss()
                         }
-                        // 清错链接（VM）+ 聚焦输入框，用户直接粘贴新链接
-                        MainErrorKind.INVALID_LINK -> {
-                            onRetry()
-                            onFocusInput()
-                        }
+                        // 「重新粘贴」真读剪贴板并解析：用户刚去抖音
+                        // 复制了新链接，点它就该直接用新链接；
+                        // 剪贴板仍无链接时错误条换成 PASTE_NO_LINK 说明。
+                        // （VM retryError 对 INVALID_LINK 只清框，故走 onPaste）
+                        MainErrorKind.INVALID_LINK,
+                        MainErrorKind.PASTE_NO_LINK -> onPaste()
                         else -> onRetry()
                     }
                 }) {
@@ -1083,13 +1152,56 @@ private fun ErrorBanner(
     }
 }
 
-/** 上次中断提示条。 */
+/** 批量解析失败条：样式同常驻错误条，重试/放弃二选一。 */
+@Composable
+private fun BatchFailedBanner(
+    count: Int,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = LocalBgColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = BgSpace.gutter)
+            .clip(RoundedCornerShape(BgRadius.r3))
+            .background(c.danger.copy(alpha = 0.07f))
+            .border(1.dp, c.danger.copy(alpha = 0.28f), RoundedCornerShape(BgRadius.r3))
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "$count 条解析失败",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = c.danger,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onRetry) {
+            Text(
+                "重试",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = c.ink,
+            )
+        }
+        TextButton(onClick = onDismiss) {
+            Text("放弃", fontSize = 12.5.sp, color = c.ink3)
+        }
+    }
+}
+
+/**
+ * 上次中断提示条。「知道了」只收起本次提示、记录保留下次再提示；
+ * 「清除记录」明确放弃、删待恢复记录不再提示。
+ */
 @Composable
 private fun InterruptedNoticeBanner(
     message: String,
     tasks: List<InterruptedTask>,
     onReparse: (InterruptedTask) -> Unit,
     onDismiss: () -> Unit,
+    onDiscard: () -> Unit,
 ) {
     val c = LocalBgColors.current
     Column(
@@ -1130,6 +1242,14 @@ private fun InterruptedNoticeBanner(
                         color = c.ink,
                     )
                 }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            TextButton(onClick = onDiscard) {
+                Text("清除记录", fontSize = 12.5.sp, color = c.danger)
             }
         }
     }

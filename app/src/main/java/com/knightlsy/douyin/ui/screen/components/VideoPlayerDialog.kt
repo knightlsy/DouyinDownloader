@@ -392,8 +392,12 @@ fun VideoPlayerDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (playbackSpeed == 1f) "倍速 1x"
-                        else "倍速 ${playbackSpeed}x",
+                        // 整数档不带 .0（2x 不是 2.0x）
+                        text = "倍速 " + if (playbackSpeed % 1f == 0f) {
+                            "${playbackSpeed.toInt()}x"
+                        } else {
+                            "${playbackSpeed}x"
+                        },
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.5.sp,
                         letterSpacing = 1.0.sp,

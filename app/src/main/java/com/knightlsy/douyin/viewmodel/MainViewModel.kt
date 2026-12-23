@@ -23,7 +23,9 @@ import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadKind
 import com.knightlsy.douyin.data.DownloadActionReceiver
 import com.knightlsy.douyin.data.DownloadTask
+import com.knightlsy.douyin.data.HistoryFiles
 import com.knightlsy.douyin.data.HistoryRepository
+import com.knightlsy.douyin.data.effectiveKind
 import com.knightlsy.douyin.data.ParseDiag
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.ModuleReporter
@@ -117,9 +119,32 @@ class MainViewModel @JvmOverloads constructor(
      */
     private val pendingTaskDao = AppDatabase.getDatabase(application).pendingTaskDao()
 
+    /** taskId → 本轮 pending 的 statusName（PENDING:<token>），暂停落盘用。 */
+    private val pendingStatusByTask = ConcurrentHashMap<String, String>()
+
     /**
-     * 启动时发现上次有未完成下载的一次性提示。null = 无提示；
-     * 由 MainScreen 显示，用户点「知道了」后调 [clearInterruptedNotice] 清空。
+     * 已暂停的任务：暂停靠取消 job 实现，job 收尾默认删 pending 记录；
+     * 在此登记后收尾跳过删除并把记录改成 PAUSED，进程被杀后重启
+     * 仍能提示恢复（否则暂停任务静默消失）。继续/取消/删除时清除。
+     */
+    private val pausedTaskIds = ConcurrentHashMap<String, Boolean>()
+
+    /** 选子集下载的任务：写历史时与旧文件清单合并，不覆盖整条。 */
+    private val mergeHistoryTaskIds = ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * 分享进来切回首页的请求计数。导航状态在 AppNavigation（ui 层），
+     * 这里只发信号：导航层 collect 到计数变化时把 currentScreen
+     * 切到 "main"，否则用户停在历史/设置页分享进来，解析在首页
+     * 跑、当前页毫无变化，像没反应。
+     */
+    private val _homeRequest = MutableStateFlow(0)
+    val homeRequest: StateFlow<Int> = _homeRequest.asStateFlow()
+
+    /**
+     * 启动时发现上次有未完成下载的提示。null = 无提示；
+     * 由 MainScreen 显示，「知道了」只收起提示不删记录（见
+     * [clearInterruptedNotice]），明确放弃走 [discardInterruptedTasks]。
      */
     private val _interruptedNotice = MutableStateFlow<String?>(null)
     val interruptedNotice: StateFlow<String?> = _interruptedNotice.asStateFlow()
@@ -132,8 +157,14 @@ class MainViewModel @JvmOverloads constructor(
     val interruptedTasks: StateFlow<List<InterruptedTask>> = _interruptedTasks.asStateFlow()
 
     fun clearInterruptedNotice() {
-        // 用户处理完提示才清表（审查 13）：旧版恢复时读完立即 deleteAll，
-        // 提示还没被看到进程再被杀，记录就永久没了。
+        // 「知道了」只收起本次提示，不销毁待恢复记录：用户可能只是
+        // 先关掉横幅忙别的，记录删了就再也找不回原链接。下次冷启动
+        // 还会提示；明确不要了走 discardInterruptedTasks。
+        _interruptedNotice.value = null
+    }
+
+    /** 明确放弃全部中断任务：清提示并删待恢复记录，不再提示。 */
+    fun discardInterruptedTasks() {
         val ids = _interruptedTasks.value.map { it.id }.filter { it.isNotBlank() }
         _interruptedNotice.value = null
         _interruptedTasks.value = emptyList()
@@ -157,9 +188,9 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     init {
-        // 启动恢复：残留的 pending 记录 = 上次进程死亡时未完成的下载。
-        // 协程早已不存在，不能也不该恢复成「下载中」—— 只提示用户，然后清表，
-        // 保证下一次启动不会重复弹同一条提示。
+        // 启动恢复：残留的 pending 记录 = 上次进程死亡时未完成的下载
+        // （含主动暂停后被杀的 PAUSED 记录）。协程早已不存在，不能也
+        // 不该恢复成「下载中」—— 只提示用户重新解析。
         // 通知栏「取消下载」/「重试」Action 回到这里（审查 27）；
         // retryDownload 自带状态守卫，非失败态任务点重试会被忽略。
         DownloadActionReceiver.cancelHandler = { taskId -> cancelDownload(taskId) }
@@ -168,12 +199,21 @@ class MainViewModel @JvmOverloads constructor(
             try {
                 val leftover = pendingTaskDao.getAll()
                 if (leftover.isNotEmpty()) {
-                    // 不清表：等用户点「知道了」/重新解析后再删（审查 13）。
-                    // 没处理就再被杀，下次启动还会提示，不会静默消失。
+                    // 不清表：「知道了」只收起提示，重新解析/明确放弃才删
+                    // 对应记录。没处理就再被杀，下次启动还会提示。
                     _interruptedTasks.value = leftover.map {
-                        InterruptedTask(id = it.id, title = it.title, originalUrl = it.originalUrl)
+                        InterruptedTask(
+                            id = it.id, title = it.title,
+                            originalUrl = it.originalUrl,
+                            wasPaused = it.statusName.startsWith("PAUSED"),
+                        )
                     }
-                    _interruptedNotice.value = "上次有 ${leftover.size} 个下载未完成"
+                    val pausedCount = leftover.count {
+                        it.statusName.startsWith("PAUSED")
+                    }
+                    _interruptedNotice.value =
+                        "上次有 ${leftover.size} 个下载未完成" +
+                            if (pausedCount > 0) "（含 $pausedCount 个已暂停）" else ""
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -239,6 +279,9 @@ class MainViewModel @JvmOverloads constructor(
      *  旧批量收尾不许把新解析的 isLoading 打回去（同 parseGeneration）。 */
     private var batchJob: Job? = null
     @Volatile private var batchGeneration = 0
+
+    /** 被用户取消的那批代次：收尾时仍许它保留失败/未跑链接（只写清单，不碰加载态）。 */
+    @Volatile private var batchRetainGeneration = -1
 
     private companion object {
         /** 解析超时：超过这个时间基本可判定网络或链接有问题，不该让用户干等。 */
@@ -334,7 +377,8 @@ class MainViewModel @JvmOverloads constructor(
     private val _todayCount = MutableStateFlow(0)
     val todayCount: StateFlow<Int> = _todayCount.asStateFlow()
 
-    private fun refreshTodayCount() {
+    /** 回前台/回首页时刷新今日数（模块下载、跨零点都靠它同步）。 */
+    fun refreshTodayCount() {
         viewModelScope.launch(Dispatchers.IO) {
             val startOfToday = java.util.Calendar.getInstance().apply {
                 set(java.util.Calendar.HOUR_OF_DAY, 0)
@@ -453,6 +497,9 @@ class MainViewModel @JvmOverloads constructor(
     @Volatile private var pendingShareAutoDownload = false
 
     fun onSharedText(text: String) {
+        // 分享进来先切首页（导航层 collect homeRequest 执行切换），
+        // 解析/报错都发生在首页，用户停在别的页也要能看到结果
+        _homeRequest.value += 1
         if (extractUrls(text).size > 1) {
             userEditedInput = false
             _uiState.update { it.copy(inputUrl = text, error = null, clipboardCandidate = null) }
@@ -900,15 +947,22 @@ class MainViewModel @JvmOverloads constructor(
                 multiLinkPrompt = null, inputUrl = "", error = null,
                 isLoading = true,
                 batchProgress = "批量解析中，已加入 0/${urls.size}",
+                batchFailedUrls = emptyList(),
             )
         }
         consumedUrl = urls.firstOrNull()
         val generation = ++batchGeneration
         batchJob = viewModelScope.launch {
+          // 失败链接保留清单供重试（原来只报个数，链接随输入框清空
+          // 一起丢了，用户得回抖音逐条重找）；取消时没跑到的也保留。
+          val failedUrls = mutableListOf<String>()
+          var nextIndex = 0
+          var cancelled = false
           try {
             var queued = 0
             var failed = 0
-            for (url in urls) {
+            for ((index, url) in urls.withIndex()) {
+                nextIndex = index + 1
                 try {
                     val info = withTimeout(PARSE_TIMEOUT_MS) {
                         val id = repository.extractVideoId(url)
@@ -917,6 +971,7 @@ class MainViewModel @JvmOverloads constructor(
                     }
                     if (info == null) {
                         failed++
+                        failedUrls.add(url)
                         LogStore.w("parse", "批量解析失败: ${url.take(80)}")
                         continue
                     }
@@ -939,10 +994,18 @@ class MainViewModel @JvmOverloads constructor(
                     performDownload(taskId, info, url)
                     reportParseSuccess(url, info, type)
                     queued++
+                } catch (e: TimeoutCancellationException) {
+                    // 单条超时只算这条失败，不能当用户取消中断整批
+                    // （TimeoutCancellationException 是 CancellationException 子类）
+                    failed++
+                    failedUrls.add(url)
+                    LogStore.w("parse", "批量解析超时: ${url.take(60)}")
                 } catch (e: CancellationException) {
+                    cancelled = true
                     throw e
                 } catch (e: Exception) {
                     failed++
+                    failedUrls.add(url)
                     LogStore.w("parse", "批量解析异常: ${url.take(60)} ${e.message?.take(60)}")
                 } finally {
                     if (generation == batchGeneration) {
@@ -960,8 +1023,8 @@ class MainViewModel @JvmOverloads constructor(
                     it.copy(
                         successMessage = when {
                             failed == 0 -> "已加入下载队列 $queued 条"
-                            queued == 0 -> "批量解析全部失败（$failed 条），检查链接后重试"
-                            else -> "已加入下载队列 $queued 条，$failed 条解析失败"
+                            queued == 0 -> "批量解析全部失败（$failed 条），可重试"
+                            else -> "已加入下载队列 $queued 条，$failed 条解析失败，可重试"
                         },
                         successMessageLong = false,
                     )
@@ -969,9 +1032,23 @@ class MainViewModel @JvmOverloads constructor(
             }
           } finally {
             // 只有当前代次许复位：取消后用户立刻新解析，旧批量收尾
-            // 不能把新解析的 isLoading 打回去
+            // 不能把新解析的 isLoading 打回去。失败/未跑到的链接保留
+            // 在 batchFailedUrls，界面给「重试失败链接」入口。
+            // 取消时当前这条也没跑完，从它开始保留
+            val retained = (failedUrls +
+                if (cancelled) urls.drop((nextIndex - 1).coerceAtLeast(0))
+                else emptyList()).distinct()
             if (generation == batchGeneration) {
-                _uiState.update { it.copy(isLoading = false, batchProgress = null) }
+                _uiState.update {
+                    it.copy(
+                        isLoading = false, batchProgress = null,
+                        batchFailedUrls = retained,
+                    )
+                }
+            } else if (generation == batchRetainGeneration) {
+                // 用户取消后代次已递增：只保留链接清单，不碰加载态
+                // （新解析可能已经开始，isLoading 归它管）
+                _uiState.update { it.copy(batchFailedUrls = retained) }
             }
           }
         }
@@ -987,6 +1064,19 @@ class MainViewModel @JvmOverloads constructor(
     fun dismissMultiLinkPrompt() {
         pendingShareAutoDownload = false
         _uiState.update { it.copy(multiLinkPrompt = null) }
+    }
+
+    /** 重试批量解析失败保留的链接（走同一批量入队链）。 */
+    fun retryBatchFailed() {
+        val urls = _uiState.value.batchFailedUrls
+        if (urls.isEmpty() || batchJob?.isActive == true) return
+        _uiState.update { it.copy(multiLinkPrompt = urls, batchFailedUrls = emptyList()) }
+        confirmBatchDownload()
+    }
+
+    /** 放弃批量失败链接，不再保留。 */
+    fun dismissBatchFailed() {
+        _uiState.update { it.copy(batchFailedUrls = emptyList()) }
     }
 
     /** 画质档位标签：从候选 URL 的 ratio 参数读，读不到按阶梯顺序兜底。 */
@@ -1014,26 +1104,25 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
-    /** 重复下载提示（审查 26）：历史已有且文件还在，预览区提示已下载过。 */
+    /**
+     * 重复下载提示（审查 26）：历史已有且文件还在，预览区提示已下载过。
+     * 查合并历史（App + 模块两源）：只查 Room 的 app- 记录会漏掉在
+     * 抖音里用模块下过的同一作品，提示不出现、重复下第二份。
+     * 任一文件还在即算（首个被删、其余还在时旧逻辑也漏报）。
+     */
     private fun checkAlreadyDownloaded(info: ContentInfo, type: ContentType) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val kind = if (type == ContentType.IMAGE_COLLECTION) "image" else "video"
-                val entity = AppDatabase.getDatabase(getApplication<Application>())
-                    .historyDao().getById("app-${info.id}-$kind") ?: return@launch
-                val first = entity.downloadedFiles.split("\n").firstOrNull { it.isNotBlank() }
-                    ?: return@launch
-                val exists = when {
-                    first.startsWith("content://") -> runCatching {
-                        getApplication<Application>().contentResolver
-                            .query(android.net.Uri.parse(first), arrayOf("_id"), null, null, null)
-                            ?.use { it.moveToFirst() } == true
-                    }.getOrDefault(false)
-                    first.startsWith("/") -> java.io.File(first).exists()
-                    else -> false
-                }
-                if (exists && _uiState.value.contentInfo?.id == info.id) {
-                    _uiState.update { it.copy(alreadyDownloadedFile = first) }
+                val existing = historyRepository.getAll()
+                    .filter { it.contentId == info.id && effectiveKind(it) == kind }
+                    .flatMap { it.downloadedFiles }
+                    .firstOrNull {
+                        it.isNotBlank() &&
+                            HistoryFiles.exists(getApplication<Application>(), it)
+                    } ?: return@launch
+                if (_uiState.value.contentInfo?.id == info.id) {
+                    _uiState.update { it.copy(alreadyDownloadedFile = existing) }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1058,7 +1147,9 @@ class MainViewModel @JvmOverloads constructor(
         parseGeneration++
         parseJob?.cancel()
         parseJob = null
-        // 批量解析期间解析卡的「取消」同样要真取消批量
+        // 批量解析期间解析卡的「取消」同样要真取消批量；
+        // 记下被取消的代次，收尾时保留失败/未跑链接供重试
+        if (batchJob?.isActive == true) batchRetainGeneration = batchGeneration
         batchGeneration++
         batchJob?.cancel()
         batchJob = null
@@ -1140,19 +1231,31 @@ class MainViewModel @JvmOverloads constructor(
         performDownload(taskId, replaced, originalUrl)
     }
 
-    fun startDownloadSelected(selectedUrls: List<String>) {
+    /**
+     * 按下标下载图集子集：imageUrls 与 animatedUrls 同下标取，
+     * 实况对应不靠 URL 反查（图集里有重复 URL 时反查会串到
+     * 第一张的实况）。越界下标丢弃、重复下标只下一次。
+     *
+     * [preservePreview] = 看图器逐张下：保留解析预览，翻下一张
+     * 还能接着下，不走 [clearPreviewAfterDownload]。
+     */
+    fun startDownloadSelectedIndices(
+        indices: List<Int>,
+        preservePreview: Boolean = false,
+    ) {
         val contentInfo = _uiState.value.contentInfo as? ContentInfo.ImageCollection ?: return
-        if (selectedUrls.isEmpty()) return
+        val valid = indices.filter { it in contentInfo.imageUrls.indices }.distinct()
+        if (valid.isEmpty()) return
         val originalUrl = _uiState.value.parsedUrl ?: _uiState.value.inputUrl.trim()
-        // 选择性下载: 裁剪 imageUrls 的同时按索引对齐裁剪 animatedUrls, 保持实况对应关系
-        val selectedAnim = selectedUrls.map { url ->
-            val idx = contentInfo.imageUrls.indexOf(url)
-            if (idx >= 0) contentInfo.animatedUrls.getOrNull(idx) else null
-        }
-        val selected = contentInfo.copy(imageUrls = selectedUrls, animatedUrls = selectedAnim)
+        val selected = contentInfo.copy(
+            imageUrls = valid.map { contentInfo.imageUrls[it] },
+            animatedUrls = valid.map { contentInfo.animatedUrls.getOrNull(it) },
+        )
         val taskId = UUID.randomUUID().toString()
-        addTask(DownloadTask(id = taskId, contentInfo = selected, type = ContentType.IMAGE_COLLECTION, status = DownloadStatus.PENDING, totalFiles = selectedUrls.size, originalUrl = originalUrl))
-        clearPreviewAfterDownload(originalUrl)
+        // 子集重下：写历史时合并旧文件清单，不覆盖整条（见 HistoryRepository.add）
+        mergeHistoryTaskIds[taskId] = true
+        addTask(DownloadTask(id = taskId, contentInfo = selected, type = ContentType.IMAGE_COLLECTION, status = DownloadStatus.PENDING, totalFiles = valid.size, originalUrl = originalUrl))
+        if (!preservePreview) clearPreviewAfterDownload(originalUrl)
         performDownload(taskId, selected, originalUrl)
     }
 
@@ -1201,7 +1304,10 @@ class MainViewModel @JvmOverloads constructor(
             val msg = "没有存储权限，文件无法保存到相册。请在系统设置里允许「存储」权限后重试"
             updateTaskStatus(taskId, DownloadStatus.FAILED, error = msg)
             updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
-            notificationHelper.showError(taskId, msg)
+            notificationHelper.showError(taskId, msg, contentInfo.title)
+            // 暂停后继续却被前置条件拦下：清掉 PAUSED 待恢复记录，
+            // 任务已明确失败，不该下次启动再报中断
+            deletePendingTask(taskId)
             LogStore.e("dl", "未开始：API ${Build.VERSION.SDK_INT} 缺 WRITE_EXTERNAL_STORAGE 权限")
             return
         }
@@ -1212,7 +1318,8 @@ class MainViewModel @JvmOverloads constructor(
                     val msg = "已设为仅 WiFi 下载，当前是移动网络。连上 WiFi 后重试，或在设置里改移动网络策略"
                     updateTaskStatus(taskId, DownloadStatus.FAILED, error = msg)
                     updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
-                    notificationHelper.showError(taskId, msg)
+                    notificationHelper.showError(taskId, msg, contentInfo.title)
+                    deletePendingTask(taskId)
                     LogStore.w("dl", "未开始：仅 WiFi 策略拦截（移动网络）")
                     return
                 }
@@ -1233,7 +1340,8 @@ class MainViewModel @JvmOverloads constructor(
             val msg = "存储空间不足（可用约 ${availableBytes / 1048576}MB），清理后重试"
             updateTaskStatus(taskId, DownloadStatus.FAILED, error = msg)
             updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
-            notificationHelper.showError(taskId, msg)
+            notificationHelper.showError(taskId, msg, contentInfo.title)
+            deletePendingTask(taskId)
             LogStore.w("dl", "未开始：存储空间不足 available=$availableBytes")
             return
         }
@@ -1246,6 +1354,7 @@ class MainViewModel @JvmOverloads constructor(
         // 只删自己那轮，不误删重试新一轮的记录。
         val runToken = UUID.randomUUID().toString()
         val pendingStatus = "PENDING:$runToken"
+        pendingStatusByTask[taskId] = pendingStatus
         val job = viewModelScope.launch(Dispatchers.IO) {
             // 建任务即落 pending（审查 13）：在并发门排队之前就写，
             // 排队中被杀重启也能提示恢复；旧版拿到并发许可才写，排队的静默消失。
@@ -1303,8 +1412,16 @@ class MainViewModel @JvmOverloads constructor(
                                 lastUiPercent = percent
                                 lastUiMs = now
                                 updateTask(taskId) {
+                                    // progress 是「当前文件」分量，
+                                    // overall=(completedFiles+progress)/totalFiles。
+                                    // 图集上报的 fraction 已是完成比例，直接存
+                                    // 会与 completedFiles 双算超 100%；反解出
+                                    // 当前文件分量并 clamp，overall 恒 ≤100%。
+                                    val total = it.totalFiles.coerceAtLeast(1)
+                                    val perFile = (p.fraction.coerceIn(0f, 1f) * total -
+                                        it.completedFiles).coerceIn(0f, 1f)
                                     it.copy(
-                                        progress = p.fraction.coerceIn(0f, 1f),
+                                        progress = perFile,
                                         downloadedBytes = p.downloadedBytes,
                                         totalBytes = p.totalBytes,
                                         speedBytesPerSec = speed,
@@ -1326,9 +1443,14 @@ class MainViewModel @JvmOverloads constructor(
                         // 必须带上，任务卡和日志都能看出丢了几张，不能报全成功。
                         // var：历史落盘失败时还要往里追加说明（见下）。
                         var partialNote = result.error
+                        // 文件层面的部分完成（历史落盘失败不算，见下区分文案）
+                        val filePartialNote = result.error
                         updateTask(taskId) {
                             it.copy(
-                                status = DownloadStatus.COMPLETED, progress = 1f,
+                                // progress 是当前文件分量，收尾归 0：
+                                // overall 由 completedFiles/totalFiles 给出，
+                                // 全下完=100%，部分完成如实小于 100%
+                                status = DownloadStatus.COMPLETED, progress = 0f,
                                 errorMessage = partialNote, speedBytesPerSec = 0, etaSeconds = null,
                             )
                         }
@@ -1343,6 +1465,7 @@ class MainViewModel @JvmOverloads constructor(
                                 DownloadKind.CONTENT ->
                                     if (contentInfo is ContentInfo.ImageCollection) "image/*" else "video/mp4"
                             },
+                            partialNote = filePartialNote,
                         )
                         if (partialNote != null) {
                             LogStore.w("dl", "部分成功: ${contentInfo.title} → $partialNote")
@@ -1372,14 +1495,18 @@ class MainViewModel @JvmOverloads constructor(
                                 DownloadKind.COVER -> ContentType.IMAGE_COLLECTION
                                 DownloadKind.CONTENT -> contentType
                             }
-                            historyRepository.add(DownloadHistoryItem(
-                                id = "app-${contentInfo.id}-$historyKind", contentId = contentInfo.id, title = contentInfo.title,
-                                author = contentInfo.author, coverUrl = contentInfo.coverUrl,
-                                contentType = historyContentType, originalUrl = originalUrl.ifEmpty { contentInfo.id },
-                                downloadTime = System.currentTimeMillis(), downloadedFiles = result.filePaths,
-                                source = "app", kind = historyKind,
-                                authorSecUid = contentInfo.authorSecUid,
-                            ))
+                            historyRepository.add(
+                                DownloadHistoryItem(
+                                    id = "app-${contentInfo.id}-$historyKind", contentId = contentInfo.id, title = contentInfo.title,
+                                    author = contentInfo.author, coverUrl = contentInfo.coverUrl,
+                                    contentType = historyContentType, originalUrl = originalUrl.ifEmpty { contentInfo.id },
+                                    downloadTime = System.currentTimeMillis(), downloadedFiles = result.filePaths,
+                                    source = "app", kind = historyKind,
+                                    authorSecUid = contentInfo.authorSecUid,
+                                ),
+                                // 选子集重下合并旧清单，保留其余文件
+                                mergeExistingFiles = mergeHistoryTaskIds.containsKey(taskId),
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -1391,19 +1518,26 @@ class MainViewModel @JvmOverloads constructor(
                             partialNote = if (partialNote.isNullOrBlank()) note
                             else "$partialNote；$note"
                         }
-                        updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f, error = partialNote)
-                        // App 内完成提示（通知之外）：用户正盯着任务列表时
-                        // 也能确认已落相册；图集带张数，部分完成明示。
+                        updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 0f, error = partialNote)
+                        // App 内完成提示（通知之外）：文案按类型，音频不报
+                        // 「已保存到相册」；图集带张数；文件部分失败与
+                        // 历史落盘失败分开明示，不混成一句「部分文件失败」。
+                        val baseMessage = when {
+                            kind == DownloadKind.AUDIO -> "音频已保存"
+                            kind == DownloadKind.COVER -> "封面已保存到相册"
+                            contentInfo is ContentInfo.ImageCollection ->
+                                "已保存到相册（${result.filePaths.size} 张）"
+                            else -> "视频已保存"
+                        }
                         _uiState.update {
                             it.copy(
-                                successMessage = when {
-                                    kind == DownloadKind.AUDIO -> "音频已保存"
-                                    contentInfo is ContentInfo.ImageCollection &&
-                                        result.filePaths.size > 1 ->
-                                        "已保存到相册（${result.filePaths.size} 张）" +
-                                            if (partialNote != null) "，部分文件失败" else ""
-                                    partialNote != null -> "已保存到相册，部分文件失败"
-                                    else -> "已保存到相册"
+                                successMessage = baseMessage + when {
+                                    filePartialNote != null &&
+                                        partialNote != filePartialNote ->
+                                        "，部分文件失败，历史记录保存失败"
+                                    filePartialNote != null -> "，部分文件失败"
+                                    partialNote != null -> "，历史记录保存失败"
+                                    else -> ""
                                 },
                                 successMessageLong = false,
                             )
@@ -1411,7 +1545,7 @@ class MainViewModel @JvmOverloads constructor(
                     } else {
                         updateTaskStatus(taskId, DownloadStatus.FAILED, error = result.error)
                         updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
-                        notificationHelper.showError(taskId, result.error ?: "下载失败")
+                        notificationHelper.showError(taskId, result.error ?: "下载失败", contentInfo.title)
                         LogStore.e("dl", "失败: ${contentInfo.title} → ${result.error ?: "未知错误"}")
                     }
                 } catch (e: CancellationException) {
@@ -1421,7 +1555,7 @@ class MainViewModel @JvmOverloads constructor(
                 } catch (e: Exception) {
                     updateTaskStatus(taskId, DownloadStatus.FAILED, error = e.message ?: "下载出错")
                     updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
-                    notificationHelper.showError(taskId, e.message ?: "下载出错")
+                    notificationHelper.showError(taskId, e.message ?: "下载出错", contentInfo.title)
                     LogStore.e("dl", "异常: ${contentInfo.title} → ${e.message ?: "未知异常"}")
                 }
             } finally {
@@ -1442,8 +1576,21 @@ class MainViewModel @JvmOverloads constructor(
                     } else it
                 }
             }
-            // 按轮次删 pending：只删本轮记录（审查 13）
-            deletePendingTask(taskId, pendingStatus)
+            // 按轮次删 pending：只删本轮记录（审查 13）。
+            // 暂停例外：记录已改成 PAUSED 留作进程被杀后的恢复提示，
+            // 这里删掉暂停任务就静默消失了；继续/取消/删除时再清。
+            if (!pausedTaskIds.containsKey(taskId)) {
+                deletePendingTask(taskId, pendingStatus)
+                pendingStatusByTask.remove(taskId, pendingStatus)
+            }
+            // 子集合并标记：全成功后清掉；部分完成/失败/取消保留，
+            // 重试补下时仍要合并旧清单
+            val finished = _downloadTasks.value.firstOrNull { it.id == taskId }
+            if (finished?.status == DownloadStatus.COMPLETED &&
+                finished.errorMessage.isNullOrBlank()
+            ) {
+                mergeHistoryTaskIds.remove(taskId)
+            }
             if (activeJobs.isEmpty()) {
                 DownloadKeepAliveService.stop(getApplication<Application>())
             }
@@ -1482,10 +1629,18 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
-    fun retryDownload(taskId: String) {
+    /** 返回是否受理（通知重试动作据此给反馈）。 */
+    fun retryDownload(taskId: String): Boolean {
+        // 取消中卡住时的出口：先强制落已取消（旧 job 已发取消，
+        // 同作品串行锁保证新一轮不会与旧 job 共写 .part），再重试。
+        if (_downloadTasks.value.firstOrNull { it.id == taskId }?.status ==
+            DownloadStatus.CANCELLING
+        ) {
+            cancelDownload(taskId)
+        }
         // 状态守卫 + 原子迁移（审查 13）：只有失败/已取消/已暂停/部分完成
-        // 能重试；下载中/排队中/取消中连点重试直接忽略，防同任务双跑。
-        if (activeJobs.containsKey(taskId)) return
+        // 能重试；下载中/排队中连点重试直接忽略，防同任务双跑。
+        if (activeJobs.containsKey(taskId)) return false
         var accepted: DownloadTask? = null
         var previousStatus: DownloadStatus? = null
         _downloadTasks.update { tasks ->
@@ -1516,7 +1671,9 @@ class MainViewModel @JvmOverloads constructor(
                 listOf(retried) + tasks.filter { it.id != taskId }
             }
         }
-        val task = accepted ?: return
+        val task = accepted ?: return false
+        // 继续暂停任务：清暂停登记，新一轮 pending 会覆盖 PAUSED 记录
+        pausedTaskIds.remove(taskId)
         // 重试不重复计入统计：先把上一次结果（失败/部分完成的成功）撤掉，
         // 这次跑完再按新结果计一次。totalDownloads 同理减一后由收尾重新加。
         when (previousStatus) {
@@ -1535,44 +1692,90 @@ class MainViewModel @JvmOverloads constructor(
             else -> Unit
         }
         performDownload(taskId, task.contentInfo, task.originalUrl, task.kind)
+        return true
     }
 
-    fun cancelDownload(taskId: String) {
-        val job = activeJobs[taskId]
-        if (job == null) {
-            // 没有活跃 job（排队记录残留等）：直接落取消态
+    /** 返回是否受理（通知取消动作据此给反馈）。 */
+    fun cancelDownload(taskId: String): Boolean {
+        val current = _downloadTasks.value.firstOrNull { it.id == taskId }
+            ?: return false
+        // 已在取消中再点取消 = 强制出口：job 可能卡在不可中断段
+        // （转码等），不能让任务永远停在 CANCELLING 无按钮可点。
+        // 旧 job 已收到取消；摘除句柄后可重试，同作品串行锁保证
+        // 新一轮等旧 job 真正退出临界区才碰 .part/状态文件。
+        if (current.status == DownloadStatus.CANCELLING) {
+            activeJobs.remove(taskId)?.cancel()
+            pausedTaskIds.remove(taskId)
             updateTask(taskId) {
-                if (it.status == DownloadStatus.PENDING ||
-                    it.status == DownloadStatus.DOWNLOADING ||
-                    it.status == DownloadStatus.PAUSED
-                ) {
-                    it.copy(status = DownloadStatus.CANCELLED)
-                } else it
+                it.copy(
+                    status = DownloadStatus.CANCELLED,
+                    speedBytesPerSec = 0, etaSeconds = null,
+                )
             }
             notificationHelper.cancel(taskId)
-            return
+            return true
+        }
+        if (current.status != DownloadStatus.PENDING &&
+            current.status != DownloadStatus.DOWNLOADING &&
+            current.status != DownloadStatus.PAUSED
+        ) {
+            return false
+        }
+        // 取消暂停任务：清暂停登记与待恢复记录，不再提示恢复
+        val wasPaused = pausedTaskIds.remove(taskId) != null ||
+            current.status == DownloadStatus.PAUSED
+        val job = activeJobs[taskId]
+        if (job == null) {
+            // 没有活跃 job（暂停/排队记录残留等）：直接落取消态
+            updateTask(taskId) { it.copy(status = DownloadStatus.CANCELLED) }
+            if (wasPaused) deletePendingTask(taskId)
+            notificationHelper.cancel(taskId)
+            return true
         }
         // 先置「取消中」再取消（审查 13）：句柄不摘除，job 结束回调
-        // 落到 CANCELLED；期间 retry 被守卫挡住。
-        updateTask(taskId) {
-            if (it.status == DownloadStatus.PENDING ||
-                it.status == DownloadStatus.DOWNLOADING ||
-                it.status == DownloadStatus.PAUSED
-            ) {
-                it.copy(status = DownloadStatus.CANCELLING)
-            } else it
-        }
+        // 落到 CANCELLED；期间再点取消走上面的强制出口。
+        updateTask(taskId) { it.copy(status = DownloadStatus.CANCELLING) }
         job.cancel()
         notificationHelper.cancel(taskId)
+        return true
     }
 
-    /** 暂停（审查 25）：取消 job 但保留断点文件与 PAUSED 态，继续时续传。 */
+    /**
+     * 暂停（审查 25）：取消 job 但保留断点文件与 PAUSED 态，继续时续传。
+     * 同时把 pending 记录改成 PAUSED 落盘：进程被杀后重启能提示恢复，
+     * 不再随 job 收尾删记录而静默消失。登记必须在 cancel 之前，
+     * 收尾回调靠它跳过删记录。
+     */
     fun pauseDownload(taskId: String) {
         val job = activeJobs[taskId] ?: return
+        val task = _downloadTasks.value.firstOrNull { it.id == taskId } ?: return
+        if (task.status != DownloadStatus.DOWNLOADING &&
+            task.status != DownloadStatus.PENDING
+        ) {
+            return
+        }
+        pausedTaskIds[taskId] = true
         updateTask(taskId) {
-            if (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.PENDING) {
-                it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0, etaSeconds = null)
-            } else it
+            it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0, etaSeconds = null)
+        }
+        val token = pendingStatusByTask[taskId]?.substringAfter(":", taskId)
+            ?: taskId
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                pendingTaskDao.insert(
+                    PendingTaskEntity(
+                        id = taskId,
+                        title = task.contentInfo.title,
+                        contentId = task.contentInfo.id,
+                        contentType = task.type.name,
+                        originalUrl = task.originalUrl,
+                        statusName = "PAUSED:$token",
+                        createdAt = System.currentTimeMillis(),
+                    )
+                )
+            }.onFailure {
+                Log.w("MainVM", "Persist paused task failed: ${it.message}")
+            }
         }
         job.cancel()
         notificationHelper.cancel(taskId)
@@ -1580,7 +1783,10 @@ class MainViewModel @JvmOverloads constructor(
 
     fun removeTask(taskId: String) {
         // 先从列表摘除再取消：收尾回调 updateTask 对不存在的任务无操作，
-        // 不会把已删除任务的状态又写回来。
+        // 不会把已删除任务的状态又写回来。暂停登记先清，收尾才会删
+        // pending；无 job（暂停态）时这里直接删待恢复记录。
+        pausedTaskIds.remove(taskId)
+        mergeHistoryTaskIds.remove(taskId)
         _downloadTasks.update { tasks -> tasks.filter { it.id != taskId } }
         activeJobs[taskId]?.cancel()
         notificationHelper.cancel(taskId)
@@ -1589,7 +1795,18 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     fun clearCompletedTasks() {
-        _downloadTasks.update { tasks -> tasks.filter { it.status != DownloadStatus.COMPLETED } }
+        // 部分完成（COMPLETED 带 errorMessage）是补下入口，清空已完成
+        // 时保留；只清真正全下完的，否则失败的那几张再没处重试
+        var removedIds = emptyList<String>()
+        _downloadTasks.update { tasks ->
+            removedIds = tasks.filter {
+                it.status == DownloadStatus.COMPLETED && it.errorMessage.isNullOrBlank()
+            }.map { it.id }
+            tasks.filter {
+                it.status != DownloadStatus.COMPLETED || !it.errorMessage.isNullOrBlank()
+            }
+        }
+        removedIds.forEach { mergeHistoryTaskIds.remove(it) }
     }
 
 
@@ -1653,7 +1870,9 @@ data class MainUiState(
     /** successMessage 是否用 long 时长 toast（移动网络警告等要看清的）。 */
     val successMessageLong: Boolean = false,
     /** 批量解析进度文案（如「批量解析中，已加入 2/5」），非空时解析卡下常驻显示。 */
-    val batchProgress: String? = null
+    val batchProgress: String? = null,
+    /** 批量解析失败保留的链接：非空时界面给「重试失败链接/放弃」入口。 */
+    val batchFailedUrls: List<String> = emptyList()
 )
 
 /** 上次中断的下载（恢复入口用）：标题 + 原链接，原链接可能为空（老记录）。 */
@@ -1661,6 +1880,8 @@ data class InterruptedTask(
     val id: String = "",
     val title: String,
     val originalUrl: String,
+    /** 上次是用户主动暂停后进程被杀（界面可标注「已暂停」）。 */
+    val wasPaused: Boolean = false,
 )
 
 data class DownloadStats(

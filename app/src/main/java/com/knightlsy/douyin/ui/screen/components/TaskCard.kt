@@ -261,7 +261,13 @@ fun TaskCard(
             task.status == DownloadStatus.PENDING -> listOf(
                 { PillAction("取消", onClick = askCancel) },
             )
-            task.status == DownloadStatus.CANCELLING -> emptyList()
+            // 取消中也要有出口：job 卡在不可中断段时「取消」强制落
+            // 已取消、「重试」强制取消后重下（VM 已支持），不再无按钮干等。
+            // 已在取消流程里，取消不走确认框。
+            task.status == DownloadStatus.CANCELLING -> listOf(
+                { PillAction("重试", primary = true, onClick = onRetry) },
+                { PillAction("取消", onClick = onCancel) },
+            )
             task.status == DownloadStatus.PAUSED -> listOf(
                 { PillAction("继续", primary = true, onClick = onRetry) },
                 { PillAction("取消", onClick = askCancel) },

@@ -83,8 +83,12 @@ class ApkUpdater(private val context: Context) {
      * 「安装未知应用」的授权页会离开本 App，回来时如果一切从头再来，
      * 用户要白等几十兆 —— 包其实还在私有目录里，直接复用就行。
      */
+    /** 版本号来自网络响应，进文件名先清洗，防 ../ 之类路径穿越。 */
+    private fun safeVersion(version: String): String =
+        version.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
+
     fun findExisting(version: String): File? {
-        val name = "update-" + version.ifBlank { "latest" } + ".apk"
+        val name = "update-" + safeVersion(version) + ".apk"
         return File(downloadDir(), name).takeIf { it.exists() && it.length() > 0L }
     }
 
@@ -94,7 +98,7 @@ class ApkUpdater(private val context: Context) {
      */
     fun startDownload(url: String, version: String): Long? {
         return try {
-            fileName = "update-" + version.ifBlank { "latest" } + ".apk"
+            fileName = "update-" + safeVersion(version) + ".apk"
             clearStale()
             val request = DownloadManager.Request(Uri.parse(url))
                 .setTitle("正在下载新版本")
@@ -230,14 +234,26 @@ class ApkUpdater(private val context: Context) {
             )
         }
 
-        if (expectedSha256.isBlank()) {
-            Log.w(TAG, "verify: server gave no sha256, degraded to size-only check")
-            return VerifyResult.Degraded("完整性校验：已核对安装包大小")
+        // 归一化期望哈希：带 sha256: 前缀或格式不对时不能当成
+        // 「校验不通过」把好包丢弃、每条线路都循环失败
+        val expected = expectedSha256.trim()
+            .removePrefix("sha256:").removePrefix("SHA256:")
+        if (expected.isBlank() || expected.length != 64 ||
+            expected.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }
+        ) {
+            Log.w(TAG, "verify: no usable sha256, degraded check")
+            return VerifyResult.Degraded(
+                if (expectedSize > 0L) {
+                    "完整性校验：已核对安装包大小"
+                } else {
+                    "完整性校验：已核对安装包类型"
+                }
+            )
         }
 
         return try {
             val actual = sha256Of(file)
-            if (actual.equals(expectedSha256, ignoreCase = true)) {
+            if (actual.equals(expected, ignoreCase = true)) {
                 VerifyResult.Verified
             } else {
                 Log.e(TAG, "SHA256 mismatch: expected=$expectedSha256 actual=$actual")
@@ -284,14 +300,17 @@ class ApkUpdater(private val context: Context) {
      * 有额外限制，或下载一直卡在 0%）时用这条路。此时没有完整性校验，
      * 调用方必须在界面上明确告知用户。
      */
-    fun openInBrowser(url: String) {
-        try {
+    /** 返回是否真的打开了浏览器，调用方据此提示，不能假报已打开。 */
+    fun openInBrowser(url: String): Boolean {
+        return try {
             context.startActivity(
                 Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
+            true
         } catch (e: Exception) {
             Log.e(TAG, "openInBrowser failed", e)
+            false
         }
     }
 

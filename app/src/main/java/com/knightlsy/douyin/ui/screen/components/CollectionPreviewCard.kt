@@ -10,6 +10,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -63,11 +64,12 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
  * - 勾选状态由调用方持有（受控）：卡片勾选与选图浮层共用同一份。
  *   主按钮直接下载已选（[onDownloadSelected]），「选图」次级入口进浮层
  *   看到的还是这 N 张，不会被重置成全选。
- * - 默认只展示前 2 行，展开走 [BgDisclosure] 平滑撑开，
- *   下载按钮不被长网格顶出屏幕。
+ * - 默认只展示前 2 行，展开走 [BgDisclosure] 平滑撑开且不限张数
+ *   （「展开全部」就该是全部，不再悄悄截到 18 张）。
+ * - 列数按卡宽算：竖屏 3 列，横屏/大屏 4–6 列，格子不被拉巨大。
  * - 实况图带「实况」标记；点图看大图，点右上勾选才增减选择。
  * 网格不用 LazyVerticalGrid：本卡在 LazyColumn 里，嵌套滚动会崩，
- * 用 Column + 手动 chunked(3)。
+ * 用 Column + 手动 chunked(columns)。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -84,7 +86,7 @@ fun CollectionPreviewCard(
     onRequestPick: () -> Unit,
     modifier: Modifier = Modifier,
     /**
-     * 直接下载当前勾选（调用方持有勾选状态、已有 startDownloadSelected
+     * 直接下载当前勾选（调用方持有勾选状态、已有 startDownloadSelectedIndices
      * 接线）。不传时主按钮退回开选图浮层，文案改「选图下载」不冒充直下。
      */
     onDownloadSelected: (() -> Unit)? = null,
@@ -100,15 +102,27 @@ fun CollectionPreviewCard(
     val total = collection.imageUrls.size
     var expanded by rememberSaveable(collection.id) { mutableStateOf(false) }
     val liveCount = collection.animatedUrls.count { it != null }
-    val allRows = remember(collection.id) { collection.imageUrls.chunked(3) }
 
-    Column(
-        modifier
-            .fillMaxWidth()
-            .padding(horizontal = BgSpace.gutter)
-            .bgGlassSurface(BgRadius.r3, BgGlassTier.INTERACTIVE)
-            .padding(14.dp),
-    ) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        // 列数按可用宽算（扣页边距+卡内边距）：格子约 100dp 一档，
+        // 竖屏手机 3 列，横屏/折叠屏展开 5–6 列不再三列巨格。
+        val gridWidth = maxWidth - BgSpace.gutter * 2 - 28.dp
+        val columns = when {
+            gridWidth >= 680.dp -> 6
+            gridWidth >= 520.dp -> 5
+            gridWidth >= 380.dp -> 4
+            else -> 3
+        }
+        val allRows = remember(collection.id, columns) {
+            collection.imageUrls.chunked(columns)
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = BgSpace.gutter)
+                .bgGlassSurface(BgRadius.r3, BgGlassTier.INTERACTIVE)
+                .padding(14.dp),
+        ) {
         // 标题 + 作者（长按标题复制「标题 + 原链接」，无可见按钮）
         Text(
             text = collection.title.ifBlank { "无标题" },
@@ -196,21 +210,22 @@ fun CollectionPreviewCard(
 
         Spacer(Modifier.height(10.dp))
 
-        // 网格：前 2 行常显，其余平滑展开
+        // 网格：前 2 行常显，其余平滑展开（展开不限张数）
         Column(Modifier.fillMaxWidth()) {
             allRows.take(2).forEachIndexed { rowIdx, row ->
                 if (rowIdx > 0) Spacer(Modifier.height(6.dp))
-                GridRow(collection, row, rowIdx, selected, onSelectedChange, onImageClick)
+                GridRow(
+                    collection, row, rowIdx, columns,
+                    selected, onSelectedChange, onImageClick,
+                )
             }
             if (allRows.size > 2) {
                 BgDisclosure(visible = expanded) {
                     Column {
-                        // 展开上限共 6 行：图再多也不把收起/下载顶到极远，
-                        // 全部图片在选图浮层里看（懒加载）。
-                        allRows.drop(2).take(4).forEachIndexed { i, row ->
+                        allRows.drop(2).forEachIndexed { i, row ->
                             Spacer(Modifier.height(6.dp))
                             GridRow(
-                                collection, row, i + 2,
+                                collection, row, i + 2, columns,
                                 selected, onSelectedChange, onImageClick,
                             )
                         }
@@ -219,7 +234,7 @@ fun CollectionPreviewCard(
             }
         }
 
-        if (total > 6) {
+        if (total > columns * 2) {
             Spacer(Modifier.height(10.dp))
             Box(
                 Modifier
@@ -232,11 +247,7 @@ fun CollectionPreviewCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = when {
-                        expanded && total > 18 -> "收起 ⌃ · 全部 $total 张在选图里看"
-                        expanded -> "收起 ⌃"
-                        else -> "共 $total 张 · 展开全部 ⌄"
-                    },
+                    text = if (expanded) "收起 ⌃" else "共 $total 张 · 展开全部 ⌄",
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = c.ink2,
@@ -304,6 +315,7 @@ fun CollectionPreviewCard(
                 height = 50.dp,
             )
         }
+        }
     }
 }
 
@@ -312,6 +324,7 @@ private fun GridRow(
     collection: ContentInfo.ImageCollection,
     row: List<String>,
     rowIdx: Int,
+    columns: Int,
     selected: Set<Int>,
     onSelectedChange: (Set<Int>) -> Unit,
     onImageClick: (Int) -> Unit,
@@ -321,7 +334,7 @@ private fun GridRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         row.forEachIndexed { colIdx, url ->
-            val idx = rowIdx * 3 + colIdx
+            val idx = rowIdx * columns + colIdx
             GridCell(
                 url = url,
                 index = idx,
@@ -336,7 +349,7 @@ private fun GridRow(
                 onClick = { onImageClick(idx) },
             )
         }
-        repeat(3 - row.size) {
+        repeat(columns - row.size) {
             Box(Modifier.weight(1f).aspectRatio(1f))
         }
     }
