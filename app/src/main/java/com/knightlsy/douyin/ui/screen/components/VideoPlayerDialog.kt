@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -209,7 +210,11 @@ fun VideoPlayerDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            // 全屏到边，内部 safeDrawingPadding 自行避开状态栏/挖孔/导航栏
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Box(
             Modifier
@@ -315,6 +320,9 @@ fun VideoPlayerDialog(
                     .padding(12.dp)
                     // 44dp：和看图器关闭钮保持一致，40 单手点会偏
                     .size(44.dp)
+                    // 黑 45% 圆底：白图标压亮画面时不消失（同看图器）
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))
                     .pressable(onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {

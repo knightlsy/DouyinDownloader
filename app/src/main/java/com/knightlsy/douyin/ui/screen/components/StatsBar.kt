@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
@@ -56,6 +57,7 @@ fun StatsBar(
             Column(
                 Modifier
                     .weight(1f)
+                    .heightIn(min = 44.dp)
                     .pressable(onClick = onQualityClick, pressedScale = 0.97f)
                     .padding(start = 14.dp, top = 2.dp, bottom = 2.dp),
             ) {
@@ -139,6 +141,7 @@ private fun StatLabel(text: String) {
         letterSpacing = 0.9.sp,
         color = c.ink3,
         maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
     )
 }
 

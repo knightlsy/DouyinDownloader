@@ -1,8 +1,9 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -40,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,6 +57,7 @@ import com.knightlsy.douyin.ui.components.BgGlassCard
 import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.BgPrimaryButton
 import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.dialog.NotesContent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -78,9 +81,20 @@ private fun parseChangelog(notes: String, fallbackVersion: String): List<Changel
     val matches = heading.findAll(notes).toList()
     fun entry(version: String, body: String): ChangelogEntry {
         val clean = body.trim()
-        val summary = clean.lineSequence()
-            .map { it.trim().removePrefix("▍").removePrefix("·").trim() }
-            .firstOrNull { it.isNotBlank() }
+        // 摘要取第一条条目：跳过版本行与 ▍/▎/■/### 分组行，
+        // 条目行剥掉 ▎▍· 等原始排版字形再展示。
+        val lines = clean.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .toList()
+        fun isHeading(line: String): Boolean =
+            line.startsWith("▍") || line.startsWith("▎") ||
+                line.startsWith("■") || line.startsWith("###") ||
+                line.startsWith("【v") || line.startsWith("## v") ||
+                line == "更新内容" || line == "更新内容："
+        val summary = (lines.firstOrNull { !isHeading(it) } ?: lines.firstOrNull())
+            ?.trimStart('▎', '▍', '■', '·', '-', '•', '#', ' ')
+            ?.trim()
             .orEmpty()
         return ChangelogEntry(version, summary, clean)
     }
@@ -93,7 +107,12 @@ private fun parseChangelog(notes: String, fallbackVersion: String): List<Changel
 }
 
 /** 点开的内容面板（功能特性 / 技术架构 / 开源协议 / 某版更新日志）。 */
-private data class AboutPanel(val title: String, val body: String)
+private data class AboutPanel(
+    val title: String,
+    val body: String,
+    /** 更新日志走 NotesContent 逐行渲染（剥 ▍/▎/· 原始排版），其余纯文本。 */
+    val isChangelog: Boolean = false,
+)
 
 /**
  * 关于页。
@@ -123,7 +142,7 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (e: Exception) {
-            Toast.makeText(context, fallback, Toast.LENGTH_LONG).show()
+            AppToast.show(fallback, long = true)
         }
     }
 
@@ -152,11 +171,7 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                 val result = UpdateChecker(context)
                     .checkForUpdate(BuildConfig.VERSION_NAME)
                 when {
-                    result.checkFailed -> Toast.makeText(
-                        context,
-                        "检查失败，请检查网络后重试",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    result.checkFailed -> AppToast.show("检查失败，请检查网络后重试")
                     result.hasUpdate && result.downloadUrl.isNotBlank() -> {
                         if (changelog.isEmpty() && result.releaseNotes.isNotBlank()) {
                             changelog = parseChangelog(result.releaseNotes, result.version)
@@ -170,21 +185,13 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                                 result.version.ifBlank { BuildConfig.VERSION_NAME },
                             )
                         }
-                        Toast.makeText(
-                            context,
-                            "已是最新版本",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        AppToast.show("已是最新版本")
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Toast.makeText(
-                    context,
-                    "检查失败，请检查网络后重试",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                AppToast.show("检查失败，请检查网络后重试")
             } finally {
                 isChecking = false
             }
@@ -297,7 +304,8 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                         onClick = {
                             panel = AboutPanel(
                                 title = "v${entry.version}",
-                                body = entry.body.ifBlank { "暂无更新内容。" },
+                                body = entry.body,
+                                isChangelog = true,
                             )
                         },
                     )
@@ -457,10 +465,12 @@ private fun AboutRow(
     }
 }
 
-/** 底部内容面板：液态玻璃卡，滑入 + 淡入。 */
+/** 底部内容面板：液态玻璃卡，滑入 + 淡入。点面板外关闭，面板本体吞噬点击。 */
 @Composable
 private fun AboutPanelDialog(panel: AboutPanel, onClose: () -> Unit) {
     val cs = MaterialTheme.colorScheme
+    // 卡片上限随屏高走：横屏矮屏不再把标题顶出屏外（原固定 420dp 正文 + 无限高卡）。
+    val maxCardHeight = (LocalConfiguration.current.screenHeightDp * 0.84f).dp
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -470,6 +480,7 @@ private fun AboutPanelDialog(panel: AboutPanel, onClose: () -> Unit) {
         Box(
             Modifier
                 .fillMaxSize()
+                .pressable(onClick = onClose, pressedScale = 1f, role = null)
                 .safeDrawingPadding()
                 .padding(16.dp),
             contentAlignment = Alignment.BottomCenter,
@@ -480,7 +491,17 @@ private fun AboutPanelDialog(panel: AboutPanel, onClose: () -> Unit) {
                     slideInVertically(tween(320)) { it / 4 },
             ) {
                 BgGlassCard(
-                    modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
+                    modifier = Modifier
+                        .widthIn(max = 640.dp)
+                        .fillMaxWidth()
+                        .heightIn(max = maxCardHeight)
+                        // 实色衬底压住玻璃透字（同 MainScreen 画质面板 0.92 先例）
+                        .background(
+                            cs.surface.copy(alpha = 0.92f),
+                            RoundedCornerShape(28.dp),
+                        )
+                        // 面板本体吞噬点击，不触发外层点外关闭
+                        .pressable(onClick = {}, pressedScale = 1f, role = null),
                     radius = 28.dp,
                     padding = 22.dp,
                 ) {
@@ -491,16 +512,42 @@ private fun AboutPanelDialog(panel: AboutPanel, onClose: () -> Unit) {
                         color = cs.onSurface,
                     )
                     Spacer(Modifier.height(12.dp))
-                    Column(
-                        Modifier
-                            .heightIn(max = 420.dp)
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        Text(
-                            text = panel.body,
-                            fontSize = 13.5.sp,
-                            lineHeight = 21.sp,
-                            color = cs.onSurfaceVariant,
+                    val bodyScroll = rememberScrollState()
+                    Box(Modifier.weight(1f, fill = false)) {
+                        Column(
+                            Modifier.verticalScroll(bodyScroll),
+                        ) {
+                            if (panel.isChangelog && panel.body.isNotBlank()) {
+                                // 与更新页同一套逐行渲染：分组小标题 + 条目，
+                                // 不再原样露出 ▍/▎/· 原始排版。
+                                NotesContent(panel.body)
+                            } else {
+                                Text(
+                                    text = panel.body.ifBlank { "暂无更新内容。" },
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 21.sp,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                            // 末行能滚出底部渐隐区，不被渐隐压住读不清
+                            Spacer(Modifier.height(24.dp))
+                        }
+                        // 底部渐隐：还有内容可滚时正文下沿淡出，不再硬切字
+                        //（同 ForceUpdateDialog 滚动区渐隐写法，底色换面板衬底；
+                        // 滚到底/短内容不画，免留一条色带）。
+                        if (bodyScroll.canScrollForward) Box(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(28.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            cs.surface.copy(alpha = 0.92f),
+                                        ),
+                                    )
+                                )
                         )
                     }
                     Spacer(Modifier.height(18.dp))

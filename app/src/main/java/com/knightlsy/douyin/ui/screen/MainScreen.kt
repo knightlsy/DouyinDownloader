@@ -1,6 +1,8 @@
 package com.knightlsy.douyin.ui.screen
 
-import android.widget.Toast
+import com.knightlsy.douyin.ui.components.AppToast
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -15,6 +17,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,9 +36,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,6 +71,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.SubcomposeAsyncImage
@@ -205,7 +214,7 @@ fun MainScreen(
 
     LaunchedEffect(uiState.successMessage) {
         uiState.successMessage?.let {
-            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            AppToast.show(it)
             viewModel.clearSuccessMessage()
         }
     }
@@ -386,11 +395,7 @@ fun MainScreen(
                                     if (url.isNotBlank()) {
                                         playingUrl = url
                                     } else {
-                                        Toast.makeText(
-                                            context,
-                                            "暂无可用播放地址，可直接下载后观看",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
+                                        AppToast.show("暂无可用播放地址，可直接下载后观看")
                                     }
                                 },
                                 onDownload = { viewModel.startDownload() },
@@ -525,11 +530,7 @@ fun MainScreen(
                                     }
                                 }
                                 when {
-                                    existing.isEmpty() -> Toast.makeText(
-                                        context,
-                                        "本地文件已不存在，长按可重新解析下载",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
+                                    existing.isEmpty() -> AppToast.show("本地文件已不存在，长按可重新解析下载")
                                     item.contentType == ContentType.IMAGE_COLLECTION ||
                                         item.contentType == ContentType.LIVE -> {
                                         recentViewing = item
@@ -584,11 +585,7 @@ fun MainScreen(
                     if (recent.originalUrl.isNotBlank()) {
                         viewModel.downloadFromUrl(recent.originalUrl)
                     } else {
-                        Toast.makeText(
-                            context,
-                            "这条记录没有原链接，无法重新下载",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        AppToast.show("这条记录没有原链接，无法重新下载")
                     }
                 } else {
                     playingUrl = null
@@ -619,11 +616,7 @@ fun MainScreen(
                     if (recent.originalUrl.isNotBlank()) {
                         viewModel.downloadFromUrl(recent.originalUrl)
                     } else {
-                        Toast.makeText(
-                            context,
-                            "这条记录没有原链接，无法重新下载",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        AppToast.show("这条记录没有原链接，无法重新下载")
                     }
                 } else {
                     viewModel.startDownloadSelected(listOf(url))
@@ -649,77 +642,29 @@ fun MainScreen(
 
     /* ── 多链接确认 ── */
     uiState.multiLinkPrompt?.let { urls ->
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissMultiLinkPrompt() },
-            containerColor = c.surface,
-            shape = RoundedCornerShape(BgRadius.r3),
-            title = {
-                Text(
-                    "检测到 ${urls.size} 条链接",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = c.ink,
-                )
-            },
-            text = {
-                Text(
-                    "全部解析并加入下载，失败的单独标记。",
-                    fontSize = 14.sp,
-                    color = c.ink2,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.confirmBatchDownload() }) {
-                    Text("全部解析", color = c.ink, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = { viewModel.parseFirstLinkOnly() }) {
-                        Text("只解析第一条", color = c.ink2)
-                    }
-                    TextButton(onClick = { viewModel.dismissMultiLinkPrompt() }) {
-                        Text("取消", color = c.ink3)
-                    }
-                }
-            },
+        BgConfirmSheet(
+            title = "检测到 ${urls.size} 条链接",
+            message = "全部解析并加入下载，失败的单独标记。",
+            confirmText = "全部解析",
+            secondaryText = "只解析第一条",
+            onSecondary = { viewModel.parseFirstLinkOnly() },
+            onConfirm = { viewModel.confirmBatchDownload() },
+            onDismiss = { viewModel.dismissMultiLinkPrompt() },
         )
     }
 
     /* ── 清空已完成确认 ── */
     if (showClearCompletedDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearCompletedDialog = false },
-            containerColor = c.surface,
-            shape = RoundedCornerShape(BgRadius.r3),
-            title = {
-                Text(
-                    "清空已完成任务",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = c.ink,
-                )
+        BgConfirmSheet(
+            title = "清空已完成任务",
+            message = "已下载的文件不受影响。",
+            confirmText = "清空",
+            danger = true,
+            onConfirm = {
+                viewModel.clearCompletedTasks()
+                showClearCompletedDialog = false
             },
-            text = {
-                Text(
-                    "已下载的文件不受影响。",
-                    fontSize = 14.sp,
-                    color = c.ink2,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.clearCompletedTasks()
-                    showClearCompletedDialog = false
-                }) {
-                    Text("清空", color = c.danger, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearCompletedDialog = false }) {
-                    Text("取消", color = c.ink3)
-                }
-            },
+            onDismiss = { showClearCompletedDialog = false },
         )
     }
 }
@@ -903,6 +848,7 @@ private fun DuplicateBanner(onOpen: () -> Unit) {
  * 由用户主动关闭。诊断只在点「复制诊断」时进剪贴板，
  * 不静默覆盖用户刚复制的分享链接。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ErrorBanner(
     error: MainError,
@@ -941,17 +887,18 @@ private fun ErrorBanner(
             lineHeight = 18.sp,
             color = c.ink2,
         )
-        Row(
+        // 窄屏/大字体下 4 个按钮一行放不下会溢出裁切，FlowRow 自动折行右对齐
+        FlowRow(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             if (!error.diagnostic.isNullOrBlank()) {
                 TextButton(onClick = {
                     clipboard.setText(
                         AnnotatedString("${error.message}\n\n${error.diagnostic}"),
                     )
-                    Toast.makeText(context, "诊断信息已复制", Toast.LENGTH_SHORT).show()
+                    AppToast.show("诊断信息已复制")
                 }) {
                     Text("复制诊断", fontSize = 12.5.sp, color = c.ink3)
                 }
@@ -966,7 +913,7 @@ private fun ErrorBanner(
                             ),
                         )
                     }.onFailure {
-                        Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
+                        AppToast.show("没有可用的浏览器")
                     }
                 }) {
                     Text("浏览器打开", fontSize = 12.5.sp, color = c.ink3)
@@ -1044,6 +991,10 @@ private fun InterruptedNoticeBanner(
 /**
  * 保存画质底部面板（样机 sheet）：遮罩 + 底部玻璃面板，
  * 选项依次浮现（staggered delay），选中行灰底 + 黑勾圈。
+ *
+ * 走 Dialog 全屏窗口（同 ForceUpdateDialog 先例，LocalBgColors 在
+ * Dialog 内可用）：页内浮层会被 DockClearance 切断遮罩、底栏露在
+ * 遮罩外可点且面板悬空；Dialog 遮罩盖满全屏含底栏，面板贴底。
  */
 @Composable
 private fun QualitySheet(
@@ -1054,18 +1005,21 @@ private fun QualitySheet(
 ) {
     val c = LocalBgColors.current
     val reduced = rememberReducedMotion()
-    // 子项入场开关：外层 AnimatedVisibility 首帧 visible=true 时
-    // 内层不会播 enter，延迟一帧置 true 才有依次浮现。
+    // 子项入场开关：Dialog 首帧 itemsShown=false，LaunchedEffect 延迟
+    // 一帧置 true，选项才有依次浮现而不是整块硬切。
     var itemsShown by remember { mutableStateOf(false) }
     LaunchedEffect(visible) {
         itemsShown = visible
     }
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(BgMotion.ENTER_MS)),
-        exit = fadeOut(tween(BgMotion.EXIT_MS)),
+    if (!visible) return
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxSize()
                 .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.38f))
@@ -1077,10 +1031,16 @@ private fun QualitySheet(
                     .widthIn(max = 640.dp)
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp)
+                    // 贴底：底距 10dp + 导航栏 inset（decorFitsSystemWindows=false
+                    // 后 Dialog 画到导航栏下，不补 inset 面板会压住手势条）
+                    .navigationBarsPadding()
                     .padding(bottom = 10.dp)
+                    // 横屏/大字体限高 72% 屏高 + 内部滚动，顶部不被裁（样机 .sheet max-height:72%）
+                    .heightIn(max = maxHeight * 0.72f)
                     .bgGlassSurface(BgRadius.r4, BgGlassTier.STRUCTURAL)
                     .background(c.surface.copy(alpha = 0.92f), RoundedCornerShape(BgRadius.r4))
                     .pressable(onClick = {}, pressedScale = 1f)
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 10.dp, vertical = 12.dp),
             ) {
                 Box(
@@ -1255,11 +1215,7 @@ private fun RecentList(
                         onClick = { onOpen(item) },
                         onLongClick = {
                             if (hasUrl) onReparse(item)
-                            else Toast.makeText(
-                                context,
-                                "这条记录没有原链接，无法重新解析",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            else AppToast.show("这条记录没有原链接，无法重新解析")
                         },
                     )
                     .pressFeedbackOnly(rowInteraction, pressedScale = 0.985f)

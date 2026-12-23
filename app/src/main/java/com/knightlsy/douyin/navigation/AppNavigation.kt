@@ -10,6 +10,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -164,6 +165,13 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     // 键盘弹起时底栏收起，内容区 imePadding 顶起，不盖输入框
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val reducedMotion = rememberReducedMotion()
+    // 底栏让位跟底栏滑出同一条 spring 平滑收放，不再 84→0 二值跳变；
+    // imePadding 随键盘 insets 动画增长，两者同向过渡不打架。
+    val dockClearance by animateDpAsState(
+        targetValue = if (imeVisible) 0.dp else DockClearance,
+        animationSpec = if (reducedMotion) snap() else DockSpring,
+        label = "dock_clearance",
+    )
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
@@ -186,7 +194,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                     .weight(1f)
                     .imePadding()
                     // 给浮动底栏让位：内容滚到最底也不被胶囊盖住
-                    .padding(bottom = if (imeVisible) 0.dp else DockClearance),
+                    .padding(bottom = dockClearance),
             ) {
                 val screenStates = rememberSaveableStateHolder()
                 AnimatedContent(

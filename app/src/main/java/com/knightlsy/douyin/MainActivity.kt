@@ -1,5 +1,8 @@
 package com.knightlsy.douyin
 
+import com.knightlsy.douyin.ui.components.AppToast
+import com.knightlsy.douyin.ui.components.AppToastHost
+
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -166,6 +169,10 @@ class MainActivity : ComponentActivity() {
                         // 强制更新链路只依赖 context，不依赖 Activity，整体在 ui/update。
                         // 必须放在 Theme 内部调用 —— 弹窗要读 LocalBgColors。
                         ForceUpdateFlow(context)
+
+                        // 顶部胶囊 toast 宿主（样机 .toast）：Theme 内读
+                        // LocalBgColors，压在页面与更新页之上、不挡触摸。
+                        AppToastHost()
                     }
 
                     // 旧主题快照覆盖层：圆内挖空，让下面的新主题透出来。
@@ -217,11 +224,7 @@ class MainActivity : ComponentActivity() {
         val settings = com.knightlsy.douyin.data.DownloadSettings(this)
         if (settings.notificationAsked()) return
         settings.setNotificationAsked()
-        android.widget.Toast.makeText(
-            this,
-            "下载进度和完成提醒需要通知权限",
-            android.widget.Toast.LENGTH_SHORT,
-        ).show()
+        AppToast.show("下载进度和完成提醒需要通知权限")
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 

@@ -1,13 +1,19 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+import com.knightlsy.douyin.ui.components.BgSheetButton
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
+import com.knightlsy.douyin.ui.components.BgBottomSheet
+
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -19,8 +25,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -32,6 +38,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -39,10 +46,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -58,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -65,6 +71,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -201,11 +208,7 @@ fun SettingsScreen(
         val prefs = XposedServiceBridge.prefs()
         if (prefs == null) {
             if (showToast) {
-                Toast.makeText(
-                    context,
-                    "已保存；模块未连接，抖音内下载暂未同步",
-                    Toast.LENGTH_LONG,
-                ).show()
+                AppToast.show("已保存；模块未连接，抖音内下载暂未同步", long = true)
             }
             return
         }
@@ -218,7 +221,7 @@ fun SettingsScreen(
             false
         }
         if (showToast && !ok) {
-            Toast.makeText(context, "已保存；同步到抖音内下载失败", Toast.LENGTH_LONG).show()
+            AppToast.show("已保存；同步到抖音内下载失败", long = true)
         }
     }
 
@@ -285,7 +288,7 @@ fun SettingsScreen(
         }
         if (prefs == null) {
             onRollback()
-            Toast.makeText(context, "模块未连接，未保存", Toast.LENGTH_SHORT).show()
+            AppToast.show("模块未连接，未保存")
             return false
         }
         val ok = try {
@@ -297,7 +300,7 @@ fun SettingsScreen(
         }
         if (!ok) {
             onRollback()
-            Toast.makeText(context, "保存失败，已恢复原来的设置", Toast.LENGTH_SHORT).show()
+            AppToast.show("保存失败，已恢复原来的设置")
         }
         return ok
     }
@@ -366,15 +369,11 @@ fun SettingsScreen(
                 } ?: error("打不开目标文件")
             }
             withContext(Dispatchers.Main) {
-                Toast.makeText(
-                    context,
-                    if (result.isSuccess) {
+                AppToast.show(if (result.isSuccess) {
                         if (kind == "history") "历史记录已导出" else "设置已导出"
                     } else {
                         "导出失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
-                    },
-                    Toast.LENGTH_LONG,
-                ).show()
+                    }, long = true)
             }
         }
     }
@@ -409,14 +408,10 @@ fun SettingsScreen(
                             "设置已导入" +
                                 if (r.remoteApplied) "" else "（模块未连接，抖音内设置未应用）"
                         }
-                        Toast.makeText(context, base, Toast.LENGTH_LONG).show()
+                        AppToast.show(base, long = true)
                     },
                     onFailure = { e ->
-                        Toast.makeText(
-                            context,
-                            "导入失败：${e.message ?: "文件格式不对"}",
-                            Toast.LENGTH_LONG,
-                        ).show()
+                        AppToast.show("导入失败：${e.message ?: "文件格式不对"}", long = true)
                     },
                 )
             }
@@ -443,6 +438,21 @@ fun SettingsScreen(
             .padding(horizontal = BgSpace.gutter)
             .padding(top = 10.dp, bottom = 40.dp)
     ) {
+        // ── 大标题 + 副标题（样机 scr-settings）──
+        Text(
+            text = "设置",
+            fontSize = 32.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = (-0.8).sp,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "下载、外观与模块功能",
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
         // ── 下载 ──
         GroupLabel("下载")
         SettingsCard {
@@ -570,13 +580,13 @@ fun SettingsScreen(
                     .fillMaxWidth()
                     .heightIn(min = 56.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .clickable {
+                    .pressable(onClick = {
                         picker.launch(
                             androidx.activity.result.PickVisualMediaRequest(
                                 ActivityResultContracts.PickVisualMedia.ImageOnly
                             )
                         )
-                    }
+                    })
                     .padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -610,14 +620,18 @@ fun SettingsScreen(
                 Spacer(Modifier.width(2.dp))
                 Chevron()
             }
-            if (wallpaperDiag.isNotBlank()) {
-                Text(
-                    wallpaperDiag,
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 10.dp),
-                )
+            // 诊断行：成功不显示，失败只给人话（原始异常不进 UI）；
+            // 容器常驻，出现/消失走 animateContentSize 不跳变。
+            Box(Modifier.animateContentSize()) {
+                wallpaperDiagDisplay(wallpaperDiag)?.let { diagText ->
+                    Text(
+                        diagText,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    )
+                }
             }
             RowDivider()
             SwitchRow(
@@ -715,6 +729,7 @@ fun SettingsScreen(
                     Column {
                         RowDivider()
                         ExpandHeaderRow(
+                            enabled = moduleEditable,
                             title = "播放页精简",
                             description = when {
                                 immersiveEnabled -> "沉浸式"
@@ -891,6 +906,7 @@ fun SettingsScreen(
                     Column {
                         RowDivider()
                         ExpandHeaderRow(
+                            enabled = moduleEditable,
                             title = "内容过滤",
                             description = "广告、图文、直播、关键词",
                             expanded = filterOpen,
@@ -952,7 +968,11 @@ fun SettingsScreen(
                                 )
                             }
                             StaggerItem(3, filterOpen) {
-                                Column(Modifier.padding(start = 13.dp, bottom = 12.dp)) {
+                                Column(
+                                        Modifier
+                                            .padding(start = 13.dp, bottom = 12.dp)
+                                            .animateContentSize()
+                                    ) {
                                     RowTitle("关键词", nested = true)
                                     Spacer(Modifier.height(8.dp))
                                     val keywords = videoKeywordText
@@ -1012,12 +1032,14 @@ fun SettingsScreen(
                                         Box(
                                             Modifier
                                                 .weight(1f)
+                                                .heightIn(min = 44.dp)
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .background(
                                                     MaterialTheme.colorScheme
                                                         .surfaceVariant.copy(alpha = 0.55f)
                                                 )
-                                                .padding(horizontal = 12.dp, vertical = 11.dp)
+                                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                                            contentAlignment = Alignment.CenterStart,
                                         ) {
                                             if (keywordDraft.isEmpty()) {
                                                 Text(
@@ -1034,6 +1056,9 @@ fun SettingsScreen(
                                                 },
                                                 singleLine = true,
                                                 enabled = moduleEditable,
+                                                cursorBrush = SolidColor(
+                                                    MaterialTheme.colorScheme.onSurface
+                                                ),
                                                 textStyle = TextStyle(
                                                     fontSize = 13.5.sp,
                                                     color = MaterialTheme.colorScheme.onSurface,
@@ -1102,7 +1127,11 @@ fun SettingsScreen(
                         val healthLines = remember(bridgeConnected) {
                             com.zz.douyin.HookHealth.summaryLines(context)
                         }
-                        Column(Modifier.padding(vertical = 12.dp)) {
+                        Column(
+                            Modifier
+                                .padding(vertical = 12.dp)
+                                .animateContentSize()
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -1127,7 +1156,8 @@ fun SettingsScreen(
                             if (healthLines.isEmpty()) {
                                 RowSub("打开一次抖音后显示")
                             } else {
-                                healthLines.forEach { line ->
+                                healthLines.forEach { rawLine ->
+                                    val line = humanHealthLine(rawLine)
                                     Text(
                                         line,
                                         fontSize = 11.5.sp,
@@ -1214,7 +1244,7 @@ fun SettingsScreen(
                             )
                         )
                     }.onFailure {
-                        Toast.makeText(context, "打不开系统设置", Toast.LENGTH_SHORT).show()
+                        AppToast.show("打不开系统设置")
                     }
                 },
             )
@@ -1267,210 +1297,195 @@ fun SettingsScreen(
 
         // ── 弹窗 ──
         if (clearBackdropDialogOpen) {
-            AlertDialog(
-                onDismissRequest = { clearBackdropDialogOpen = false },
-                title = { Text("清除自定义背景？", fontWeight = FontWeight.Bold) },
-                text = { Text("清除后恢复默认背景。", fontSize = 13.sp) },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            clearBackdropDialogOpen = false
-                            onClearBackdrop()
-                        },
-                    ) { Text("清除", color = MaterialTheme.colorScheme.error) }
+            BgConfirmSheet(
+                title = "清除自定义背景",
+                message = "清除后恢复默认背景。",
+                confirmText = "清除",
+                danger = true,
+                onConfirm = {
+                    clearBackdropDialogOpen = false
+                    onClearBackdrop()
                 },
-                dismissButton = {
-                    TextButton(onClick = { clearBackdropDialogOpen = false }) { Text("取消") }
-                },
+                onDismiss = { clearBackdropDialogOpen = false },
             )
         }
 
         if (cacheDialogOpen) {
-            AlertDialog(
-                onDismissRequest = { cacheDialogOpen = false },
-                title = { Text("清除缓存？", fontWeight = FontWeight.Bold) },
-                text = {
-                    Text(
-                        "将清除约 ${cacheSizeBytes?.let { formatBytes(it) } ?: "—"} " +
-                            "临时缓存，不影响下载的文件和设置。",
-                        fontSize = 13.sp,
-                    )
+            BgConfirmSheet(
+                title = "清除缓存",
+                message = "将清除约 ${cacheSizeBytes?.let { formatBytes(it) } ?: "—"} " +
+                    "临时缓存，不影响下载的文件和设置。",
+                confirmText = "清除",
+                danger = true,
+                onConfirm = {
+                    cacheDialogOpen = false
+                    scope.launch(Dispatchers.IO) {
+                        val ok = try {
+                            cacheDirs(context).forEach { clearDirContents(it) }
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        val size = cacheDirs(context).sumOf { dirSize(it) }
+                        withContext(Dispatchers.Main) {
+                            cacheSizeBytes = size
+                            AppToast.show(
+                                if (ok) "缓存已清除" else "清除失败，可到系统设置里清除",
+                            )
+                        }
+                    }
                 },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            cacheDialogOpen = false
-                            scope.launch(Dispatchers.IO) {
-                                val ok = try {
-                                    cacheDirs(context).forEach { clearDirContents(it) }
-                                    true
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (_: Throwable) {
-                                    false
-                                }
-                                val size = cacheDirs(context).sumOf { dirSize(it) }
-                                withContext(Dispatchers.Main) {
-                                    cacheSizeBytes = size
-                                    Toast.makeText(
-                                        context,
-                                        if (ok) "缓存已清除" else "清除失败，可到系统设置里清除",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            }
-                        },
-                    ) { Text("清除", color = MaterialTheme.colorScheme.error) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { cacheDialogOpen = false }) { Text("取消") }
-                },
+                onDismiss = { cacheDialogOpen = false },
             )
         }
 
         if (namingDialogOpen) {
-            AlertDialog(
-                onDismissRequest = { namingDialogOpen = false },
-                title = { Text("文件命名", fontWeight = FontWeight.Bold) },
-                text = {
-                    Column {
-                        listOf(
-                            NamingTemplate.CLASSIC to "经典",
-                            NamingTemplate.AUTHOR_TITLE to "作者+标题",
-                            NamingTemplate.TITLE to "标题",
-                            NamingTemplate.AUTHOR_ID to "作者+ID",
-                        ).forEach { (template, label) ->
-                            OptionRow(label, selected = template == namingTemplate) {
-                                namingTemplate = template
-                                downloadSettings.setNaming(template)
-                                namingDialogOpen = false
-                                syncDownloadRemote(showToast = true)
-                            }
-                        }
+            BgBottomSheet(
+                title = "文件命名",
+                onDismiss = { namingDialogOpen = false },
+            ) {
+                listOf(
+                    NamingTemplate.CLASSIC to "经典",
+                    NamingTemplate.AUTHOR_TITLE to "作者+标题",
+                    NamingTemplate.TITLE to "标题",
+                    NamingTemplate.AUTHOR_ID to "作者+ID",
+                ).forEach { (template, label) ->
+                    OptionRow(label, selected = template == namingTemplate) {
+                        namingTemplate = template
+                        downloadSettings.setNaming(template)
+                        namingDialogOpen = false
+                        syncDownloadRemote(showToast = true)
                     }
-                },
-                confirmButton = {},
-                dismissButton = {
-                    TextButton(onClick = { namingDialogOpen = false }) { Text("取消") }
-                },
-            )
+                }
+                Spacer(Modifier.height(10.dp))
+                BgSheetButton(
+                    "取消",
+                    Modifier.fillMaxWidth(),
+                    onClick = { namingDialogOpen = false },
+                )
+            }
         }
 
         if (albumDialogOpen) {
-            AlertDialog(
-                onDismissRequest = { albumDialogOpen = false },
-                title = { Text("相册名", fontWeight = FontWeight.Bold) },
-                text = {
-                    BasicTextField(
-                        value = albumDraft,
-                        onValueChange = { albumDraft = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                            )
-                            .padding(12.dp),
+            BgBottomSheet(
+                title = "相册名",
+                onDismiss = { albumDialogOpen = false },
+            ) {
+                BasicTextField(
+                    value = albumDraft,
+                    onValueChange = { albumDraft = it },
+                    singleLine = true,
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
+                    textStyle = TextStyle(
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                        )
+                        .padding(12.dp),
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    BgSheetButton(
+                        "取消",
+                        Modifier.weight(1f),
+                        onClick = { albumDialogOpen = false },
                     )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        downloadSettings.setAlbumName(albumDraft)
-                        albumName = downloadSettings.albumName()
-                        albumDialogOpen = false
-                        Toast.makeText(
-                            context,
-                            "相册名已设为 $albumName",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        syncDownloadRemote(showToast = true)
-                    }) { Text("保存") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { albumDialogOpen = false }) { Text("取消") }
-                },
-            )
+                    Spacer(Modifier.width(8.dp))
+                    BgSheetButton(
+                        "保存",
+                        Modifier.weight(1f),
+                        primary = true,
+                        onClick = {
+                            downloadSettings.setAlbumName(albumDraft)
+                            albumName = downloadSettings.albumName()
+                            albumDialogOpen = false
+                            AppToast.show("相册名已设为 $albumName")
+                            syncDownloadRemote(showToast = true)
+                        },
+                    )
+                }
+            }
         }
 
         if (saveQualityDialogOpen) {
-            AlertDialog(
-                onDismissRequest = { saveQualityDialogOpen = false },
-                title = { Text("保存画质", fontWeight = FontWeight.Bold) },
-                text = {
-                    Column {
-                        listOf(
-                            SaveQuality.AUTO,
-                            SaveQuality.MAX,
-                            SaveQuality.P1080,
-                            SaveQuality.P720,
-                            SaveQuality.P480,
-                        ).forEach { quality ->
-                            OptionRow(
-                                quality.label,
-                                selected = quality == saveQuality,
-                            ) {
-                                saveQuality = quality
-                                downloadSettings.setSaveQuality(quality)
-                                saveQualityDialogOpen = false
-                            }
-                        }
+            BgBottomSheet(
+                title = "保存画质",
+                onDismiss = { saveQualityDialogOpen = false },
+            ) {
+                listOf(
+                    SaveQuality.AUTO,
+                    SaveQuality.MAX,
+                    SaveQuality.P1080,
+                    SaveQuality.P720,
+                    SaveQuality.P480,
+                ).forEach { quality ->
+                    OptionRow(
+                        quality.label,
+                        selected = quality == saveQuality,
+                    ) {
+                        saveQuality = quality
+                        downloadSettings.setSaveQuality(quality)
+                        saveQualityDialogOpen = false
                     }
-                },
-                confirmButton = {
-                    TextButton(onClick = { saveQualityDialogOpen = false }) { Text("关闭") }
-                },
-            )
+                }
+                Spacer(Modifier.height(10.dp))
+                BgSheetButton(
+                    "关闭",
+                    Modifier.fillMaxWidth(),
+                    onClick = { saveQualityDialogOpen = false },
+                )
+            }
         }
 
         if (qualityDialogOpen) {
-            AlertDialog(
-                onDismissRequest = { qualityDialogOpen = false },
-                title = { Text("指定画质", fontWeight = FontWeight.Bold) },
-                text = {
-                    Column(
-                        Modifier
-                            .heightIn(max = 360.dp)
-                            .verticalScroll(rememberScrollState())
+            BgBottomSheet(
+                title = "指定画质",
+                onDismiss = { qualityDialogOpen = false },
+            ) {
+                Text(
+                    "同时影响抖音内播放与下载；取不到所选档位时自动降级。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                listOf(
+                    FilterPreferences.QUALITY_AUTO to "跟随抖音",
+                    FilterPreferences.QUALITY_MAX to "最高可用",
+                    "1080" to "1080P",
+                    "720" to "720P",
+                    "540" to "540P",
+                ).forEach { (key, label) ->
+                    OptionRow(
+                        label,
+                        selected = videoQuality == key,
+                        enabled = bridgeConnected,
                     ) {
-                        Text(
-                            "同时影响抖音内播放与下载；取不到所选档位时自动降级。",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        val previous = videoQuality
+                        videoQuality = key
+                        val saved = writeModulePrefString(
+                            FilterPreferences.KEY_VIDEO_QUALITY,
+                            key,
+                            onRollback = { videoQuality = previous },
                         )
-                        Spacer(Modifier.height(10.dp))
-                        listOf(
-                            FilterPreferences.QUALITY_AUTO to "跟随抖音",
-                            FilterPreferences.QUALITY_MAX to "最高可用",
-                            "1080" to "1080P",
-                            "720" to "720P",
-                            "540" to "540P",
-                        ).forEach { (key, label) ->
-                            OptionRow(
-                                label,
-                                selected = videoQuality == key,
-                                enabled = bridgeConnected,
-                            ) {
-                                val previous = videoQuality
-                                videoQuality = key
-                                val saved = writeModulePrefString(
-                                    FilterPreferences.KEY_VIDEO_QUALITY,
-                                    key,
-                                    onRollback = { videoQuality = previous },
-                                )
-                                if (saved) qualityDialogOpen = false
-                            }
-                        }
+                        if (saved) qualityDialogOpen = false
                     }
-                },
-                confirmButton = {
-                    TextButton(onClick = { qualityDialogOpen = false }) { Text("关闭") }
-                },
-            )
+                }
+                Spacer(Modifier.height(10.dp))
+                BgSheetButton(
+                    "关闭",
+                    Modifier.fillMaxWidth(),
+                    onClick = { qualityDialogOpen = false },
+                )
+            }
         }
     }
 }
@@ -1615,6 +1630,7 @@ private fun ExpandHeaderRow(
     description: String?,
     expanded: Boolean,
     onToggle: () -> Unit,
+    enabled: Boolean = true,
 ) {
     val rotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
@@ -1625,6 +1641,8 @@ private fun ExpandHeaderRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
+            // 未连接时只置灰、仍可展开预览子项（保留原 rationale）
+            .alpha(if (enabled) 1f else 0.5f)
             .pressable(onClick = onToggle)
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1654,31 +1672,38 @@ private fun NavRow(
     description: String? = null,
     nested: Boolean = false,
 ) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(min = 56.dp)
-            .alpha(if (enabled) 1f else 0.5f)
-            .pressable(onClick = onClick, enabled = enabled)
-            .padding(start = if (nested) 13.dp else 0.dp, top = 10.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            RowTitle(title, nested)
-            if (description != null) {
-                Spacer(Modifier.height(3.dp))
-                RowSub(description)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // 右侧值最多占行宽 45%：长相册名省略号截断，不挤爆标题
+        val valueMaxWidth = maxWidth * 0.45f
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .alpha(if (enabled) 1f else 0.5f)
+                .pressable(onClick = onClick, enabled = enabled)
+                .padding(start = if (nested) 13.dp else 0.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                RowTitle(title, nested)
+                if (description != null) {
+                    Spacer(Modifier.height(3.dp))
+                    RowSub(description)
+                }
             }
+            if (value.isNotEmpty()) {
+                Text(
+                    value,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = valueMaxWidth),
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            Chevron()
         }
-        if (value.isNotEmpty()) {
-            Text(
-                value,
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.width(6.dp))
-        }
-        Chevron()
     }
 }
 
@@ -1717,7 +1742,11 @@ private fun SwitchRow(
     }
 }
 
-/** 黑白灰开关：开 = onSurface 实底，关 = 细线描边。 */
+/**
+ * 开关视觉与 BgSwitch 一致（样机 .switch：50×30 胶囊，开 = 绿，
+ * 关 = 中性灰实底深色下也可见）。点击与 Switch 语义由整行
+ * toggleable 承担，这里只画不点，避免嵌套 pressable 抢点击。
+ */
 @Composable
 private fun SettingSwitch(checked: Boolean) {
     val scheme = MaterialTheme.colorScheme
@@ -1728,29 +1757,33 @@ private fun SettingSwitch(checked: Boolean) {
         animationSpec = knobSpec,
         label = "knobStart",
     )
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) {
+            StatusGreen
+        } else {
+            scheme.onSurface.copy(alpha = 0.22f)
+        },
+        animationSpec = tween(BgMotion.SWITCH_TRACK_MS),
+        label = "settingSwitchTrack",
+    )
     Box(
         Modifier.size(width = 56.dp, height = 44.dp),
         contentAlignment = Alignment.Center,
     ) {
-        val trackShape = RoundedCornerShape(14.dp)
         Box(
             Modifier
-                .size(width = 48.dp, height = 28.dp)
-                .clip(trackShape)
-                .background(if (checked) scheme.onSurface else Color.Transparent)
-                .border(
-                    1.dp,
-                    if (checked) scheme.onSurface else scheme.outlineVariant,
-                    trackShape,
-                )
+                .size(width = 50.dp, height = 30.dp)
+                .clip(CircleShape)
+                .background(trackColor)
         ) {
             Box(
                 Modifier
                     .align(Alignment.CenterStart)
                     .padding(start = knobStart)
-                    .size(22.dp)
+                    .size(24.dp)
                     .clip(CircleShape)
-                    .background(if (checked) scheme.surface else scheme.onSurfaceVariant)
+                    .background(Color.White)
+                    .border(1.dp, Color.Black.copy(alpha = 0.06f), CircleShape)
             )
         }
     }
@@ -1768,9 +1801,12 @@ private fun SegmentedRow(
         Modifier
             .fillMaxWidth()
             .padding(vertical = 12.dp)
-            .alpha(if (enabled) 1f else 0.5f)
     ) {
-        RowTitle(title)
+        // 只降一层：标题在这里降，BgSegmented 自带禁用 alpha，
+        // 整列再降会叠成 ≈0.28 读不出。
+        Box(Modifier.alpha(if (enabled) 1f else 0.5f)) {
+            RowTitle(title)
+        }
         Spacer(Modifier.height(10.dp))
         BgSegmented(
             options = options,
@@ -1864,6 +1900,40 @@ private fun ThemeSegmented(
             .fillMaxWidth()
             .onGloballyPositioned { segBounds = it.boundsInWindow() },
     )
+}
+
+/**
+ * 入口状态显示行：失败行只留入口名 + 人话一句，原始异常原因
+ * （类名/堆栈片段）不进 UI，详情在日志里（HookHealth 失败时已记 W 级）。
+ */
+private fun humanHealthLine(line: String): String {
+    if (!line.startsWith("✗")) return line
+    val name = line.removePrefix("✗").trim()
+        .substringBefore("：").substringBefore(":").trim()
+    return if (name.isEmpty()) {
+        "✗ 入口未生效 · 详情见日志"
+    } else {
+        "✗ $name 未生效 · 详情见日志"
+    }
+}
+
+/**
+ * 壁纸诊断显示文案：成功/中性状态不显示（null），失败只给人话一句，
+ * 不把诊断字符串里的原始异常（类名/消息）带进 UI。
+ */
+private fun wallpaperDiagDisplay(diag: String): String? {
+    val text = diag.trim()
+    if (text.isEmpty()) return null
+    return when {
+        text.startsWith("已设置") || text.startsWith("已清除") ||
+            text.startsWith("自定义背景") || text == "未选择背景图" -> null
+        text.contains("保存失败") -> "背景图保存失败，请换一张图片重试"
+        text.contains("已丢失") -> "背景图文件已丢失，请重新选择"
+        text.contains("无法解码") || text.contains("解码失败") ->
+            "图片无法解码，请换一张图片"
+        text.contains("失败") -> "背景图读取失败，请重新选择"
+        else -> "背景图状态异常，请重新选择"
+    }
 }
 
 private fun cacheDirs(context: android.content.Context): List<File> =

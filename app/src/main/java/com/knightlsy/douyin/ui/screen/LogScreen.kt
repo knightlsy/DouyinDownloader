@@ -1,10 +1,12 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Canvas
@@ -32,11 +34,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,14 +74,12 @@ import com.knightlsy.douyin.ui.components.BgHair
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgMotion
+import com.knightlsy.douyin.ui.theme.LocalBgColors
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-/** 唯一彩色：绿状态（开关开 / 信息胶囊）。其余颜色只走 colorScheme 语义色。 */
-private val LogStatusGreen = Color(0xFF22B573)
 
 /** 预览上限：与旧版一致，只画最近 400 条，复制/导出为全部。 */
 private const val PREVIEW_LIMIT = 400
@@ -131,13 +129,13 @@ fun LogScreen(
     fun copyText(text: String, toast: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("app-log", text))
-        Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
+        AppToast.show(toast)
     }
 
     fun export(redacted: Boolean) {
         val text = if (redacted) LogStore.dumpRedacted() else LogStore.dump()
         if (text.isBlank()) {
-            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+            AppToast.show("暂无日志")
             return
         }
         try {
@@ -148,8 +146,7 @@ fun LogScreen(
             }
             context.startActivity(Intent.createChooser(send, "导出日志"))
         } catch (e: Exception) {
-            Toast.makeText(context, "没有可用的分享应用，请改用复制日志", Toast.LENGTH_SHORT)
-                .show()
+            AppToast.show("没有可用的分享应用，请改用复制日志")
         }
     }
 
@@ -186,7 +183,7 @@ fun LogScreen(
                 if (onBack != null) {
                     Box(
                         Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = 44.dp)
                             .pressable(onClick = onBack)
                             .padding(vertical = 6.dp),
                         contentAlignment = Alignment.CenterStart,
@@ -258,23 +255,33 @@ fun LogScreen(
                     }
                     Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
                         if (query.isNotEmpty()) {
+                            // 可点区扩满 36dp 槽位，视觉圆仍 26dp
                             Box(
                                 Modifier
-                                    .size(26.dp)
+                                    .size(36.dp)
                                     .clip(CircleShape)
-                                    .background(scheme.onSurface.copy(alpha = 0.10f))
                                     .pressable(
                                         onClick = { query = "" },
                                         pressedScale = 0.94f,
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "清除搜索",
-                                    tint = scheme.onSurfaceVariant,
-                                    modifier = Modifier.size(14.dp),
-                                )
+                                Box(
+                                    Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            scheme.onSurface.copy(alpha = 0.10f)
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "清除搜索",
+                                        tint = scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -308,9 +315,7 @@ fun LogScreen(
                                 LogStore.setEnabled(!enabled)
                                 refresh()
                                 if (!enabled) {
-                                    Toast.makeText(
-                                        context, "已有日志已清空", Toast.LENGTH_SHORT
-                                    ).show()
+                                    AppToast.show("已有日志已清空")
                                 }
                             },
                         )
@@ -335,7 +340,7 @@ fun LogScreen(
                     LogPillButton("复制日志", Modifier.weight(1f)) {
                         val text = LogStore.dump()
                         if (text.isBlank()) {
-                            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+                            AppToast.show("暂无日志")
                         } else {
                             copyText(text, "已复制 $lineCount 条日志")
                         }
@@ -348,7 +353,7 @@ fun LogScreen(
                     contentColor = scheme.error,
                 ) {
                     if (lineCount == 0) {
-                        Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+                        AppToast.show("暂无日志")
                     } else {
                         showClearDialog = true
                     }
@@ -359,6 +364,9 @@ fun LogScreen(
 
         if (visible.isEmpty()) {
             item {
+                // 空状态分因：真无日志 vs 有日志但被搜索/筛选挡住，
+                // 后者给清除筛选入口，不让用户对着「没有日志」猜。
+                val filteredOut = entries.isNotEmpty()
                 Box(
                     Modifier
                         .fillMaxWidth()
@@ -367,11 +375,21 @@ fun LogScreen(
                         .padding(vertical = 40.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = "没有日志",
-                        fontSize = 13.sp,
-                        color = scheme.onSurfaceVariant,
-                    )
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = if (filteredOut) "没有匹配的日志" else "没有日志",
+                            fontSize = 13.sp,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        if (filteredOut) {
+                            Spacer(Modifier.height(14.dp))
+                            LogPillButton(text = "清除筛选") {
+                                query = ""
+                                levelFilterName = LogLevelFilter.ALL.name
+                                showDetail = true
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -391,41 +409,18 @@ fun LogScreen(
 
     /* ── 清空确认（带条数与不可恢复）── */
     if (showClearDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearDialog = false },
-            containerColor = scheme.surface,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    "清空日志",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = scheme.onSurface,
-                )
+        BgConfirmSheet(
+            title = "清空日志",
+            message = "共 $lineCount 条，清空后不可恢复。",
+            confirmText = "清空",
+            danger = true,
+            onConfirm = {
+                LogStore.clear()
+                refresh()
+                showClearDialog = false
+                AppToast.show("日志已清空")
             },
-            text = {
-                Text(
-                    "共 $lineCount 条，清空后不可恢复。",
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                    color = scheme.onSurfaceVariant,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    LogStore.clear()
-                    refresh()
-                    showClearDialog = false
-                    Toast.makeText(context, "日志已清空", Toast.LENGTH_SHORT).show()
-                }) {
-                    Text("清空", color = scheme.error, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearDialog = false }) {
-                    Text("取消", color = scheme.onSurfaceVariant)
-                }
-            },
+            onDismiss = { showClearDialog = false },
         )
     }
 }
@@ -461,7 +456,7 @@ private fun LogChip(
     val scheme = MaterialTheme.colorScheme
     Box(
         Modifier
-            .heightIn(min = 36.dp)
+            .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(999.dp))
             .then(
                 if (selected) Modifier.background(scheme.primary)
@@ -524,6 +519,7 @@ private fun LogSwitchRow(
     onToggle: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val c = LocalBgColors.current
     val reduced = rememberReducedMotion()
     val knobStart by animateDpAsState(
         targetValue = if (checked) 23.dp else 3.dp,
@@ -565,7 +561,7 @@ private fun LogSwitchRow(
                 .size(width = 50.dp, height = 30.dp)
                 .clip(RoundedCornerShape(999.dp))
                 .background(
-                    if (checked) LogStatusGreen
+                    if (checked) c.success
                     else scheme.onSurface.copy(alpha = 0.22f)
                 )
         ) {
@@ -606,6 +602,9 @@ private fun LogEntryRow(
                     fontWeight = FontWeight.SemiBold,
                     lineHeight = 18.sp,
                     color = scheme.onSurface,
+                    // 长堆栈截断预览，不成巨型 item；点按复制仍是全文
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
@@ -637,9 +636,12 @@ private fun LogEntryRow(
 @Composable
 private fun LevelCapsule(level: LogStore.Level) {
     val scheme = MaterialTheme.colorScheme
+    // 走主题 token 按深浅取色：success 浅色压暗绿（硬编码 #22B573 浅底仅约
+    // 2.5:1）、danger 深色提亮红（scheme.error 两主题同值，深底不够）。
+    val c = LocalBgColors.current
     val (label, fg, bg) = when (level) {
         LogStore.Level.DEBUG, LogStore.Level.INFO ->
-            Triple("信息", LogStatusGreen, LogStatusGreen.copy(alpha = 0.14f))
+            Triple("信息", c.success, c.success.copy(alpha = 0.14f))
         LogStore.Level.WARN ->
             Triple(
                 "警告",
@@ -647,7 +649,7 @@ private fun LevelCapsule(level: LogStore.Level) {
                 scheme.onSurface.copy(alpha = 0.10f),
             )
         LogStore.Level.ERROR ->
-            Triple("错误", scheme.error, scheme.error.copy(alpha = 0.12f))
+            Triple("错误", c.danger, c.danger.copy(alpha = 0.12f))
     }
     Text(
         text = label,

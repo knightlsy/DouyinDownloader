@@ -209,16 +209,17 @@ fun ForceUpdateDialog(
                         .fillMaxSize()
                         .padding(horizontal = 24.dp, vertical = 20.dp),
                 ) {
+                    Box(Modifier.weight(1f)) {
                     Column(
                         Modifier
-                            .weight(1f)
+                            .fillMaxSize()
                             .verticalScroll(rememberScrollState()),
                     ) {
                         Spacer(Modifier.height(12.dp))
                         // 大图标标记
                         Box(
                             Modifier
-                                .size(72.dp)
+                                .size(64.dp)
                                 .clip(RoundedCornerShape(22.dp))
                                 .background(cs.onBackground),
                             contentAlignment = Alignment.Center,
@@ -230,7 +231,7 @@ fun ForceUpdateDialog(
                                 color = cs.background,
                             )
                         }
-                        Spacer(Modifier.height(28.dp))
+                        Spacer(Modifier.height(22.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 Modifier
@@ -302,12 +303,7 @@ fun ForceUpdateDialog(
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
-                            Text(
-                                text = releaseNotes.ifBlank { "新版本已发布。" },
-                                fontSize = 13.5.sp,
-                                lineHeight = 21.sp,
-                                color = cs.onSurfaceVariant,
-                            )
+                            NotesContent(releaseNotes)
                         }
 
                         Spacer(Modifier.height(14.dp))
@@ -538,10 +534,35 @@ fun ForceUpdateDialog(
                                 color = cs.error,
                             )
                         }
-                        Spacer(Modifier.height(20.dp))
+                        Spacer(Modifier.height(28.dp))
+                    }
+                    // 底部渐隐：内容滚到操作区上沿时淡出，
+                    // 被折线切到的卡片不再像被按钮压住（真机截图错位）。
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        cs.background,
+                                    ),
+                                )
+                            )
+                    )
                     }
 
-                    // 操作区（固定底部）
+                    // 操作区（固定底部）：不透明底衬 + 发丝线与滚动区分隔
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(cs.background)
+                            .padding(top = 12.dp),
+                    ) {
+                    BgHair()
+                    Spacer(Modifier.height(12.dp))
                     if (needsPermission) {
                         BgPrimaryButton(
                             text = "去授权",
@@ -647,7 +668,83 @@ fun ForceUpdateDialog(
                             )
                         }
                     }
+                    }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 更新内容渲染：服务端原文带【v1.24.0】版本标题与 ▎分组标记，
+ * 标题与大版本号重复、竖条粗糙，客户端过滤后按分组排版。
+ * 兼容原文形态：【vX.Y.Z】/ ## vX.Y.Z 版本行、▎/### 分组、·/- 条目。
+ */
+@Composable
+internal fun NotesContent(notes: String) {
+    val cs = MaterialTheme.colorScheme
+    val lines = notes.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    if (lines.isEmpty()) {
+        Text(
+            text = "新版本已发布。",
+            fontSize = 13.5.sp,
+            lineHeight = 21.sp,
+            color = cs.onSurfaceVariant,
+        )
+        return
+    }
+    var firstGroup = true
+    var seenVersion = 0
+    lines.forEach { raw ->
+        val versionTitle = raw.startsWith("【v") || raw.startsWith("## v")
+        when {
+            raw == "更新内容" || raw == "更新内容：" -> Unit
+            versionTitle -> {
+                // 首个版本标题与大版本号重复，去掉；合并多版本时
+                // 后续版本标题保留为小标题分隔。
+                seenVersion++
+                if (seenVersion > 1) {
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        text = raw.trim('【', '】', '#', ' '),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cs.onSurface,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    firstGroup = true
+                }
+            }
+            raw.startsWith("▎") || raw.startsWith("▍") ||
+                raw.startsWith("■") || raw.startsWith("###") -> {
+                if (!firstGroup) Spacer(Modifier.height(14.dp))
+                firstGroup = false
+                Text(
+                    text = raw.trimStart('▎', '▍', '■', '#', ' '),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.2.sp,
+                    color = cs.onSurface,
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+            else -> {
+                Row {
+                    Text(
+                        text = "·",
+                        fontSize = 13.5.sp,
+                        lineHeight = 21.sp,
+                        color = cs.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = raw.trimStart('·', '-', '•', ' '),
+                        fontSize = 13.5.sp,
+                        lineHeight = 21.sp,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
             }
         }
     }

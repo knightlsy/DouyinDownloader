@@ -1,8 +1,11 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.ui.components.AppToast
+
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -198,7 +202,7 @@ fun SparkScreen() {
         val now = System.currentTimeMillis()
         if (now - lastPersistFailToastAt > 3000L) {
             lastPersistFailToastAt = now
-            Toast.makeText(context, "保存失败，已恢复原来的设置", Toast.LENGTH_SHORT).show()
+            AppToast.show("保存失败，已恢复原来的设置")
         }
         return false
     }
@@ -230,7 +234,7 @@ fun SparkScreen() {
         }
         if (!accepted) {
             statusMessage = "请求没写进去：模块未连接。先连接，再重试。"
-            Toast.makeText(context, "模块未连接，请求没写进去", Toast.LENGTH_SHORT).show()
+            AppToast.show("模块未连接，请求没写进去")
         } else {
             if (selectedOnly) pickedList = emptyList()
             val launched = launchDouyin(context)
@@ -264,6 +268,24 @@ fun SparkScreen() {
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            Column {
+                Text(
+                    text = "续火花",
+                    fontSize = 32.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.8).sp,
+                    color = scheme.onSurface,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "今日已续 $doneToday / ${sessions.size}",
+                    fontSize = 13.sp,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        }
+
         if (!available) {
             item {
                 SparkCard {
@@ -317,16 +339,22 @@ fun SparkScreen() {
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                    if (lastRun != null && lastRun.aborted) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            "上轮因连续失败已中止 · 检查抖音是否能正常发消息",
-                            fontSize = 12.sp,
-                            color = scheme.error,
-                        )
+                    Box(Modifier.animateContentSize()) {
+                        if (lastRun != null && lastRun.aborted) {
+                            Column {
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "上轮因连续失败已中止 · 检查抖音是否能正常发消息",
+                                    fontSize = 12.sp,
+                                    color = scheme.error,
+                                )
+                            }
+                        }
                     }
                     val ranToday = results.any { isSameDay(it.at, today) }
                     Spacer(Modifier.height(8.dp))
@@ -391,11 +419,7 @@ fun SparkScreen() {
                         LogStore.i("spark", "点击「让抖音重新读取」（只读不发消息）")
                         if (!SparkConfigStore.forceRefresh()) {
                             statusMessage = "刷新请求没写进去：模块未连接。"
-                            Toast.makeText(
-                                context,
-                                "模块未连接，刷新请求没写进去",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            AppToast.show("模块未连接，刷新请求没写进去")
                         } else {
                             val launched = launchDouyin(context)
                             LogStore.i(
@@ -423,6 +447,8 @@ fun SparkScreen() {
             item {
                 Box(
                     Modifier
+                        .animateItem()
+                        .animateContentSize()
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(scheme.surfaceVariant.copy(alpha = 0.55f))
@@ -454,7 +480,7 @@ fun SparkScreen() {
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "还是空的？去「设置 → 日志」看 HOOK 来源的行。",
+                            "还是空的？去「设置 → 日志」看带「模块」标记的行。",
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
                             color = scheme.onSurfaceVariant,
@@ -501,15 +527,11 @@ fun SparkScreen() {
                                     else -> "按规则"
                                 }
                                 LogStore.i("spark", "手动指定 ${s.name} → $label")
-                                Toast.makeText(
-                                    context,
-                                    when (label) {
+                                AppToast.show(when (label) {
                                         "必续" -> "已设为必续：${s.name}"
                                         "不续" -> "已设为不续：${s.name}（手动勾选仍可续）"
                                         else -> "已恢复按规则：${s.name}"
-                                    },
-                                    Toast.LENGTH_SHORT,
-                                ).show()
+                                    })
                             }
                         }
                     },
@@ -565,6 +587,8 @@ private fun OverviewStat(label: String, value: String, color: Color) {
             fontSize = 34.sp,
             fontWeight = FontWeight.ExtraBold,
             color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -790,13 +814,17 @@ private fun RulesCard(
                 )
             }
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            // FlowRow 换行排（样机 flex-wrap）：普通 Row 排不下会把 chip 挤竖排
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 listOf("{nickname}", "{days}", "{date}", "{time}", "{state}")
                     .forEach { placeholder ->
                         Box(
                             Modifier
-                                .heightIn(min = 36.dp)
-                                .clip(RoundedCornerShape(18.dp))
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(22.dp))
                                 .background(scheme.surfaceVariant.copy(alpha = 0.55f))
                                 .alpha(if (enabled) 1f else 0.5f)
                                 .pressable(
@@ -806,20 +834,25 @@ private fun RulesCard(
                                         templateError = null
                                     },
                                 )
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 placeholder,
                                 fontSize = 11.5.sp,
                                 color = scheme.onSurfaceVariant,
+                                maxLines = 1,
                             )
                         }
                     }
             }
-            if (templateError != null) {
-                Spacer(Modifier.height(6.dp))
-                Text(templateError!!, fontSize = 12.sp, color = scheme.error)
+            Box(Modifier.animateContentSize()) {
+                if (templateError != null) {
+                    Column {
+                        Spacer(Modifier.height(6.dp))
+                        Text(templateError!!, fontSize = 12.sp, color = scheme.error)
+                    }
+                }
             }
         }
         RowDivider()
@@ -1063,6 +1096,11 @@ private fun ToggleRow(
     }
 }
 
+/**
+ * 开关视觉与 BgSwitch 一致（样机 .switch：50×30 胶囊，开 = 绿，
+ * 关 = 中性灰实底深色下也可见）。点击与 Switch 语义由整行
+ * toggleable 承担，这里只画不点，避免嵌套 pressable 抢点击。
+ */
 @Composable
 private fun SparkSwitch(checked: Boolean) {
     val scheme = MaterialTheme.colorScheme
@@ -1073,29 +1111,33 @@ private fun SparkSwitch(checked: Boolean) {
         animationSpec = knobSpec,
         label = "sparkKnob",
     )
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) {
+            SparkGreen
+        } else {
+            scheme.onSurface.copy(alpha = 0.22f)
+        },
+        animationSpec = tween(BgMotion.SWITCH_TRACK_MS),
+        label = "sparkSwitchTrack",
+    )
     Box(
         Modifier.size(width = 56.dp, height = 44.dp),
         contentAlignment = Alignment.Center,
     ) {
-        val trackShape = RoundedCornerShape(14.dp)
         Box(
             Modifier
-                .size(width = 48.dp, height = 28.dp)
-                .clip(trackShape)
-                .background(if (checked) scheme.onSurface else Color.Transparent)
-                .border(
-                    1.dp,
-                    if (checked) scheme.onSurface else scheme.outlineVariant,
-                    trackShape,
-                )
+                .size(width = 50.dp, height = 30.dp)
+                .clip(CircleShape)
+                .background(trackColor)
         ) {
             Box(
                 Modifier
                     .align(Alignment.CenterStart)
                     .padding(start = knobStart)
-                    .size(22.dp)
+                    .size(24.dp)
                     .clip(CircleShape)
-                    .background(if (checked) scheme.surface else scheme.onSurfaceVariant)
+                    .background(Color.White)
+                    .border(1.dp, Color.Black.copy(alpha = 0.06f), CircleShape)
             )
         }
     }
@@ -1149,7 +1191,7 @@ private fun StepperRow(
             "$value$suffix",
             fontSize = 13.5.sp,
             color = scheme.onSurface,
-            modifier = Modifier.width(62.dp),
+            modifier = Modifier.widthIn(min = 62.dp),
             textAlign = TextAlign.Center,
         )
         StepperButton("+", "增加$label", enabled) { total -> applySteps(1, total) }
