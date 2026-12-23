@@ -97,8 +97,6 @@ final class CommentHook {
     private static final long MENU_SETTLE_MS = 300L;
     /** 两次抓取之间的最小间隔，防止连续长按把主线程占满。 */
     private static final long CAPTURE_MIN_INTERVAL_MS = 250L;
-    /** 「没识别到媒体」的提示最多这么久一次：不能因为用户连按就刷屏。 */
-    private static final long MISS_TOAST_INTERVAL_MS = 60_000L;
     /** 单次抓取最多看多少个候选对象。 */
     private static final int MAX_CANDIDATES = 24;
     /** 判定为评论所需的最低特征分。 */
@@ -155,7 +153,6 @@ final class CommentHook {
     private static volatile WeakReference<Object> currentItem = new WeakReference<>(null);
 
     private static long lastCaptureAt;
-    private static long lastMissToastAt;
     /** 字段清单每个类只打一次：它是诊断，不该每次长按都刷。 */
     private static final Set<String> INVENTORY_LOGGED =
             Collections.synchronizedSet(new HashSet<>());
@@ -539,9 +536,10 @@ final class CommentHook {
             Diag.note("findChildViewUnder 失败 ← " + error);
         }
         if (itemView == null) {
+            // 无媒体不弹 Toast（审查条目 36）：纯文字评论长按是高频正常操作，
+            // 每分钟弹一次「没识别到媒体」纯属打扰；诊断只进日志
             Diag.note("长按位置下没有 itemView（点在列表空白处）");
             Diag.flush();
-            maybeMissToast(activity);
             return;
         }
 
@@ -564,10 +562,11 @@ final class CommentHook {
         Diag.flush();
 
         if (found == null || found.isEmpty()) {
-            maybeMissToast(activity);
+            // 同上：没识别到媒体只记日志，不弹 Toast（审查条目 36）
             return;
         }
         final Media media = found;
+        final long captureAt = now;
         currentItem = new WeakReference<>(item);
         snapshot = media;
         // 抓取已在主线程（触控回调），但保险起见仍走 post：避免在宿主手势栈里弹 UI
@@ -577,7 +576,15 @@ final class CommentHook {
          * 抖音菜单随后盖上来，看起来像按钮被吃掉。现在晚 300ms 出场，顺序反过来：
          * 用户先看到抖音菜单，再看清右侧出现的下载按钮。
          */
-        MAIN.postDelayed(() -> showSaveButton(activity, media), MENU_SETTLE_MS);
+        MAIN.postDelayed(() -> {
+            /* 双入口去重（审查条目 36）：本次长按的面板里注入项已成功出现时
+             * 不再显示悬浮圆按钮；注入没挂上/失败时悬浮按钮照常兜底。 */
+            if (CommentItemEntry.injectedSince(captureAt)) {
+                Log.i(TAG, "comment entry injected; floating button suppressed");
+                return;
+            }
+            showSaveButton(activity, media);
+        }, MENU_SETTLE_MS);
     }
 
     /**
@@ -830,16 +837,6 @@ final class CommentHook {
         return snapshot;
     }
 
-    /** 抓不到媒体时给用户一个明确反馈，而不是静默 —— 但一分钟最多一次。 */
-    private static void maybeMissToast(Activity activity) {
-        long now = SystemClock.uptimeMillis();
-        if (now - lastMissToastAt < MISS_TOAST_INTERVAL_MS) {
-            return;
-        }
-        lastMissToastAt = now;
-        toast(activity, "没识别到这条评论的图片或语音（详情见日志）");
-    }
-
     // ---------------------------------------------------------------- UI
 
     /** 悬浮入口按钮：非模态，不挡抖音自己的长按面板（视觉复用暂停下载按钮的模式）。 */
@@ -1050,12 +1047,10 @@ final class CommentHook {
             toast(context, "该评论媒体正在保存");
             return;
         }
-        toast(context, images ? "开始保存评论图片…" : "开始保存评论语音…");
-        CommentMediaDownloader.downloadAsync(context, media, images, (message, success) -> {
-            ACTIVE.remove(key);
-            // 回调在下载线程触发，Toast 必须回主线程
-            MAIN.post(() -> toast(context, message));
-        });
+        /* 进度/排队/取消/终态都走通知（审查条目 36），这里不再叠 Toast；
+         * 通知发不出去时 VideoDownloader.finishProgress 会退回 Toast。 */
+        CommentMediaDownloader.downloadAsync(context, media, images, (message, success) ->
+                ACTIVE.remove(key));
     }
 
     private static void toast(Context context, String message) {

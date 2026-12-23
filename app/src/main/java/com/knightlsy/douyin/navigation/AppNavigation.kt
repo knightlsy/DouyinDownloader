@@ -81,14 +81,21 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
+import android.content.res.Configuration
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 
 /**
- * 底部 Tab 的三个一级路由。关于页（about）与日志页（logs）是设置页的
- * 二级页，不进 Tab，但从设置页进去时「设置」保持选中态。
+ * 一级路由 Tab。续火花提升为一级入口（审查条目 28：招牌功能以前藏在
+ * 设置三级深处）。关于页（about）与日志页（logs）是设置页的二级页，
+ * 不进 Tab，但从设置页进去时「设置」保持选中态。
  */
 private val MainTabs = listOf(
     "main" to "首页",
     "history" to "历史",
+    "spark" to "续火花",
     "settings" to "设置",
 )
 
@@ -97,7 +104,7 @@ private val MainTabs = listOf(
  * 也归到「设置」上。
  */
 private fun tabRouteOf(screen: String): String =
-    if (screen == "main" || screen == "history") screen else "settings"
+    if (screen == "main" || screen == "history" || screen == "spark") screen else "settings"
 
 /**
  * 页面左右顺序，用来决定切换动画方向。
@@ -109,16 +116,16 @@ private fun tabRouteOf(screen: String): String =
 private fun screenOrder(screen: String): Int = when (screen) {
     "main" -> 0
     "history" -> 1
-    "settings" -> 2
-    "logs" -> 3
-    "about" -> 3
-    "spark" -> 3
+    "spark" -> 2
+    "settings" -> 3
+    "logs" -> 4
+    "about" -> 4
     else -> 0
 }
 
-/** settings 的二级页（日志 / 关于 / 续火花）。与 settings 之间走 push/pop 转场，不走 Tab 平移。 */
+/** settings 的二级页（日志 / 关于）。与 settings 之间走 push/pop 转场，不走 Tab 平移。 */
 private fun isChildScreen(screen: String): Boolean =
-    screen == "logs" || screen == "about" || screen == "spark"
+    screen == "logs" || screen == "about"
 
 /**
  * 某个页面返回到哪里去 —— 返回层级的唯一事实源。
@@ -188,16 +195,21 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     // 横屏/挖孔机内容不进刘海区；imePadding 让键盘顶起内容区而不是盖住
     // 输入框（edge-to-edge 下 adjustResize 不保证避键盘）。
     // 不锁竖屏（会伤视频预览），改 maxWidth 居中：横屏/平板卡片不再全宽拉伸。
+    // 横屏+键盘压缩标题/Tab（布局审查 L12）：横屏高约 360dp 减键盘约 200dp，
+    // 标题+Tab 固定占约 120dp 后内容只剩几十 dp，输入框与解析按钮无法同屏。
+    // 压缩只在横屏且键盘弹起时发生，竖屏/无键盘布局不变；imePadding 只加内容区。
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val compactChrome = imeVisible &&
+        LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     Column(
         Modifier
             .widthIn(max = 640.dp)
             .fillMaxSize()
             .safeDrawingPadding()
-            .imePadding()
     ) {
         // 标题区：所有页面共用，位置和高度恒定，Tab 栏永远贴在它正下方。
-        AppHeader(screen = currentScreen, onBack = goBack)
+        AppHeader(screen = currentScreen, onBack = goBack, compact = compactChrome)
 
         TabBar(
             currentRoute = currentScreen,
@@ -205,8 +217,9 @@ fun AppNavigation(mainViewModel: MainViewModel) {
             // 标题卡自身 bottom 有 8dp，这里再加 4dp，两者合计 12dp。
             // 原来只有 8dp，标题和 Tab 粘在一起，分组关系看不出来。
             modifier = Modifier.padding(top = 4.dp),
+            barHeight = if (compactChrome) 44.dp else 56.dp,
         )
-        Box(Modifier.weight(1f)) {
+        Box(Modifier.weight(1f).imePadding()) {
         // 系统要求移除动画时，页面切换瞬时完成。这里必须在 Composable 作用域
         // 取（transitionSpec 的 lambda 不是 @Composable，但能捕获这个值）。
         val reducedMotion = rememberReducedMotion()
@@ -351,7 +364,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
  * 停在顶部时完全透明，只有滚动才浮现玻璃 —— 它本来就是浮在背景上的一行字。
  */
 @Composable
-private fun AppHeader(screen: String, onBack: () -> Unit) {
+private fun AppHeader(screen: String, onBack: () -> Unit, compact: Boolean = false) {
     val c = LocalBgColors.current
     // 返回 0 表示没有上一级（首页）
     val hasBack = screen != "main"
@@ -359,13 +372,14 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = if (compact) 44.dp else 52.dp)
             .padding(
                 start = BgSpace.gutter + if (hasBack) 2.dp else 16.dp,
                 end = BgSpace.gutter + 16.dp,
-                // 无框之后顶部留 18dp 才不贴着状态栏（原来是外边距 10 + 玻璃条内 12）
-                top = 18.dp,
-                bottom = 8.dp,
+                // 无框之后顶部留 18dp 才不贴着状态栏（原来是外边距 10 + 玻璃条内 12）；
+                // 横屏+键盘压缩态收紧（布局审查 L12）
+                top = if (compact) 6.dp else 18.dp,
+                bottom = if (compact) 2.dp else 8.dp,
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -422,6 +436,8 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            // 压缩态隐藏副标题行（布局审查 L12），标题与返回键保留
+            if (!compact) {
             Spacer(Modifier.height(1.dp))
             Text(
                 text = headerSubtitle(screen),
@@ -433,6 +449,7 @@ private fun AppHeader(screen: String, onBack: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            }
         }
     }
 }
@@ -490,7 +507,7 @@ private val TabIndicatorSpring = BgMotion.liquidSpring<Dp>(dampingRatio = 1f, st
 private val TabTextSpring = BgMotion.liquidSpring<Color>(dampingRatio = 1f, stiffness = Spring.StiffnessMediumLow)
 
 /**
- * 一级导航 Tab 栏（首页 / 历史 / 设置），固定在内容区顶部。
+ * 一级导航 Tab 栏（首页 / 历史 / 续火花 / 设置），固定在内容区顶部。
  *
  * 位置是页面顶部而不是底部：底部悬浮时会压住设置页最后一屏文字。
  * 关键性质是**它不参与页面转场** —— 内容在它下面切换，它自己静止，
@@ -502,13 +519,14 @@ private val TabTextSpring = BgMotion.liquidSpring<Color>(dampingRatio = 1f, stif
  *
  * 指示条与文字共用 TabIndicatorSpring / TabTextSpring，同一节奏、无过冲、
  * 中断续接（见上方 spring 的说明）；字重固定不随选中变化（否则文字排版宽度会跳）。
- * 宽度按三等分推算，不依赖每个 Tab 的实测宽度，切换时不会跳变。
+ * 宽度按 Tab 数等分推算，不依赖每个 Tab 的实测宽度，切换时不会跳变。
  */
 @Composable
 internal fun TabBar(
     currentRoute: String,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
+    barHeight: Dp = 56.dp,
 ) {
     val c = LocalBgColors.current
     val selectedRoute = tabRouteOf(currentRoute)
@@ -525,7 +543,9 @@ internal fun TabBar(
             // 剩余高度，把 weight(1f) 内容区挤成 0（2026-12-23 真机事故：
             // 巨型空白玻璃卡 + Tab 文字浮在屏幕中部）。11sp 文字 fontScale
             // 1.3× 约 14.3sp，56dp 内放得下，大字体不裁字。
-            .height(56.dp)
+            // barHeight 仍是固定高（56，或横屏+键盘压缩态 44，布局审查 L12）：
+            // 内部 fillMaxSize 链要求固定高，绝不能改 heightIn(min)（Tab 事故）
+            .height(barHeight)
             // 不再采 Haze：Tab 栏现在固定在内容动画之外，背后是各页面的标题栏
             // 而不是滚动的列表，采样意义不大；半透明 + 细边就够，也省掉一层模糊开销。
             // 注意去掉 shadow：clip=false 的阴影边缘处最深，浅色底上看着就是一圈灰线
@@ -535,7 +555,7 @@ internal fun TabBar(
             .bgGlassSurface(BgRadius.r4, BgGlassTier.STRUCTURAL)
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val tabWidth = maxWidth / 3
+            val tabWidth = maxWidth / MainTabs.size
             val selectedIndex = MainTabs
                 .indexOfFirst { it.first == selectedRoute }
                 .coerceAtLeast(0)

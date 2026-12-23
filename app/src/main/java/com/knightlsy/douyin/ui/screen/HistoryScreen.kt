@@ -63,6 +63,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.SubcomposeAsyncImage
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
+import com.knightlsy.douyin.data.HistoryFiles
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.BgMonoLabel
 import com.knightlsy.douyin.ui.components.BgSegmented
@@ -82,7 +83,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -144,6 +144,17 @@ fun HistoryScreen(
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val hasAny by viewModel.hasAny.collectAsStateWithLifecycle()
     val hasMore by viewModel.hasMore.collectAsStateWithLifecycle()
+    val loadError by viewModel.loadError.collectAsStateWithLifecycle()
+    val vmError by viewModel.error.collectAsStateWithLifecycle()
+    val vmMessage by viewModel.message.collectAsStateWithLifecycle()
+
+    // 删除/清空等操作的结果提示：IO 真完成才发（条目 19，不再先报成功）
+    LaunchedEffect(vmMessage) {
+        vmMessage?.let {
+            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            viewModel.clearMessage()
+        }
+    }
 
     LaunchedEffect(Unit) { viewModel.loadHistory() }
 
@@ -156,7 +167,8 @@ fun HistoryScreen(
     val typeFilter = when (vmTypeFilter) {
         ContentType.VIDEO -> 1
         ContentType.IMAGE_COLLECTION -> 2
-        null -> 0
+        // 音频/实况只在「全部」里出现，过滤器不单独设档
+        else -> 0
     }
 
     LaunchedEffect(searchQuery) {
@@ -200,14 +212,19 @@ fun HistoryScreen(
         ) {
             if (isSelectMode) {
                 Text(
-                    // 计数格式统一「已选 N/M」；总数还不知道时只报已选数
+                    // 计数格式统一「已选 N/M」；总数还不知道时只报已选数。
+                    // weight+单行省略（布局审查 L1）：总数三位数/大字体时计数先让位，
+                    // 「取消」不能被挤出屏。总数只在这里报，全选键不再重复带总数。
                     text = totalFiltered?.let { "已选 ${selectedIds.size}/$it" }
                         ?: "已选 ${selectedIds.size}",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.5.sp,
                     color = c.ink2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(4.dp))
             }
 
             if (isSelectMode) {
@@ -217,14 +234,13 @@ fun HistoryScreen(
                     text = when {
                         isSelectingAll -> "全选中…"
                         allSelected -> "取消全选"
-                        totalFiltered != null -> "全选（共 $totalFiltered 条）"
                         else -> "全选"
                     },
                     color = c.ink2,
                     onClick = { viewModel.toggleSelectAll() },
                 )
                 if (selectedIds.isNotEmpty()) {
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(2.dp))
                     HistoryToolbarAction(
                         text = "删除",
                         // 删除统一 danger，与确认弹窗一致（原来工具条是 accent）
@@ -235,7 +251,7 @@ fun HistoryScreen(
                         },
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(2.dp))
                 HistoryToolbarAction(
                     text = "取消",
                     color = c.ink2,
@@ -262,6 +278,8 @@ fun HistoryScreen(
                         when (vmTypeFilter) {
                             ContentType.VIDEO -> "视频"
                             ContentType.IMAGE_COLLECTION -> "图集"
+                            ContentType.AUDIO -> "音频"
+                            ContentType.LIVE -> "实况"
                             null -> "全部类型"
                         }
                     )
@@ -296,7 +314,7 @@ fun HistoryScreen(
                 Box(Modifier.weight(1f)) {
                     if (searchQuery.isEmpty()) {
                         Text(
-                            text = "搜索标题或作者…",
+                            text = "搜索标题、作者、链接或作品 ID…",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
                             color = c.ink3,
@@ -369,6 +387,23 @@ fun HistoryScreen(
             Spacer(Modifier.height(8.dp))
         }
 
+        // 操作失败一行提示（health 组 error StateFlow 集成）：首屏加载失败已有
+        // 下方整页错误态+重试，那种情况不重复显示这一行。
+        if (vmError != null && !(loadError != null && items.isEmpty())) {
+            Text(
+                text = vmError ?: "",
+                fontSize = 12.sp,
+                color = c.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(
+                    start = BgSpace.gutter,
+                    end = BgSpace.gutter,
+                    bottom = 8.dp,
+                ),
+            )
+        }
+
         /* ── 列表 ── 三态：加载中 / 空 / 有数据。
            加载完成前绝不渲染空态文案 —— 慢设备上「暂无下载历史」
            一闪而过再冒出内容，等于告诉用户「历史丢了」。 */
@@ -388,6 +423,30 @@ fun HistoryScreen(
                             fontSize = 11.sp,
                             color = c.ink3,
                         )
+                    }
+                }
+            }
+            loadError != null && items.isEmpty() -> {
+                // 加载失败错误态（条目 19）：说明 + 重试，不假装空历史
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = loadError ?: "历史加载失败",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = c.ink2,
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Box(
+                            Modifier
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(BgRadius.r2))
+                                .background(c.accent)
+                                .pressable(onClick = { viewModel.loadHistory() })
+                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(text = "重试", fontSize = 13.sp, color = c.accentInk)
+                        }
                     }
                 }
             }
@@ -495,9 +554,11 @@ fun HistoryScreen(
                                     // 相册里删了文件回历史点开原来是黑屏无解释。
                                     scope.launch {
                                         try {
+                                            // 存在性真查（条目 8）：content Uri 查 MediaStore、
+                                            // 裸文件名按名兼容查找（条目 7），解析成可打开地址
                                             val existing = withContext(Dispatchers.IO) {
-                                                item.downloadedFiles.filter { path ->
-                                                    !path.startsWith("/") || File(path).exists()
+                                                item.downloadedFiles.mapNotNull { entry ->
+                                                    HistoryFiles.resolve(context, entry)
                                                 }
                                             }
                                             if (existing.isEmpty()) {
@@ -537,6 +598,8 @@ fun HistoryScreen(
 
     /* ── 清空确认 ── */
     if (showClearDialog) {
+        // 同时删文件默认不勾（条目 29）：删记录不该顺手删文件
+        var clearDeleteFiles by remember(showClearDialog) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             containerColor = c.paper,
@@ -545,15 +608,36 @@ fun HistoryScreen(
                 Text("清空历史", style = MaterialTheme.typography.headlineSmall, color = c.ink)
             },
             text = {
-                Text(
-                    "确定要清空所有下载历史吗？已下载的文件不会被删除。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.ink2,
-                )
+                Column {
+                    Text(
+                        if (clearDeleteFiles) {
+                            "确定要清空所有下载历史，并同时删除本地文件吗？此操作无法撤销。"
+                        } else {
+                            "确定要清空所有下载历史吗？已下载的文件不会被删除。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.ink2,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .pressable(onClick = { clearDeleteFiles = !clearDeleteFiles }),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BgCheckBox(
+                            checked = clearDeleteFiles,
+                            onToggle = { clearDeleteFiles = !clearDeleteFiles },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("同时删除本地文件", fontSize = 13.sp, color = c.ink2)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.clearAll()
+                    viewModel.clearAll(clearDeleteFiles)
                     showClearDialog = false
                 }) {
                     // 破坏性确认钮用危险色，不和普通确认共用主行动橙
@@ -571,6 +655,7 @@ fun HistoryScreen(
     /* ── 删除选中确认 ──
        和「清空」确认同一套写法（containerColor/shape/按钮配色），只是文案带上条数。 */
     if (showDeleteDialog) {
+        var deleteFiles by remember(showDeleteDialog) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             containerColor = c.paper,
@@ -579,24 +664,45 @@ fun HistoryScreen(
                 Text("删除记录", style = MaterialTheme.typography.headlineSmall, color = c.ink)
             },
             text = {
-                Text(
-                    // selectedIds 是真实选中数（全选已按过滤收集全部），
-                    // 确认文案带确切条数；全选时点明是当前过滤下的全部。
-                    if (allSelected) {
-                        "确认删除当前过滤下的全部 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。"
-                    } else {
-                        "确认删除这 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = c.ink2,
-                )
+                Column {
+                    Text(
+                        // selectedIds 是真实选中数（全选已按过滤收集全部），
+                        // 确认文案带确切条数；全选时点明是当前过滤下的全部。
+                        when {
+                            deleteFiles && allSelected ->
+                                "确认删除当前过滤下的全部 ${selectedIds.size} 条记录，并同时删除本地文件？此操作无法撤销。"
+                            deleteFiles ->
+                                "确认删除这 ${selectedIds.size} 条记录，并同时删除本地文件？此操作无法撤销。"
+                            allSelected ->
+                                "确认删除当前过滤下的全部 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。"
+                            else ->
+                                "确认删除这 ${selectedIds.size} 条记录？此操作无法撤销，已下载的文件不会被删除。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.ink2,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .pressable(onClick = { deleteFiles = !deleteFiles }),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BgCheckBox(
+                            checked = deleteFiles,
+                            onToggle = { deleteFiles = !deleteFiles },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("同时删除本地文件", fontSize = 13.sp, color = c.ink2)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val count = selectedIds.size
-                    viewModel.deleteSelected()
+                    // 结果提示由 ViewModel 在 IO 完成后发，这里不再先报成功
+                    viewModel.deleteSelected(deleteFiles)
                     showDeleteDialog = false
-                    Toast.makeText(context, "已删除 $count 条记录", Toast.LENGTH_SHORT).show()
                 }) {
                     // 和「清空」弹窗统一：确认钮直接用动词 + 危险色
                     Text("删除", color = c.danger)
@@ -615,7 +721,8 @@ fun HistoryScreen(
        视频弹窗里的「下载」对本页语义是重新下载：跳回首页按原分享链接再解析一次。 */
     viewingItem?.let { viewed ->
         when (viewed.contentType) {
-            ContentType.VIDEO -> {
+            // 音频用播放器播（ExoPlayer 支持 MP3），实况图用看图器看静帧
+            ContentType.VIDEO, ContentType.AUDIO -> {
                 val file = viewed.downloadedFiles.firstOrNull().orEmpty()
                 // 本地路径必须转成 file:// URI，ExoPlayer 才认
                 val playable = if (file.startsWith("/")) {
@@ -632,7 +739,7 @@ fun HistoryScreen(
                     onDismiss = { viewingItem = null },
                 )
             }
-            ContentType.IMAGE_COLLECTION -> ImageViewerDialog(
+            ContentType.IMAGE_COLLECTION, ContentType.LIVE -> ImageViewerDialog(
                 urls = viewed.downloadedFiles,
                 onDismiss = { viewingItem = null },
             )
@@ -702,6 +809,8 @@ fun HistoryItemCard(
     val typeLabel = when (item.contentType) {
         ContentType.VIDEO -> "视频"
         ContentType.IMAGE_COLLECTION -> "图集"
+        ContentType.AUDIO -> "音频"
+        ContentType.LIVE -> "实况"
     }
 
     Column(
@@ -864,9 +973,10 @@ private fun HistoryToolbarAction(
             .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(BgRadius.r1))
             .pressable(onClick = onClick)
-            .padding(horizontal = 12.dp),
+            // 横向 padding 12->8 + 单行省略（布局审查 L1）：四入口一行时先保「取消」在屏内
+            .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        BgMonoLabel(text = text, color = color)
+        BgMonoLabel(text = text, color = color, maxLines = 1)
     }
 }
