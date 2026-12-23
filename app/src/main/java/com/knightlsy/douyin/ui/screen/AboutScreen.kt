@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +38,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -202,14 +205,48 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                 Modifier
                     .size(84.dp)
                     .clip(RoundedCornerShape(26.dp))
-                    .background(cs.onBackground),
+                    .background(
+                        Brush.linearGradient(
+                            listOf(Color(0xFF222024), Color(0xFF0D0D10)),
+                        ),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(Color(0x59FF9646), Color.Transparent),
+                                center = androidx.compose.ui.geometry.Offset(210f, 30f),
+                                radius = 240f,
+                            ),
+                        ),
+                )
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(Color(0x4D5A82DC), Color.Transparent),
+                                center = androidx.compose.ui.geometry.Offset(24f, 228f),
+                                radius = 210f,
+                            ),
+                        ),
+                )
                 Text(
                     text = "↓",
                     fontSize = 40.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = cs.background,
+                    color = Color.White,
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 14.dp, end = 14.dp)
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF22B573)),
                 )
             }
             Spacer(Modifier.height(18.dp))

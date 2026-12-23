@@ -45,6 +45,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -722,7 +724,7 @@ fun MainScreen(
     }
 }
 
-/** 品牌行：黑块 ↓ + DOWNLOADER，右侧版本胶囊。 */
+/** 品牌行：极光黑块 ↓ + 绿点 + DOWNLOADER，右侧版本胶囊。与桌面图标同形。 */
 @Composable
 private fun BrandRow() {
     val c = LocalBgColors.current
@@ -736,14 +738,26 @@ private fun BrandRow() {
             Modifier
                 .size(30.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(c.accent),
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0xFF33262A), Color(0xFF0D0D10)),
+                    ),
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = "↓",
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
-                color = c.accentInk,
+                color = Color.White,
+            )
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 5.dp, end = 5.dp)
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF22B573)),
             )
         }
         Spacer(Modifier.width(9.dp))

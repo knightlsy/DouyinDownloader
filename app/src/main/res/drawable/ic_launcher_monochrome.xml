@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 主题图标单色层：箭头单色形，系统按壁纸着色。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 箭身 -->
+    <path
+        android:pathData="M54,32 L54,60"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="10.5"
+        android:strokeLineCap="round" />
+
+    <!-- 箭头 -->
+    <path
+        android:pathData="M41,51 L54,65 L67,51"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="10.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- 落盘横线 -->
+    <path
+        android:pathData="M40,78 L68,78"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+
+    <!-- 绿状态点 -->
+    <path
+        android:pathData="M69,35a4,4 0 1,0 8,0a4,4 0 1,0 -8,0"
+        android:fillColor="#FF000000" />
+</vector>
