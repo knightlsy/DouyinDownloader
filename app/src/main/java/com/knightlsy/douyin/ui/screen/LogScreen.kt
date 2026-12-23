@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -70,6 +71,39 @@ fun LogScreen() {
     var lineCount by remember { mutableIntStateOf(LogStore.lineCount()) }
     // 「清空日志」确认弹窗
     var showClearDialog by remember { mutableStateOf(false) }
+    // 导出/复制前隐私确认：日志可能含标题、昵称、链接、会话 ID 片段。
+    // pendingExport: "copy" / "share"，null 表示不弹。
+    var pendingExport by remember { mutableStateOf<String?>(null) }
+
+    fun doExport(action: String, redacted: Boolean) {
+        val text = if (redacted) LogStore.dumpRedacted() else LogStore.dump()
+        if (text.isBlank()) {
+            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (action == "copy") {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("app-log", text))
+            Toast.makeText(
+                context,
+                "已复制 $lineCount 条日志" + if (redacted) "（已脱敏）" else "",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } else {
+            try {
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "抖音下载器日志")
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                context.startActivity(Intent.createChooser(send, "导出日志"))
+            } catch (e: Exception) {
+                Toast.makeText(
+                    context, "没有可用的分享应用，请改用复制日志", Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
     // 搜索词（审查第三档日志页：此前无搜索/导出，预览只画最近 400 条还不注明）
     var query by rememberSaveable { mutableStateOf("") }
 
@@ -86,9 +120,13 @@ fun LogScreen() {
     ) {
         // 顶部通宽实线已去掉：Tab 栏自带玻璃底和边框，不需要再压一条硬边
 
+        // 整页可滚动（布局审查 L2）：横屏/分屏时固定堆叠约 275dp + 标题/Tab，
+        // 不可滚会把搜索框与预览裁到屏外且无路可达。预览改为固定高（见下），
+        // 不再用 weight——滚动 Column 里 weight 拿不到有限高。
         Column(
             Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = BgSpace.gutter)
                 .padding(top = 18.dp, bottom = 24.dp)
         ) {
@@ -141,22 +179,22 @@ fun LogScreen() {
                 )
             }
 
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "开关控制详细日志（App 与抖音内模块同步）；关闭时警告/错误仍会记录，方便排查。关闭会清空已有日志。",
+                fontFamily = FontFamily.SansSerif,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = c.ink3,
+            )
+
             Spacer(Modifier.height(14.dp))
 
             // 操作按钮
             Row(Modifier.fillMaxWidth()) {
                 BgGhostButton(
                     text = "复制日志",
-                    onClick = {
-                        val text = LogStore.dump()
-                        if (text.isBlank()) {
-                            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
-                        } else {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("app-log", text))
-                            Toast.makeText(context, "已复制 $lineCount 条日志", Toast.LENGTH_SHORT).show()
-                        }
-                    },
+                    onClick = { pendingExport = "copy" },
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(10.dp))
@@ -164,28 +202,7 @@ fun LogScreen() {
                 // 日志长时粘贴到聊天软件会被截断，分享成文本更可靠）
                 BgGhostButton(
                     text = "导出日志",
-                    onClick = {
-                        val text = LogStore.dump()
-                        if (text.isBlank()) {
-                            Toast.makeText(context, "暂无日志", Toast.LENGTH_SHORT).show()
-                        } else {
-                            try {
-                                val send = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, "抖音下载器日志")
-                                    putExtra(Intent.EXTRA_TEXT, text)
-                                }
-                                context.startActivity(
-                                    Intent.createChooser(send, "导出日志")
-                                )
-                            } catch (e: Exception) {
-                                Toast.makeText(
-                                    context, "没有可用的分享应用，请改用复制日志",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    },
+                    onClick = { pendingExport = "share" },
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(10.dp))
@@ -224,7 +241,7 @@ fun LogScreen() {
                 Modifier
                     .fillMaxWidth()
                     .bgGlassSurface(BgRadius.r2)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(Modifier.weight(1f)) {
@@ -249,17 +266,23 @@ fun LogScreen() {
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (query.isNotEmpty()) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "清除",
-                        fontFamily = FontFamily.SansSerif,
-                        fontSize = 12.sp,
-                        color = c.accent,
-                        modifier = Modifier
-                            .pressable(onClick = { query = "" })
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
+                // 「清除」44dp 槽位常驻（布局审查 L18）：原来裸 Text 热区约 36×24dp；
+                // 槽位常驻使输入前后搜索框高度/宽度不跳。
+                Box(
+                    Modifier.size(44.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (query.isNotEmpty()) {
+                        Text(
+                            text = "清除",
+                            fontFamily = FontFamily.SansSerif,
+                            fontSize = 12.sp,
+                            color = c.accent,
+                            modifier = Modifier
+                                .pressable(onClick = { query = "" })
+                                .padding(horizontal = 6.dp, vertical = 12.dp),
+                        )
+                    }
                 }
             }
 
@@ -277,7 +300,9 @@ fun LogScreen() {
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    // 固定高而非 weight（布局审查 L2）：整页滚动后预览自己内部滚；
+                    // 320dp 约露 20 行，横屏时靠外层滚动到达。
+                    .height(320.dp)
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.raise)
                     .padding(12.dp)
@@ -315,6 +340,43 @@ fun LogScreen() {
        为什么不是「撤销」：撤销需要 LogStore 提供回灌 API（append 是私有的），
        LogStore 不在本次允许修改的文件范围里，做不到软删除 ——
        所以退而求其次用确认弹窗，至少不会一点就清。 */
+    if (pendingExport != null) {
+        val action = pendingExport!!
+        AlertDialog(
+            onDismissRequest = { pendingExport = null },
+            containerColor = c.paper,
+            shape = RoundedCornerShape(BgRadius.r2),
+            title = {
+                Text("导出日志", style = MaterialTheme.typography.headlineSmall, color = c.ink)
+            },
+            text = {
+                Text(
+                    "日志可能包含作品标题、作者昵称、链接和会话 ID 片段。" +
+                        "发给他人排查时建议用脱敏版（抹掉链接与长 ID，保留事件骨架）。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingExport = null
+                    doExport(action, redacted = true)
+                }) { Text("脱敏导出", color = c.accent) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { pendingExport = null }) {
+                        Text("取消", color = c.ink2)
+                    }
+                    TextButton(onClick = {
+                        pendingExport = null
+                        doExport(action, redacted = false)
+                    }) { Text("原文导出", color = c.ink2) }
+                }
+            },
+        )
+    }
+
     if (showClearDialog) {
         AlertDialog(
             onDismissRequest = { showClearDialog = false },

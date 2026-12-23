@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -95,14 +97,19 @@ fun CollectionPreviewCard(
             Modifier.fillMaxWidth().padding(bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            // 徽章 weight(fill=false)+省略（布局审查 L6）：320dp/大字体/三位数时
+            // 徽章先让位，「取消全选」chip 不被压缩裁切
             Box(
                 Modifier
+                    .weight(1f, fill = false)
                     .clip(RoundedCornerShape(BgRadius.r1))
                     .background(c.raise)
                     .padding(horizontal = 7.dp, vertical = 3.dp)
             ) {
                 Text(
                     text = if (liveCount > 0) "▦ 图集 · ${liveCount}张实况" else "▦ 图集",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     fontFamily = FontFamily.Monospace,
                     // 8.5sp 低于可读下限，中文等宽小标签 10sp 起（审查 B 条目 10）。
                     // 字号提上来后字距要收：等宽中文本就宽，1.0 以上会散开。
@@ -111,9 +118,10 @@ fun CollectionPreviewCard(
                     color = c.ink3,
                 )
             }
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
             Text(
                 text = "已选 ${selected.size}/$total",
+                maxLines = 1,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.5.sp,
                 letterSpacing = 0.3.sp,
@@ -142,6 +150,7 @@ fun CollectionPreviewCard(
             ) {
                 Text(
                     text = if (selected.size == total) "取消全选" else "全选",
+                    maxLines = 1,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.5.sp,
                     letterSpacing = 0.6.sp,
@@ -204,10 +213,13 @@ fun CollectionPreviewCard(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    // heightIn(min)+垂直 padding（布局审查 L19）：大字体折行长高不裁字；
+                    // 内部只有 Text、无 fillMaxSize 链，不会撑爆（Tab 事故同类排查过）
+                    .heightIn(min = 44.dp)
                     .pressable(onClick = { expanded = !expanded })
                     .clip(RoundedCornerShape(BgRadius.r2))
-                    .background(c.raise),
+                    .background(c.raise)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -228,6 +240,7 @@ fun CollectionPreviewCard(
             style = MaterialTheme.typography.bodyLarge,
             color = c.ink,
             maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
 
         Spacer(Modifier.height(6.dp))
@@ -264,7 +277,7 @@ fun CollectionPreviewCard(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(48.dp)
+                .heightIn(min = 48.dp)
                 // pressable 放在 clip/background 之前：整颗按钮（含底色）一起按压
                 .pressable(
                     onClick = {
@@ -280,7 +293,8 @@ fun CollectionPreviewCard(
                 .clip(RoundedCornerShape(BgRadius.r2))
                 // 按钮始终可点：已选 N 张进浮层确认的还是这 N 张；
                 // 空选时是「选择图片」入口，不会偷偷变成全选下载。
-                .background(c.accent),
+                .background(c.accent)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -371,6 +385,7 @@ private fun GridCell(
         BgCheckBox(
             checked = selected,
             overlay = true,
+            touchSize = 40.dp,
             onToggle = onToggle,
             modifier = Modifier.align(Alignment.TopEnd),
         )

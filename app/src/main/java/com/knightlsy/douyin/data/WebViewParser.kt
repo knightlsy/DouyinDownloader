@@ -34,6 +34,8 @@ class WebViewParser(private val context: Context) {
         private const val TIMEOUT_MS = 15_000L
         /** 解析出的 JSON 至少要这么长，太短视为空数据页 */
         private const val MIN_JSON_LENGTH = 500
+        /** 拦截响应体上限：超过不构造响应（返回 null 让 WebView 自己加载），防无上限 readText OOM。 */
+        private const val MAX_BODY_BYTES = 4 * 1024 * 1024
 
         private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -113,7 +115,9 @@ class WebViewParser(private val context: Context) {
             userAgentString = "Mozilla/5.0 (Linux; Android 14; Xiaomi 14 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
         }
 
-        // Cookie 隔离说明：CookieManager 是 WebView 全局单例，与 OkHttpClient（无 CookieJar）互不干扰
+        // Cookie 隔离说明：CookieManager 是 WebView 全局单例，与 OkHttpClient（无 CookieJar）互不干扰。
+        // 第三方 Cookie 只为本次解析打开，destroyQuietly 里恢复关闭（审查 42：
+        // 旧版全局常开不恢复，等于给所有 WebView 场景开了第三方 Cookie）。
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
@@ -141,18 +145,52 @@ class WebViewParser(private val context: Context) {
                     if (!cookie.isNullOrEmpty()) conn.setRequestProperty("Cookie", cookie)
                     conn.setRequestProperty("User-Agent", view.settings.userAgentString)
                     if (conn.responseCode in 200..299) {
-                        val body = conn.inputStream?.bufferedReader()?.use { it.readText() }
-                        Log.d(TAG, "Intercepted ${url.take(120)} len=${body?.length}")
-                        if (!body.isNullOrEmpty() && body.length > MIN_JSON_LENGTH) {
+                        // 限量读响应体（审查 42）：旧版 readText 无上限。
+                        val bytes = conn.inputStream?.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n == -1) break
+                                total += n
+                                if (total > MAX_BODY_BYTES) break
+                                out.write(buf, 0, n)
+                            }
+                            if (total > MAX_BODY_BYTES) null else out.toByteArray()
+                        }
+                        if (bytes == null) {
+                            Log.w(TAG, "Intercept body too large, let WebView load: ${url.take(80)}")
+                            return null
+                        }
+                        val body = bytes.toString(Charsets.UTF_8)
+                        Log.d(TAG, "Intercepted ${url.take(120)} len=${body.length}")
+                        if (body.length > MIN_JSON_LENGTH) {
                             finish(body)
                         }
+                        // 直接把已读到的响应还给 WebView（审查 42）：
+                        // 旧版返回 null 让 WebView 把同一接口再请求一遍，
+                        // 双倍请求更慢且更易触发风控。
+                        val headers = conn.headerFields.entries
+                            .mapNotNull { (k, v) -> k?.let { it to v.joinToString(",") } }
+                            .toMap()
+                        val mime = conn.contentType?.substringBefore(';')?.trim()
+                            ?.takeIf { it.isNotEmpty() } ?: "application/json"
+                        val encoding = conn.contentEncoding
+                            ?: conn.contentType?.substringAfter("charset=", "")
+                                ?.trim()?.takeIf { it.isNotEmpty() } ?: "utf-8"
+                        return WebResourceResponse(
+                            mime, encoding, conn.responseCode,
+                            conn.responseMessage ?: "OK", headers,
+                            java.io.ByteArrayInputStream(bytes),
+                        )
                     } else {
                         Log.w(TAG, "Intercept ${url.take(120)} code=${conn.responseCode}")
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Intercept failed: ${e.message}")
                 }
-                // 返回 null 让 WebView 自己继续加载，不影响页面流程
+                // 非 2xx / 异常 / 超上限：返回 null 让 WebView 自己继续加载
                 return null
             }
 
@@ -221,6 +259,10 @@ class WebViewParser(private val context: Context) {
 
     private fun destroyQuietly(webView: WebView) {
         try {
+            // 恢复第三方 Cookie 策略（本次解析临时打开的，审查 42）
+            runCatching {
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+            }
             webView.stopLoading()
             webView.loadUrl("about:blank")
             webView.clearHistory()

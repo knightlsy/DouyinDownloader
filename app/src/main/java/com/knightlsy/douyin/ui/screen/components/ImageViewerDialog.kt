@@ -5,14 +5,13 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +33,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.theme.BgMotion
 import kotlinx.coroutines.launch
@@ -57,10 +57,10 @@ import androidx.compose.ui.layout.onSizeChanged
  * 单张时页码显示 1/1，行为一致。
  *
  * ## 直接操控（苹果 §2）
- * 照片是典型的直接操控对象。双击在 1x ↔ 2.5x 之间切换；放大后捏合缩放、
- * 单指拖动平移，全部 1:1 跟手。关键设计是**手势分区**：未放大时看图上
- * 不挂 transform 手势，横滑完全属于 HorizontalPager；一旦放大，拖动被
- * 图片消费，翻页自然让位 —— 两种手势不会打架，也无需等待判别。
+ * 照片是典型的直接操控对象。双击在 1x ↔ 2.5x 之间切换；捏合缩放 1x 时
+ * 也能直接起手（审查条目 45：以前必须先双击放大才激活捏合）。
+ * 手势分区：transform 手势常驻，但 1x 时只响应双指捏合（gestureZoom != 1），
+ * 单指横滑不消费、仍归 HorizontalPager 翻页；放大后单指拖动平移归图片。
  */
 @Composable
 fun ImageViewerDialog(
@@ -85,7 +85,8 @@ fun ImageViewerDialog(
             Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .systemBarsPadding()
+                // safeDrawing 含挖孔（布局审查 L11）；照片全屏不限宽 640
+                .safeDrawingPadding()
         ) {
             HorizontalPager(
                 state = pagerState,
@@ -103,18 +104,35 @@ fun ImageViewerDialog(
                     return Offset(offset.x.coerceIn(-maxX, maxX), offset.y.coerceIn(-maxY, maxY))
                 }
                 val scope = rememberCoroutineScope()
-                // zoom.value 是快照状态：缩放一变就重组，这里读的是当前帧的值
-                val zoomed = zoom.value > 1f
 
                 Box(
                     Modifier.fillMaxSize()
                         .onSizeChanged { boxSize = it },
                     contentAlignment = Alignment.Center,
                 ) {
-                    AsyncImage(
+                    SubcomposeAsyncImage(
                         model = urls[page],
                         contentDescription = "第 ${page + 1} 张",
                         contentScale = ContentScale.Fit,
+                        // 加载/错误态（条目 8）：文件被删或地址失效时不再黑屏无解释
+                        loading = {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "加载中…",
+                                    fontSize = 13.sp,
+                                    color = Color.White.copy(alpha = 0.7f),
+                                )
+                            }
+                        },
+                        error = {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "图片打不开，文件可能已不存在",
+                                    fontSize = 13.sp,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                )
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxSize()
                             // 双击切换放大。detectTapGestures 不消费拖动事件，
@@ -139,23 +157,56 @@ fun ImageViewerDialog(
                                     },
                                 )
                             }
-                            // 捏合 / 平移只在放大后接管：zoomed 一变这个 pointerInput
-                            // 就被移除，HorizontalPager 的横滑不会被抢。
-                            .then(
-                                if (zoomed) {
-                                    Modifier.pointerInput(page) {
-                                        detectTransformGestures { _, drag, gestureZoom, _ ->
-                                            scope.launch {
-                                                // 1:1 跟手：snapTo 逐帧跟随，不在手势中途 animateTo
-                                                zoom.snapTo((zoom.value * gestureZoom).coerceIn(1f, 5f))
-                                                pan = clampPan(pan + drag, zoom.value)
+                            // 捏合直达（条目 45）：手写手势分区——
+                            // 双指捏合在 1x 也能直接放大；1x 单指横滑不消费，
+                            // 仍归 HorizontalPager 翻页（detectTransformGestures
+                            // 会把单指拖动也吃掉，所以不能直接用它常驻）；
+                            // 放大后单指拖动平移归图片。
+                            .pointerInput(page) {
+                                awaitPointerEventScope {
+                                    var prevDistance = 0f
+                                    var prevCentroid = Offset.Zero
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.filter { it.pressed }
+                                        when {
+                                            pressed.size >= 2 -> {
+                                                val centroid = pressed
+                                                    .map { it.position }
+                                                    .reduce { acc, pos -> acc + pos } /
+                                                    pressed.size.toFloat()
+                                                val distance = pressed
+                                                    .map { (it.position - centroid).getDistance() }
+                                                    .average().toFloat()
+                                                if (prevDistance > 0f && distance > 0f) {
+                                                    val gestureZoom = distance / prevDistance
+                                                    val drag = centroid - prevCentroid
+                                                    scope.launch {
+                                                        zoom.snapTo(
+                                                            (zoom.value * gestureZoom)
+                                                                .coerceIn(1f, 5f)
+                                                        )
+                                                        pan = clampPan(pan + drag, zoom.value)
+                                                    }
+                                                }
+                                                prevDistance = distance
+                                                prevCentroid = centroid
+                                                pressed.forEach { it.consume() }
                                             }
+                                            pressed.size == 1 && zoom.value > 1f -> {
+                                                val change = pressed[0]
+                                                val drag = change.positionChange()
+                                                if (drag != Offset.Zero) {
+                                                    pan = clampPan(pan + drag, zoom.value)
+                                                    change.consume()
+                                                }
+                                                prevDistance = 0f
+                                            }
+                                            else -> prevDistance = 0f
                                         }
                                     }
-                                } else {
-                                    Modifier
                                 }
-                            )
+                            }
                             .graphicsLayer {
                                 scaleX = zoom.value
                                 scaleY = zoom.value

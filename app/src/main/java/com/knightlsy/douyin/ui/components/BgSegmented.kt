@@ -166,10 +166,17 @@ fun BgSegmented(
          */
     }
 
+    // 容器高由字号推导（布局审查 L19）：原来 heightIn(min) + 内部 matchParentSize/
+    // fillMaxHeight 链，文字不驱动长高，大字体下 pill 固定高与文字脱节。
+    // 这里算出确定高度再固定（不是 heightIn）：内部 fill 链被固定高框住，
+    // 不会撑满父容器（Tab 事故同类排查）；fontScale 越大容器与 pill 同步长高。
+    val containerHeight = maxOf(
+        BgMotion.TOUCH_HEIGHT_MIN,
+        with(LocalDensity.current) { 12.sp.toDp() } * 1.45f + 12.dp,
+    )
     BoxWithConstraints(
         modifier
-            // heightIn（审查 33）：fontScale 放大时容器能长高，滑块仍居中
-            .heightIn(min = BgMotion.TOUCH_HEIGHT_MIN)
+            .height(containerHeight)
             .alpha(if (enabled) 1f else 0.55f)
             .clip(RoundedCornerShape(BgRadius.r3))
             // 极淡的凹槽底：不画描边（描边会把三段切成三个格子），
@@ -188,7 +195,7 @@ fun BgSegmented(
     ) {
         val segW = maxWidth / n
         val segWpx = with(LocalDensity.current) { segW.toPx() }
-        val pillH = BgMotion.TOUCH_HEIGHT_MIN - BgMotion.SEG_PILL_INSET * 2
+        val pillH = containerHeight - BgMotion.SEG_PILL_INSET * 2
 
         /* 横向内缩。
          *

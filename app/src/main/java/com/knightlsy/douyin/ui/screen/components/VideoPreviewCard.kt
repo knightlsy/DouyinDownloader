@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.SubcomposeAsyncImage
@@ -61,6 +63,12 @@ fun VideoPreviewCard(
     onPlay: () -> Unit,
     onDownload: () -> Unit,
     modifier: Modifier = Modifier,
+    // 画质档位（审查 23）：标签+大小文本，选中下标与回调
+    qualityOptions: List<Pair<String, String?>> = emptyList(),
+    selectedQuality: Int = 0,
+    onQualityChange: (Int) -> Unit = {},
+    onDownloadAudio: () -> Unit = {},
+    onDownloadCover: () -> Unit = {},
 ) {
     val c = LocalBgColors.current
 
@@ -92,8 +100,13 @@ fun VideoPreviewCard(
                 },
             )
 
-            // 左上角：分辨率
-            if (video.width > 0 && video.height > 0) {
+            // 左上角：实际将下载的档位（审查 23：旧版标源分辨率，
+            // 4K 源标 2160p 实际只下 1080P，误导）。源分辨率放档位行说明。
+            val badgeLabel = qualityOptions.getOrNull(selectedQuality)?.first
+                ?: if (video.width > 0 && video.height > 0) {
+                    "${minOf(video.width, video.height).coerceAtMost(1080)}p"
+                } else null
+            if (badgeLabel != null) {
                 Box(
                     Modifier
                         .align(Alignment.TopStart)
@@ -103,8 +116,7 @@ fun VideoPreviewCard(
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        // 分辨率档位按短边算：竖屏 1080x1920 是 1080p，不是「1920p」
-                        text = "${minOf(video.width, video.height)}p",
+                        text = badgeLabel,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.5.sp,
                         letterSpacing = 0.5.sp,
@@ -159,18 +171,69 @@ fun VideoPreviewCard(
             style = MaterialTheme.typography.bodyLarge,
             color = c.ink,
             maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
 
         Spacer(Modifier.height(7.dp))
 
         // ── 元信息一行 ──
         Row(
+            Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            MonoMeta("@${video.author.ifBlank { "未知作者" }}")
+            // 作者名 weight(fill=false)（布局审查 L8）：长作者名先省略，
+            // 点赞/评论数保底不被挤到 0 宽
+            MonoMeta(
+                "@${video.author.ifBlank { "未知作者" }}",
+                modifier = Modifier.weight(1f, fill = false),
+            )
             if (video.diggCount > 0) MonoMeta("♥ ${formatCount(video.diggCount)}")
             if (video.commentCount > 0) MonoMeta("💬 ${formatCount(video.commentCount)}")
+        }
+
+        // ── 画质档位（审查 23）──
+        if (qualityOptions.size > 1) {
+            Spacer(Modifier.height(13.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                qualityOptions.forEachIndexed { index, (label, sizeText) ->
+                    val selected = index == selectedQuality
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(BgRadius.r2))
+                            .background(if (selected) c.accent else c.raise)
+                            .border(
+                                1.dp,
+                                if (selected) c.accent else c.hair,
+                                RoundedCornerShape(BgRadius.r2),
+                            )
+                            .pressable(pressedScale = 0.96f) { onQualityChange(index) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (sizeText != null) "$label · $sizeText" else label,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            color = if (selected) c.accentInk else c.ink2,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            if (video.width > 0 && video.height > 0 &&
+                minOf(video.width, video.height) > 1080
+            ) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "源视频 ${video.width}×${video.height}，网页接口最高提供 1080P",
+                    fontSize = 10.5.sp,
+                    color = c.ink3,
+                )
+            }
         }
 
         Spacer(Modifier.height(13.dp))
@@ -180,10 +243,12 @@ fun VideoPreviewCard(
             Box(
                 Modifier
                     .weight(1f)
-                    .height(48.dp)
+                    // heightIn(min)（布局审查 L19）：内部只有 Text、无 fill 链，安全
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(BgRadius.r2))
                     .background(c.accent)
-                    .pressable(pressedScale = 0.972f, onClick = onDownload),
+                    .pressable(pressedScale = 0.972f, onClick = onDownload)
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -210,14 +275,43 @@ fun VideoPreviewCard(
                 )
             }
         }
+
+        // ── 音频 / 封面（审查 23）──
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SecondaryAction("↓ 音频 MP3", Modifier.weight(1f), onDownloadAudio)
+            SecondaryAction("↓ 封面图", Modifier.weight(1f), onDownloadCover)
+        }
     }
 }
 
 @Composable
-private fun MonoMeta(text: String) {
+private fun SecondaryAction(text: String, modifier: Modifier, onClick: () -> Unit) {
+    val c = LocalBgColors.current
+    Box(
+        modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(BgRadius.r2))
+            .border(1.dp, c.hair, RoundedCornerShape(BgRadius.r2))
+            .pressable(pressedScale = 0.972f, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            letterSpacing = 1.sp,
+            color = c.ink2,
+        )
+    }
+}
+
+@Composable
+private fun MonoMeta(text: String, modifier: Modifier = Modifier) {
     val c = LocalBgColors.current
     Text(
         text = text,
+        modifier = modifier,
         fontFamily = FontFamily.Monospace,
         fontSize = 10.5.sp,
         letterSpacing = 0.2.sp,

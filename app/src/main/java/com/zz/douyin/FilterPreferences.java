@@ -1,6 +1,7 @@
 package com.zz.douyin;
 
 import android.content.SharedPreferences;
+import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,6 +44,10 @@ public final class FilterPreferences {
      * 只搜字段会得出「没人读」的错误结论。
      */
     public static final String KEY_SHOW_DANMAKU = "show_danmaku";
+    /** 播完自动下一条。默认开 = 保持既有行为，用户可在设置里关。 */
+    public static final String KEY_AUTO_NEXT_ON_COMPLETE = "auto_next_on_complete";
+    /** 播放出错自动跳下一条。默认开 = 保持既有行为，与播完翻页分开可关。 */
+    public static final String KEY_AUTO_SKIP_ON_ERROR = "auto_skip_on_error";
     public static final String KEY_DOUBLE_TAP_COMMENTS = "double_tap_comments";
     public static final String KEY_VIDEO_QUALITY = "video_quality";
 
@@ -78,6 +83,8 @@ public final class FilterPreferences {
     public static final boolean DEFAULT_SKIP_IMAGES = true;
     public static final boolean DEFAULT_SKIP_LIVES = true;
     public static final boolean DEFAULT_SHOW_DANMAKU = false;
+    public static final boolean DEFAULT_AUTO_NEXT_ON_COMPLETE = true;
+    public static final boolean DEFAULT_AUTO_SKIP_ON_ERROR = true;
     public static final boolean DEFAULT_DOUBLE_TAP_COMMENTS = false;
     public static final boolean DEFAULT_HIDE_FLUX_COMPONENTS = false;
     /**
@@ -92,7 +99,88 @@ public final class FilterPreferences {
     /** 评论区媒体下载：新功能默认关，愿意用的人自己开。 */
     public static final boolean DEFAULT_COMMENT_DOWNLOAD = false;
 
+    /*
+     * 「从未设置」与「读不到」必须分开（审查条目 10）：
+     * prefs 非空但键不存在 = 从未设置，按默认值（沉浸/过滤默认开）；
+     * prefs 为 null 或读取抛异常 = 配置通道失效，此时绝不能 fail-open
+     * 把用户关掉的沉浸/过滤/自动翻页重新打开 —— 保持上次成功读到的值，
+     * 从未成功读到过则 fail-closed（沉浸关、过滤全关、自动翻页关）。
+     * 缓存是进程内的：hook 进程与 App 进程各一份，互不影响。
+     */
+    private static Boolean lastImmersiveEnabled;
+    private static Boolean lastAutoNextOnComplete;
+    private static Boolean lastAutoSkipOnError;
+    private static Values lastValues;
+    private static boolean prefsUnavailableLogged;
+
+    /*
+     * 下载命名模板 / 保存相册名（审查条目 24）。
+     *
+     * App 设置页写本应用私有 prefs 的同时同步一份到这里（content_filter 组），
+     * hook 在抖音进程里只能读这一组。值与 App 侧 DownloadSettings 的枚举名一致：
+     * naming ∈ {CLASSIC, AUTHOR_TITLE, TITLE, AUTHOR_ID}，默认 CLASSIC
+     * （= 改动前的 douyin_<aid>_<时间戳>）；album 是单段目录名，默认 Douyin，
+     * 视频进 Movies/<album>、图片进 Pictures/<album>、音频进 Music/<album>。
+     */
+    public static final String KEY_DOWNLOAD_NAMING = "download_naming";
+    public static final String KEY_ALBUM_NAME = "album_name";
+    public static final String DEFAULT_DOWNLOAD_NAMING = "CLASSIC";
+    public static final String DEFAULT_ALBUM_NAME = "Douyin";
+
+    public static String readDownloadNaming(SharedPreferences preferences) {
+        if (preferences == null) {
+            return DEFAULT_DOWNLOAD_NAMING;
+        }
+        String value = preferences.getString(KEY_DOWNLOAD_NAMING, DEFAULT_DOWNLOAD_NAMING);
+        if ("AUTHOR_TITLE".equals(value) || "TITLE".equals(value)
+                || "AUTHOR_ID".equals(value) || "CLASSIC".equals(value)) {
+            return value;
+        }
+        return DEFAULT_DOWNLOAD_NAMING;
+    }
+
+    public static String readAlbumName(SharedPreferences preferences) {
+        if (preferences == null) {
+            return DEFAULT_ALBUM_NAME;
+        }
+        String value = preferences.getString(KEY_ALBUM_NAME, DEFAULT_ALBUM_NAME);
+        return sanitizeAlbumName(value);
+    }
+
+    /** 相册名只允许单段目录名，与 App 侧 DownloadSettings.sanitizeAlbum 同口径。 */
+    public static String sanitizeAlbumName(String raw) {
+        if (raw == null) {
+            return DEFAULT_ALBUM_NAME;
+        }
+        String cleaned = raw.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_")
+                .replaceAll("\\s+", " ")
+                .trim();
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1).trim();
+        }
+        while (cleaned.endsWith(".")) {
+            cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
+        }
+        if (cleaned.length() > 40) {
+            cleaned = cleaned.substring(0, 40).trim();
+        }
+        return cleaned.isEmpty() ? DEFAULT_ALBUM_NAME : cleaned;
+    }
+
     private FilterPreferences() {
+    }
+
+    private static synchronized void notePrefsUnavailable(String what) {
+        if (!prefsUnavailableLogged) {
+            prefsUnavailableLogged = true;
+            Log.w("DouyinImmersive",
+                    "远程偏好读不到（" + what + "）：沉浸/过滤/自动翻页保持上次已知值，"
+                            + "无已知值时按关闭处理，不再 fail-open");
+        }
+    }
+
+    private static synchronized void notePrefsAvailable() {
+        prefsUnavailableLogged = false;
     }
 
     public static boolean readModuleEnabled(SharedPreferences preferences) {
@@ -104,7 +192,76 @@ public final class FilterPreferences {
     }
 
     public static boolean readImmersiveEnabled(SharedPreferences preferences) {
-        return preferences == null || preferences.getBoolean(KEY_IMMERSIVE_ENABLED, true);
+        if (preferences == null) {
+            notePrefsUnavailable("immersive_enabled");
+            synchronized (FilterPreferences.class) {
+                return lastImmersiveEnabled != null && lastImmersiveEnabled;
+            }
+        }
+        try {
+            boolean value = preferences.getBoolean(KEY_IMMERSIVE_ENABLED, true);
+            synchronized (FilterPreferences.class) {
+                lastImmersiveEnabled = value;
+            }
+            notePrefsAvailable();
+            return value;
+        } catch (RuntimeException error) {
+            notePrefsUnavailable("immersive_enabled: " + error);
+            synchronized (FilterPreferences.class) {
+                return lastImmersiveEnabled != null && lastImmersiveEnabled;
+            }
+        }
+    }
+
+    public static boolean readAutoNextOnComplete(SharedPreferences preferences) {
+        return readAutoAdvance(
+                preferences,
+                KEY_AUTO_NEXT_ON_COMPLETE,
+                DEFAULT_AUTO_NEXT_ON_COMPLETE,
+                true
+        );
+    }
+
+    public static boolean readAutoSkipOnError(SharedPreferences preferences) {
+        return readAutoAdvance(
+                preferences,
+                KEY_AUTO_SKIP_ON_ERROR,
+                DEFAULT_AUTO_SKIP_ON_ERROR,
+                false
+        );
+    }
+
+    private static boolean readAutoAdvance(
+            SharedPreferences preferences,
+            String key,
+            boolean defaultValue,
+            boolean isComplete
+    ) {
+        if (preferences == null) {
+            notePrefsUnavailable(key);
+            synchronized (FilterPreferences.class) {
+                Boolean last = isComplete ? lastAutoNextOnComplete : lastAutoSkipOnError;
+                return last != null && last;
+            }
+        }
+        try {
+            boolean value = preferences.getBoolean(key, defaultValue);
+            synchronized (FilterPreferences.class) {
+                if (isComplete) {
+                    lastAutoNextOnComplete = value;
+                } else {
+                    lastAutoSkipOnError = value;
+                }
+            }
+            notePrefsAvailable();
+            return value;
+        } catch (RuntimeException error) {
+            notePrefsUnavailable(key + ": " + error);
+            synchronized (FilterPreferences.class) {
+                Boolean last = isComplete ? lastAutoNextOnComplete : lastAutoSkipOnError;
+                return last != null && last;
+            }
+        }
     }
 
     public static Values defaults() {
@@ -116,16 +273,36 @@ public final class FilterPreferences {
         );
     }
 
+    /** 配置读不到且无上次已知值时的过滤值：全关，绝不替用户划走内容。 */
+    public static Values failClosed() {
+        return new Values(false, false, false, "");
+    }
+
     public static Values read(SharedPreferences preferences) {
         if (preferences == null) {
-            return defaults();
+            notePrefsUnavailable("content_filter");
+            synchronized (FilterPreferences.class) {
+                return lastValues != null ? lastValues : failClosed();
+            }
         }
-        return new Values(
-                preferences.getBoolean(KEY_SKIP_ADS, DEFAULT_SKIP_ADS),
-                preferences.getBoolean(KEY_SKIP_IMAGES, DEFAULT_SKIP_IMAGES),
-                preferences.getBoolean(KEY_SKIP_LIVES, DEFAULT_SKIP_LIVES),
-                preferences.getString(KEY_VIDEO_KEYWORDS, "")
-        );
+        try {
+            Values values = new Values(
+                    preferences.getBoolean(KEY_SKIP_ADS, DEFAULT_SKIP_ADS),
+                    preferences.getBoolean(KEY_SKIP_IMAGES, DEFAULT_SKIP_IMAGES),
+                    preferences.getBoolean(KEY_SKIP_LIVES, DEFAULT_SKIP_LIVES),
+                    preferences.getString(KEY_VIDEO_KEYWORDS, "")
+            );
+            synchronized (FilterPreferences.class) {
+                lastValues = values;
+            }
+            notePrefsAvailable();
+            return values;
+        } catch (RuntimeException error) {
+            notePrefsUnavailable("content_filter: " + error);
+            synchronized (FilterPreferences.class) {
+                return lastValues != null ? lastValues : failClosed();
+            }
+        }
     }
 
     public static boolean readShowDanmaku(SharedPreferences preferences) {
