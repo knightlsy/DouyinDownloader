@@ -1,7 +1,7 @@
 package com.knightlsy.douyin
 
-import com.knightlsy.douyin.ui.components.AppToast
 import com.knightlsy.douyin.ui.components.AppToastHost
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
 
 import android.Manifest
 import android.content.Intent
@@ -24,10 +24,10 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -61,6 +61,12 @@ class MainActivity : ComponentActivity() {
      * Theme 收到新 key 后重新比对壁纸 ID，变了才真正重算。
      */
     private val wallpaperTick = mutableIntStateOf(0)
+
+    /**
+     * 通知权限的应用内说明 sheet 是否显示。第一次下载时先弹说明、
+     * 用户点确认才拉系统权限框，不再 toast 与系统框同弹。
+     */
+    private val showNotificationRationale = mutableStateOf(false)
 
     // 权限 launcher 必须在 STARTED 之前注册，所以放字段初始化；
     // 第一次下载时（已 RESUMED）再 registerForActivityResult 会抛异常。
@@ -173,6 +179,31 @@ class MainActivity : ComponentActivity() {
                         // 顶部胶囊 toast 宿主（样机 .toast）：Theme 内读
                         // LocalBgColors，压在页面与更新页之上、不挡触摸。
                         AppToastHost()
+
+                        // 通知权限说明（第一次下载时）：先说清用途，
+                        // 点「开启通知」才拉系统框；点暂不/划掉都算问过，
+                        // 不再反复弹（拒绝后保持静默，下载不受影响）。
+                        if (showNotificationRationale.value) {
+                            BgConfirmSheet(
+                                title = "开启通知提醒",
+                                message = "下载进度和完成提醒会通过通知告诉你，" +
+                                    "切到后台也能看到。不开启也能正常下载，" +
+                                    "只是没有通知栏提醒。",
+                                confirmText = "开启通知",
+                                cancelText = "暂不开启",
+                                onConfirm = {
+                                    showNotificationRationale.value = false
+                                    markNotificationAsked()
+                                    notificationPermissionLauncher.launch(
+                                        Manifest.permission.POST_NOTIFICATIONS
+                                    )
+                                },
+                                onDismiss = {
+                                    showNotificationRationale.value = false
+                                    markNotificationAsked()
+                                },
+                            )
+                        }
                     }
 
                     // 旧主题快照覆盖层：圆内挖空，让下面的新主题透出来。
@@ -212,8 +243,10 @@ class MainActivity : ComponentActivity() {
     /**
      * 第一次下载时申请通知权限（只申请一次）。
      *
-     * 用途先说清再弹系统框：下载进度和完成提醒走通知。拒绝后不再反复弹，
-     * 下载本身不受影响（任务卡仍有进度），只是没有通知栏提醒。
+     * 先弹应用内说明 sheet，用户点确认才拉系统权限框（此前 toast 与
+     * 系统框同弹，说明一闪就被系统框盖住）。说明里点暂不、划掉或在
+     * 系统框拒绝，都记为已问过、不再反复弹；下载本身不受影响
+     * （任务卡仍有进度），只是没有通知栏提醒。
      */
     fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -223,9 +256,12 @@ class MainActivity : ComponentActivity() {
         ) return
         val settings = com.knightlsy.douyin.data.DownloadSettings(this)
         if (settings.notificationAsked()) return
-        settings.setNotificationAsked()
-        AppToast.show("下载进度和完成提醒需要通知权限")
-        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        showNotificationRationale.value = true
+    }
+
+    /** 记为已问过通知权限（说明确认/暂不都算），之后不再弹。 */
+    private fun markNotificationAsked() {
+        com.knightlsy.douyin.data.DownloadSettings(this).setNotificationAsked()
     }
 
     /**

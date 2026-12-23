@@ -49,8 +49,9 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
 /**
  * 图集解析结果卡：液态玻璃卡 + 三列选图网格。
  *
- * - 勾选状态由调用方持有（受控）：卡片勾选与选图浮层共用同一份，
- *   点「下载 N 张」进浮层看到的还是这 N 张，不会被重置成全选。
+ * - 勾选状态由调用方持有（受控）：卡片勾选与选图浮层共用同一份。
+ *   主按钮直接下载已选（[onDownloadSelected]），「选图」次级入口进浮层
+ *   看到的还是这 N 张，不会被重置成全选。
  * - 默认只展示前 2 行，展开走 [BgDisclosure] 平滑撑开，
  *   下载按钮不被长网格顶出屏幕。
  * - 实况图带「实况」标记；点图看大图，点右上勾选才增减选择。
@@ -70,8 +71,16 @@ fun CollectionPreviewCard(
      */
     onRequestPick: () -> Unit,
     modifier: Modifier = Modifier,
+    /**
+     * 直接下载当前勾选（调用方持有勾选状态、已有 startDownloadSelected
+     * 接线）。不传时主按钮退回开选图浮层，文案改「选图下载」不冒充直下。
+     */
+    onDownloadSelected: (() -> Unit)? = null,
+    /** 已下载过时主按钮文案改「再下载一份」。 */
+    alreadyDownloaded: Boolean = false,
 ) {
     val c = LocalBgColors.current
+    val downloadSelected = onDownloadSelected
     val total = collection.imageUrls.size
     var expanded by rememberSaveable(collection.id) { mutableStateOf(false) }
     val liveCount = collection.animatedUrls.count { it != null }
@@ -201,18 +210,64 @@ fun CollectionPreviewCard(
 
         Spacer(Modifier.height(12.dp))
 
-        BgPrimaryButton(
-            text = if (selected.isEmpty()) "选择图片" else "下载 ${selected.size} 张图片",
-            onClick = {
-                android.util.Log.i(
-                    "ImagePicker",
-                    "点开选图：${collection.imageUrls.size} 张",
+        if (selected.isNotEmpty() && downloadSelected != null) {
+            // 主按钮真下载已选；选图降为次级入口（浮层仍可改勾选）
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BgPrimaryButton(
+                    text = if (alreadyDownloaded) {
+                        "再下载一份 · ${selected.size} 张"
+                    } else {
+                        "下载 ${selected.size} 张图片"
+                    },
+                    onClick = downloadSelected,
+                    modifier = Modifier.weight(1f),
+                    height = 50.dp,
                 )
-                onRequestPick()
-            },
-            modifier = Modifier.fillMaxWidth(),
-            height = 50.dp,
-        )
+                Box(
+                    Modifier
+                        .heightIn(min = 50.dp)
+                        .clip(CircleShape)
+                        .border(1.dp, c.hair, CircleShape)
+                        .pressable(
+                            onClick = {
+                                android.util.Log.i(
+                                    "ImagePicker",
+                                    "点开选图：${collection.imageUrls.size} 张",
+                                )
+                                onRequestPick()
+                            },
+                            pressedScale = 0.96f,
+                        )
+                        .padding(horizontal = 18.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "选图",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = c.ink2,
+                        maxLines = 1,
+                    )
+                }
+            }
+        } else {
+            BgPrimaryButton(
+                text = when {
+                    selected.isEmpty() -> "选择图片"
+                    alreadyDownloaded -> "选图下载 · 再下载一份"
+                    else -> "选图下载 ${selected.size} 张"
+                },
+                onClick = {
+                    android.util.Log.i(
+                        "ImagePicker",
+                        "点开选图：${collection.imageUrls.size} 张",
+                    )
+                    onRequestPick()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                height = 50.dp,
+            )
+        }
     }
 }
 
@@ -326,7 +381,7 @@ private fun GridCell(
         BgCheckBox(
             checked = selected,
             overlay = true,
-            touchSize = 40.dp,
+            touchSize = 44.dp,
             onToggle = onToggle,
             modifier = Modifier.align(Alignment.TopEnd),
         )

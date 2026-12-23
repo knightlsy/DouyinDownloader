@@ -45,7 +45,8 @@ import com.knightlsy.douyin.ui.theme.LocalBgColors
 
 /**
  * 视频解析结果卡（样机 .result）：液态玻璃卡，封面缩略图可点播放，
- * 标题/作者/元信息在右，整宽下载主按钮，下行预览/封面/MP3 胶囊。
+ * 标题/作者/元信息在右，整宽下载主按钮，下行封面/MP3 胶囊。
+ * 预览只留封面点击 + 播放图标，不再设「预览播放」文字钮（重复入口）。
  *
  * 画质不再在单条结果里选档 —— 全局「保存画质」（首页统计条）决定
  * 候选序列，这里只在元信息里标当前档位与探测到的大小。
@@ -63,8 +64,13 @@ fun VideoPreviewCard(
     onQualityChange: (Int) -> Unit = {},
     onDownloadAudio: () -> Unit = {},
     onDownloadCover: () -> Unit = {},
+    /** 主按钮文案：已下载过时调用方传「再下载一份」。 */
+    downloadLabel: String = "下载视频",
+    /** 点元信息里的画质文字打开保存画质 sheet；不传则画质只是展示。 */
+    onQualityClick: (() -> Unit)? = null,
 ) {
     val c = LocalBgColors.current
+    val qualityClick = onQualityClick
     val quality = qualityOptions.getOrNull(selectedQuality)
     val qualityLabel = quality?.first
         ?: if (video.width > 0 && video.height > 0) {
@@ -152,19 +158,48 @@ fun VideoPreviewCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(5.dp))
-                Text(
-                    text = buildString {
-                        append("@${video.author.ifBlank { "未知作者" }}")
-                        append(" · 视频 · 无水印")
-                        if (qualityLabel != null) append(" · $qualityLabel")
-                        quality?.second?.let { append(" · $it") }
-                    },
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    color = c.ink3,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // 画质文字可点打开保存画质 sheet（与统计条同一入口）；
+                // 其余元信息不可点，避免整行误触。画质段加粗一档示意可点。
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "@${video.author.ifBlank { "未知作者" }} · 视频 · 无水印",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = c.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (qualityLabel != null) {
+                        Text(
+                            text = buildString {
+                                append(" · $qualityLabel")
+                                quality?.second?.let { append(" · $it") }
+                                if (qualityClick != null) append(" ›")
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            fontWeight = if (qualityClick != null) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            color = if (qualityClick != null) c.ink2 else c.ink3,
+                            maxLines = 1,
+                            modifier = if (qualityClick != null) {
+                                Modifier
+                                    .clip(CircleShape)
+                                    .pressable(
+                                        pressedScale = 0.96f,
+                                        onClick = qualityClick,
+                                    )
+                                    .padding(horizontal = 4.dp, vertical = 10.dp)
+                            } else {
+                                Modifier
+                            },
+                        )
+                    }
+                }
                 if (video.diggCount > 0 || video.commentCount > 0) {
                     Spacer(Modifier.height(3.dp))
                     Text(
@@ -195,7 +230,7 @@ fun VideoPreviewCard(
         Spacer(Modifier.height(13.dp))
 
         BgPrimaryButton(
-            text = "下载视频",
+            text = downloadLabel,
             onClick = onDownload,
             modifier = Modifier.fillMaxWidth(),
             height = 50.dp,
@@ -204,7 +239,6 @@ fun VideoPreviewCard(
         Spacer(Modifier.height(8.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MiniAction("预览播放", Modifier.weight(1f), onPlay)
             MiniAction("下载封面", Modifier.weight(1f), onDownloadCover)
             MiniAction("下载 MP3", Modifier.weight(1f), onDownloadAudio)
         }
@@ -216,7 +250,7 @@ private fun MiniAction(text: String, modifier: Modifier, onClick: () -> Unit) {
     val c = LocalBgColors.current
     Box(
         modifier
-            .heightIn(min = 42.dp)
+            .heightIn(min = 44.dp)
             .clip(CircleShape)
             .border(1.dp, c.hair, CircleShape)
             .pressable(pressedScale = 0.96f, onClick = onClick)

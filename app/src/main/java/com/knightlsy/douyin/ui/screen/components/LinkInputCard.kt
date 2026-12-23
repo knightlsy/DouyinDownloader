@@ -37,6 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -73,7 +75,7 @@ import kotlinx.coroutines.delay
  * - 清除按钮有内容才平滑出现（expandHorizontally + fade），
  *   不占位、不让文本区宽度突变跳行。
  * - 解析中输入禁用（结果绑定发起时链接快照），粘贴让位给取消，
- *   超过 8 秒按钮带秒数，证明还在跑不是死了。
+ *   超过 3 秒按钮带秒数，证明还在跑不是死了。
  */
 @Composable
 fun LinkInputCard(
@@ -84,6 +86,8 @@ fun LinkInputCard(
     onParse: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 错误条「重新粘贴」聚焦输入框用；不传则不绑定。 */
+    focusRequester: FocusRequester? = null,
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
@@ -169,6 +173,13 @@ fun LinkInputCard(
                     cursorBrush = SolidColor(c.ink),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(
+                            if (focusRequester != null) {
+                                Modifier.focusRequester(focusRequester)
+                            } else {
+                                Modifier
+                            },
+                        )
                         .semantics { contentDescription = "抖音分享链接输入框" },
                 )
             }
@@ -222,11 +233,11 @@ fun LinkInputCard(
                         enabled = !isLoading,
                         pressedScale = 0.94f,
                     )
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "粘贴",
+                    text = "粘贴并解析",
                     fontFamily = FontFamily.SansSerif,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
@@ -255,18 +266,18 @@ fun LinkInputCard(
                     },
                 )
                 BgPrimaryButton(
-                    text = "解析下载",
+                    text = "解析",
                     onClick = { submit() },
                     modifier = Modifier.weight(1f),
                     enabled = false,
                     height = 52.dp,
                     loading = true,
-                    loadingText = if (elapsedSec >= 8) "解析中 ${elapsedSec}s" else "解析中",
+                    loadingText = if (elapsedSec >= 3) "解析中 ${elapsedSec}s" else "解析中",
                 )
             }
         } else {
             BgPrimaryButton(
-                text = "解析下载",
+                text = "解析",
                 onClick = { submit() },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = url.isNotBlank(),

@@ -5,6 +5,7 @@ import com.knightlsy.douyin.ui.components.BgSheetButton
 import com.knightlsy.douyin.ui.components.BgConfirmSheet
 import com.knightlsy.douyin.ui.components.BgBottomSheet
 
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
@@ -78,16 +79,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.knightlsy.douyin.BuildConfig
 import com.knightlsy.douyin.data.BackupTransfer
-import com.knightlsy.douyin.data.DailyUpdateGate
 import com.knightlsy.douyin.data.DownloadSettings
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.MobilePolicy
 import com.knightlsy.douyin.data.NamingTemplate
 import com.knightlsy.douyin.data.SaveQuality
 import com.knightlsy.douyin.data.ThemeMode
-import com.knightlsy.douyin.data.UpdateChecker
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.BgSegmented
 import com.knightlsy.douyin.ui.components.bgGlassSurface
@@ -119,7 +117,7 @@ import kotlinx.coroutines.withContext
  * - 下载组「保存画质」= 应用内下载档位，与首页同值：
  *   DownloadSettings.saveQuality()，键 download_settings/save_quality，
  *   值 auto / max / 1080 / 720 / 480，默认 max。
- * - 模块组「指定画质」= 抖音内播放+下载：远程偏好
+ * - 模块组「抖音内画质」= 抖音内播放+下载：远程偏好
  *   content_filter / [FilterPreferences.KEY_VIDEO_QUALITY]，
  *   值 auto / max / 1080 / 720 / 540。
  */
@@ -130,7 +128,6 @@ fun SettingsScreen(
     themeMode: ThemeMode,
     onCycleTheme: () -> Unit,
     onNavigateToLogs: () -> Unit,
-    onNavigateToAbout: () -> Unit,
     onNavigateToSpark: () -> Unit = {},
     wallpaperMood: Boolean = false,
     onWallpaperMoodChange: (Boolean) -> Unit = {},
@@ -193,10 +190,6 @@ fun SettingsScreen(
     var downloadMoreOpen by remember { mutableStateOf(false) }
     var playbackOpen by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
-
-    var checkingUpdate by remember { mutableStateOf(false) }
-    var updateStatus by remember { mutableStateOf<String?>(null) }
-    var updateAvailable by remember { mutableStateOf(false) }
 
     fun refreshCacheSize() {
         scope.launch(Dispatchers.IO) {
@@ -296,6 +289,11 @@ fun SettingsScreen(
         lifecycleOwner?.lifecycle?.addObserver(observer)
         onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
+    // 通知状态回前台刷新（去系统设置改完回来即更新）
+    val notificationsEnabled = remember(resumeTick) {
+        context.getSystemService(NotificationManager::class.java)
+            ?.areNotificationsEnabled() == true
+    }
 
     /* 远程偏好写入统一 commit + 失败回滚 + Toast。 */
     fun commitRemotePref(
@@ -374,6 +372,8 @@ fun SettingsScreen(
 
     var pendingExportKind by remember { mutableStateOf("history") }
     var pendingImportKind by remember { mutableStateOf("history") }
+    // 导入设置先确认再覆盖：选完文件先存 uri，确认 sheet 点了才真正导入
+    var pendingImportSettingsUri by remember { mutableStateOf<Uri?>(null) }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -399,11 +399,8 @@ fun SettingsScreen(
             }
         }
     }
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val kind = pendingImportKind
+
+    fun doImport(uri: Uri, kind: String) {
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
                 val json = context.contentResolver.openInputStream(uri)?.use { input ->
@@ -437,6 +434,17 @@ fun SettingsScreen(
                     },
                 )
             }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (pendingImportKind == "settings") {
+            pendingImportSettingsUri = uri
+        } else {
+            doImport(uri, pendingImportKind)
         }
     }
 
@@ -496,9 +504,9 @@ fun SettingsScreen(
             RowDivider()
             // 无后端开关：下载始终落相册目录，这里只如实显示状态，不做假开关
             NavRow(
-                title = "保存到相册",
+                title = "相册名",
                 value = albumName,
-                description = "始终保存",
+                description = "始终保存到相册",
                 onClick = {
                     albumDraft = albumName
                     albumDialogOpen = true
@@ -517,7 +525,7 @@ fun SettingsScreen(
             RowDivider()
             ExpandHeaderRow(
                 title = "更多下载设置",
-                description = "并发、网络、命名、相册名",
+                description = "并发、网络、命名",
                 expanded = downloadMoreOpen,
                 onToggle = { downloadMoreOpen = !downloadMoreOpen },
             )
@@ -570,16 +578,6 @@ fun SettingsScreen(
                             NamingTemplate.AUTHOR_ID -> "作者+ID"
                         },
                         onClick = { namingDialogOpen = true },
-                    )
-                }
-                StaggerItem(3, downloadMoreOpen) {
-                    NavRow(
-                        title = "相册名",
-                        value = albumName,
-                        onClick = {
-                            albumDraft = albumName
-                            albumDialogOpen = true
-                        },
                     )
                 }
             }
@@ -694,6 +692,13 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            Text(
+                "多数开关即时生效；精简组件、入口增减需重启抖音",
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+            )
             ExpandGroup(visible = !bridgeConnected || !moduleEnabled) {
                 Text(
                     if (!bridgeConnected) {
@@ -733,7 +738,7 @@ fun SettingsScreen(
                         RowDivider()
                         NavRow(
                             title = "续火花",
-                            value = if (sparkEnabled) "已开启" else "未开启",
+                            value = "",
                             description = null,
                             onClick = onNavigateToSpark,
                         )
@@ -763,34 +768,45 @@ fun SettingsScreen(
                         )
                         ExpandGroup(visible = playbackOpen) {
                             StaggerItem(0, playbackOpen) {
-                                SegmentedRow(
-                                    title = "模式",
-                                    options = listOf("关", "精简组件", "沉浸式"),
-                                    selectedIndex = when {
-                                        immersiveEnabled -> 2
-                                        hideFluxComponents -> 1
-                                        else -> 0
-                                    },
-                                    enabled = moduleEditable,
-                                    onSelect = { index ->
-                                        val prevImmersive = immersiveEnabled
-                                        val prevHide = hideFluxComponents
-                                        immersiveEnabled = index == 2
-                                        hideFluxComponents = index == 1
-                                        writeModulePrefs(
-                                            listOf(
-                                                FilterPreferences.KEY_IMMERSIVE_ENABLED to
-                                                    immersiveEnabled,
-                                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS to
-                                                    hideFluxComponents,
-                                            ),
-                                            onRollback = {
-                                                immersiveEnabled = prevImmersive
-                                                hideFluxComponents = prevHide
-                                            },
+                                Column {
+                                    SegmentedRow(
+                                        title = "模式",
+                                        options = listOf("关", "精简组件", "沉浸式"),
+                                        selectedIndex = when {
+                                            immersiveEnabled -> 2
+                                            hideFluxComponents -> 1
+                                            else -> 0
+                                        },
+                                        enabled = moduleEditable,
+                                        onSelect = { index ->
+                                            val prevImmersive = immersiveEnabled
+                                            val prevHide = hideFluxComponents
+                                            immersiveEnabled = index == 2
+                                            hideFluxComponents = index == 1
+                                            writeModulePrefs(
+                                                listOf(
+                                                    FilterPreferences.KEY_IMMERSIVE_ENABLED to
+                                                        immersiveEnabled,
+                                                    FilterPreferences.KEY_HIDE_FLUX_COMPONENTS to
+                                                        hideFluxComponents,
+                                                ),
+                                                onRollback = {
+                                                    immersiveEnabled = prevImmersive
+                                                    hideFluxComponents = prevHide
+                                                },
+                                            )
+                                        },
+                                    )
+                                    if (hideFluxComponents) {
+                                        Text(
+                                            "隐藏点赞、标题、音乐封面 · 需重启抖音",
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(bottom = 12.dp),
                                         )
-                                    },
-                                )
+                                    }
+                                    }
                             }
                             StaggerItem(1, playbackOpen) {
                                 SwitchRow(
@@ -806,33 +822,6 @@ fun SettingsScreen(
                                             FilterPreferences.KEY_SHOW_DANMAKU,
                                             enabled,
                                             onRollback = { showDanmaku = previous },
-                                        )
-                                    },
-                                )
-                            }
-                            StaggerItem(2, playbackOpen) {
-                                SwitchRow(
-                                    title = "精简组件",
-                                    description = "隐藏点赞、标题、音乐封面 · 需重启抖音",
-                                    nested = true,
-                                    checked = hideFluxComponents,
-                                    enabled = moduleEditable,
-                                    onChange = { enabled ->
-                                        val prevImmersive = immersiveEnabled
-                                        val prevHide = hideFluxComponents
-                                        hideFluxComponents = enabled
-                                        if (enabled) immersiveEnabled = false
-                                        writeModulePrefs(
-                                            listOf(
-                                                FilterPreferences.KEY_IMMERSIVE_ENABLED to
-                                                    immersiveEnabled,
-                                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS to
-                                                    hideFluxComponents,
-                                            ),
-                                            onRollback = {
-                                                immersiveEnabled = prevImmersive
-                                                hideFluxComponents = prevHide
-                                            },
                                         )
                                     },
                                 )
@@ -1135,7 +1124,7 @@ fun SettingsScreen(
                     Column {
                         RowDivider()
                         NavRow(
-                            title = "指定画质",
+                            title = "抖音内画质",
                             value = qualityLabel(videoQuality),
                             description = "播放 + 抖音内下载",
                             enabled = moduleEditable,
@@ -1255,71 +1244,35 @@ fun SettingsScreen(
             RowDivider()
             NavRow(
                 title = "权限管理",
-                value = "",
-                description = "相册、通知",
+                value = if (notificationsEnabled) "通知已开" else "通知未开",
+                description = "通知",
                 onClick = {
                     runCatching {
                         context.startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:${context.packageName}"),
-                            )
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
                         )
                     }.onFailure {
                         AppToast.show("打不开系统设置")
                     }
                 },
             )
-            RowDivider()
-            NavRow(
-                title = "检查更新",
-                value = when {
-                    checkingUpdate -> "检查中…"
-                    updateAvailable -> "有新版本"
-                    else -> "v${BuildConfig.VERSION_NAME}"
-                },
-                description = updateStatus,
-                onClick = {
-                    if (updateAvailable) {
-                        onNavigateToAbout()
-                    } else if (!checkingUpdate) {
-                        checkingUpdate = true
-                        updateStatus = null
-                        scope.launch {
-                            val result = runCatching {
-                                UpdateChecker(context)
-                                    .checkForUpdate(BuildConfig.VERSION_NAME)
-                            }.getOrNull()
-                            checkingUpdate = false
-                            when {
-                                result == null || result.checkFailed -> {
-                                    updateAvailable = false
-                                    updateStatus = "检查失败，点按重试"
-                                }
-                                result.hasUpdate -> {
-                                    // 有更新即全屏强制提示，不可跳过
-                                    updateAvailable = true
-                                    updateStatus = "v${result.version}"
-                                    DailyUpdateGate.publish(result.copy(manual = true))
-                                }
-                                else -> {
-                                    updateAvailable = false
-                                    updateStatus = "已是最新版本"
-                                }
-                            }
-                        }
-                    }
-                },
-            )
-            RowDivider()
-            NavRow(
-                title = "关于抖音下载器",
-                value = "v${BuildConfig.VERSION_NAME}",
-                onClick = onNavigateToAbout,
-            )
         }
 
         // ── 弹窗 ──
+        pendingImportSettingsUri?.let { uri ->
+            BgConfirmSheet(
+                title = "导入设置",
+                message = "将覆盖当前下载、外观与模块设置，建议先导出当前设置。",
+                confirmText = "导入",
+                onConfirm = {
+                    pendingImportSettingsUri = null
+                    doImport(uri, "settings")
+                },
+                onDismiss = { pendingImportSettingsUri = null },
+            )
+        }
+
         if (clearBackdropDialogOpen) {
             BgConfirmSheet(
                 title = "清除自定义背景",
@@ -1471,7 +1424,7 @@ fun SettingsScreen(
 
         if (qualityDialogOpen) {
             BgBottomSheet(
-                title = "指定画质",
+                title = "抖音内画质",
                 onDismiss = { qualityDialogOpen = false },
             ) {
                 Text(

@@ -1,5 +1,6 @@
 package com.knightlsy.douyin.navigation
 
+import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -51,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -64,6 +66,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.pressable
@@ -148,6 +151,19 @@ fun AppNavigation(mainViewModel: MainViewModel) {
 
     BackHandler(enabled = currentScreen != "main") {
         currentScreen = parentOf(currentScreen, sparkFrom)
+    }
+
+    // 首页有活跃下载任务时返回键只退后台，不退出应用（任务继续跑；
+    // 无活跃任务时不拦截，走系统默认退出）。活跃判定同 MainScreen。
+    val downloadTasks by mainViewModel.downloadTasks.collectAsState()
+    val hasActiveDownload = downloadTasks.any {
+        it.status == DownloadStatus.PENDING ||
+            it.status == DownloadStatus.DOWNLOADING ||
+            it.status == DownloadStatus.CANCELLING
+    }
+    val context = LocalContext.current
+    BackHandler(enabled = currentScreen == "main" && hasActiveDownload) {
+        (context as? Activity)?.moveTaskToBack(true)
     }
 
     // 历史页「重新解析」：url 经 LaunchedEffect 触发，避免 composition 期副作用
@@ -246,7 +262,6 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                                 onCycleTheme = { mainViewModel.toggleDarkMode() },
                                 onSelectTheme = { mode -> mainViewModel.setThemeMode(mode) },
                                 onNavigateToLogs = { currentScreen = "logs" },
-                                onNavigateToAbout = { currentScreen = "about" },
                                 onNavigateToSpark = {
                                     sparkFrom = "settings"
                                     currentScreen = "spark"
@@ -271,9 +286,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                                 },
                                 onGoParse = { currentScreen = "main" },
                             )
-                            "about" -> AboutScreen(
-                                onOpenLogs = { currentScreen = "logs" },
-                            )
+                            "about" -> AboutScreen()
                             "spark" -> SparkScreen()
                         }
                     }

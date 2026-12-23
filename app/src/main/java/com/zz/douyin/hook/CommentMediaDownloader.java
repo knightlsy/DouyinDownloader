@@ -117,7 +117,11 @@ final class CommentMediaDownloader {
                     success = false;
                     result = "failed";
                     title = "下载失败";
-                    message = "评论媒体保存失败：" + describe(error);
+                    // 与作品下载同一口径的人话（原始异常只进日志，见上 Log.e）
+                    String human = VideoDownloader.describe(error);
+                    message = human.startsWith("下载失败")
+                            ? "评论媒体保存失败，可重试"
+                            : "评论媒体保存失败：" + human;
                 }
             } finally {
                 task.unbindCurrentThread();
@@ -191,7 +195,7 @@ final class CommentMediaDownloader {
                     }
                     // 连 OOM 一起接：转码是全内存操作，大图会撑出 Error 而非 Exception，
                     // 漏接会导致整批图片被判死而不是换下一个候选（同 VideoDownloader 的教训）
-                    lastError = describe(error);
+                    lastError = VideoDownloader.describe(error);
                     Log.w(DouyinModule.TAG, "comment image candidate failed: " + url, error);
                 } finally {
                     if (temp != null && !temp.delete()) {
@@ -247,7 +251,7 @@ final class CommentMediaDownloader {
                 if (task.isCancelled()) {
                     throw new IOException("下载已取消");
                 }
-                lastError = describe(error);
+                lastError = VideoDownloader.describe(error);
                 Log.w(DouyinModule.TAG, "comment audio candidate failed: " + url, error);
             } finally {
                 if (source != null && !source.delete()) {
@@ -261,14 +265,4 @@ final class CommentMediaDownloader {
         throw new IOException(lastError == null ? "语音评论下载失败" : lastError);
     }
 
-    private static String describe(Throwable error) {
-        if (error == null) {
-            return "未知错误";
-        }
-        String message = error.getMessage();
-        if (message == null || message.isBlank()) {
-            return error.getClass().getSimpleName();
-        }
-        return message;
-    }
 }

@@ -66,10 +66,16 @@ final class SharePanelInjector {
      * 地址刷新同样走占屏作品，aid 一致性由 VideoDownloader.freshPlayUrls 把关。
      */
     static void startDownloadBound(String expectedAid) {
+        Activity activity = null;
         try {
-            Activity activity = ImmersiveUi.currentActivity();
+            activity = ImmersiveUi.currentActivity();
             if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
                 HostMenuInjector.log("分享面板下载：拿不到当前页面，下载已取消");
+                return;
+            }
+            // 总开关关闭时补提示（同长按/评论入口的 masterSwitchBlocks）：
+            // 此前一路走到 chooseDownload 静默 return，点了毫无反应
+            if (CommentHook.masterSwitchBlocks(activity)) {
                 return;
             }
             final View decor = activity.getWindow().getDecorView();
@@ -88,6 +94,7 @@ final class SharePanelInjector {
                     VideoDownloader.ENTRY_SHARE_PANEL);
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板下载入口失败：" + error);
+            toast(activity, "下载入口出错，请重试");
         }
     }
 
@@ -126,6 +133,7 @@ final class SharePanelInjector {
             return true;
         } catch (Throwable error) {
             HostMenuInjector.log("长按面板下载入口失败：" + error);
+            toast(context, "下载入口出错，请重试");
             return false;
         }
     }

@@ -98,6 +98,7 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="com.knightlsy.douyin.action.CANCEL_DOWNLOAD" />
+                <action android:name="com.knightlsy.douyin.action.OPEN_DOWNLOADED_FILE" />
             </intent-filter>
         </receiver>
         <receiver

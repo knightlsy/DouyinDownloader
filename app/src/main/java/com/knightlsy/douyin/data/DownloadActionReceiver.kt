@@ -1,30 +1,80 @@
 package com.knightlsy.douyin.data
 
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import com.knightlsy.douyin.MainActivity
 
 /**
- * 下载通知「取消」Action 的接收器（审查 27）。
+ * 下载通知的接收器（审查 27 + 完成通知点开文件）。
  *
  * 通知的 PendingIntent 只能发广播/启动 Activity，够不到 ViewModel；
- * 这里用一个进程内 handler 转交：MainViewModel 初始化时注册
+ * 取消动作经进程内 handler 转交：MainViewModel 初始化时注册
  * [cancelHandler]，接收器把 taskId 交给它。进程被杀后 handler 为空，
  * 点取消无操作（任务本就不在了），不崩。
+ *
+ * 打开文件走广播中转而不是 PendingIntent 直达 ACTION_VIEW：
+ * 设备上没有能打开该类型的应用时，直达会静默失败（点了没反应），
+ * 中转可以在这里捕获 ActivityNotFoundException，回退打开本应用。
  * exported=false（manifest 声明），外部应用发不进来。
  */
 class DownloadActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_CANCEL = "com.knightlsy.douyin.action.CANCEL_DOWNLOAD"
+        const val ACTION_OPEN_FILE = "com.knightlsy.douyin.action.OPEN_DOWNLOADED_FILE"
         const val EXTRA_TASK_ID = "task_id"
+        const val EXTRA_FILE_URI = "file_uri"
+        const val EXTRA_MIME_TYPE = "mime_type"
 
         @Volatile
         var cancelHandler: ((String) -> Unit)? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != ACTION_CANCEL) return
-        val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
-        cancelHandler?.invoke(taskId)
+        when (intent.action) {
+            ACTION_CANCEL -> {
+                val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
+                cancelHandler?.invoke(taskId)
+            }
+            ACTION_OPEN_FILE -> openFile(context, intent)
+        }
+    }
+
+    /** 视频进系统播放器、图片进相册/看图、音频进播放器；无可用应用回退本应用。 */
+    private fun openFile(context: Context, intent: Intent) {
+        val uri = intent.getStringExtra(EXTRA_FILE_URI)?.let { Uri.parse(it) }
+        val mime = intent.getStringExtra(EXTRA_MIME_TYPE)
+        if (uri == null || mime == null) {
+            openApp(context)
+            return
+        }
+        val view = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+            )
+        }
+        try {
+            context.startActivity(view)
+        } catch (_: ActivityNotFoundException) {
+            openApp(context)
+        } catch (_: SecurityException) {
+            openApp(context)
+        }
+    }
+
+    private fun openApp(context: Context) {
+        runCatching {
+            context.startActivity(
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+            )
+        }
     }
 }

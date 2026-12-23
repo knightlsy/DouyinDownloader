@@ -1118,8 +1118,9 @@ final class ImmersiveUi {
      * 首次使用引导：第一次确认用户暂停时，提示下载入口在哪。
      *
      * <p>只弹一次且跨进程持久化（标记文件 + 远程偏好键双读），没有开关。
-     * 文案同时给出两个入口：长按菜单「下载」与分享面板「无水印下载」
-     * （此前只提长按，分享入口用户无从知道）。
+     * 文案同时给出两个入口，长按与分享面板都叫「无水印下载」
+     * （此前只提长按，分享入口用户无从知道；入口名与面板实际
+     * 标题保持一致，不写简化的「下载」）。
      */
     private static void maybeShowPauseHint(Activity activity) {
         if (pauseHintShown || activity == null) {
@@ -1131,7 +1132,7 @@ final class ImmersiveUi {
         }
         persistPauseHintShown(activity);
         postHintToast(activity,
-                "抖音下载器：长按作品点「下载」，或分享面板点「无水印下载」");
+                "抖音下载器：长按作品点「无水印下载」，或分享面板点「无水印下载」");
     }
 
     /** 已展示过？远程偏好键（App 侧可写）或宿主私有目录标记文件任一命中即算。 */

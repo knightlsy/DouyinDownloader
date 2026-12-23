@@ -6,6 +6,7 @@ import com.knightlsy.douyin.ui.components.BgConfirmSheet
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -127,7 +128,7 @@ import java.util.Locale
  * 历史（新 UI 样机）：大标题 + 总数、液态玻璃搜索胶囊、类型 chips + 选择、
  * 细线分隔条目、详情底部面板、清空历史。
  *
- * 单击条目开详情面板（复制链接 / 重新保存 / 删除，文件还在时可查看内容）；
+ * 单击条目开详情面板（复制链接 / 重新解析下载 / 删除，文件还在时可查看内容）；
  * 长按或点「选择」进多选，选择圈与操作条平滑出现。
  * 本地文件已不存在的条目行内标红字状态，详情里走重新解析。
  */
@@ -228,6 +229,10 @@ fun HistoryScreen(
 
     LaunchedEffect(Unit) { viewModel.loadHistory() }
 
+    // 多选时返回键先退多选，不直接离开历史页（本 handler 在导航层
+    // BackHandler 之后注册，dispatcher 后注册先响应）
+    BackHandler(enabled = isSelectMode) { viewModel.exitSelectMode() }
+
     /* 搜索 + 类型过滤下推数据层（分页后 UI 只有已加载页，本地过滤会漏）。
        输入框本地文本 rememberSaveable，敲字防抖 300ms 才查。 */
     var searchQuery by rememberSaveable { mutableStateOf(vmQuery) }
@@ -295,6 +300,24 @@ fun HistoryScreen(
                             fontSize = 12.sp,
                             color = scheme.onSurfaceVariant,
                         )
+                        // compact 时底部清空条让位，入口收进标题行右侧，不丢功能
+                        if (hasAny && !isSelectMode) {
+                            Spacer(Modifier.weight(1f))
+                            Box(
+                                Modifier
+                                    .heightIn(min = 44.dp)
+                                    .pressable(onClick = { showClearDialog = true })
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "清空历史",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = c.danger,
+                                )
+                            }
+                        }
                     }
                 } else {
                     Text(
@@ -360,12 +383,12 @@ fun HistoryScreen(
                         )
                     }
                     // 清除键有内容才出现；槽位常驻，文本区宽度不突缩
-                    Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                         if (searchQuery.isNotEmpty()) {
-                            // 可点区扩满 36dp 槽位，视觉圆仍 26dp 不变
+                            // 可点区扩满 44dp 槽位（触控下限），视觉圆仍 26dp 不变
                             Box(
                                 Modifier
-                                    .size(36.dp)
+                                    .size(44.dp)
                                     .clip(CircleShape)
                                     .pressable(
                                         onClick = { searchQuery = "" },
@@ -465,10 +488,6 @@ fun HistoryScreen(
                                 contentColor = c.paper,
                                 enabled = selectedIds.isNotEmpty(),
                             ) { showDeleteDialog = true }
-                            HistoryPillButton(
-                                text = "取消",
-                                modifier = Modifier.weight(1f),
-                            ) { viewModel.exitSelectMode() }
                         }
                         // 过滤生效时点明全选范围只是子集
                         if (vmQuery.isNotBlank() || vmTypeFilter != null) {
@@ -1208,7 +1227,7 @@ private fun HistoryCoverFallback(typeLabel: String) {
 }
 
 /**
- * 详情底部面板：条目摘要 + 复制链接 / 重新保存（文件不存在时「重新解析」）/ 删除。
+ * 详情底部面板：条目摘要 + 复制链接 / 重新解析下载 / 删除。
  * 删除先切到面板内确认态（含同时删除本地文件勾选，默认不勾）。
  * 文件还在时另有「查看内容」入口（旧版单击直达查看器，保留能力）。
  */
@@ -1306,9 +1325,10 @@ private fun HistoryDetailSheet(
                                 else -> ""
                             },
                         fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
                         color = scheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        // 元信息允许换行：「文件已不存在」被省略号截掉
+                        // 等于没提示，宁可多占一行
                     )
                 }
             }
@@ -1331,7 +1351,7 @@ private fun HistoryDetailSheet(
                     onClick = onCopyLink,
                 )
                 HistoryPillButton(
-                    text = if (fileMissing || recordOnly) "重新解析" else "重新保存",
+                    text = "重新解析下载",
                     modifier = Modifier.weight(1f),
                     enabled = hasUrl,
                     onClick = onResave,

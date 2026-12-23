@@ -334,7 +334,7 @@ fun VideoPlayerDialog(
                 )
             }
 
-            // 播放错误覆盖层：说明 + 重试/关闭，不留黑屏猜
+            // 播放错误覆盖层：说明 + 重试（关闭走左上图标），不留黑屏猜
             playerError?.let { message ->
                 Column(
                     Modifier
@@ -354,33 +354,21 @@ fun VideoPlayerDialog(
                         fontSize = 13.sp,
                         color = Color.White.copy(alpha = 0.9f),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(
-                            Modifier
-                                .heightIn(min = 44.dp)
-                                .pressable(onClick = {
-                                    playerError = null
-                                    exoPlayer.prepare()
-                                    exoPlayer.playWhenReady = true
-                                })
-                                .clip(RoundedCornerShape(50))
-                                .background(Color.White)
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text("重试", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.Black)
-                        }
-                        Box(
-                            Modifier
-                                .heightIn(min = 44.dp)
-                                .pressable(onClick = onDismiss)
-                                .clip(RoundedCornerShape(50))
-                                .background(Color.White.copy(alpha = 0.16f))
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text("关闭", fontSize = 13.sp, color = Color.White)
-                        }
+                    // 只留重试：关闭走左上关闭图标，不再设「关闭」文字钮（重复入口）
+                    Box(
+                        Modifier
+                            .heightIn(min = 44.dp)
+                            .pressable(onClick = {
+                                playerError = null
+                                exoPlayer.prepare()
+                                exoPlayer.playWhenReady = true
+                            })
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("重试", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.Black)
                     }
                 }
             }

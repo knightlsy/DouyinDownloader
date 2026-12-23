@@ -70,6 +70,11 @@ fun ImageViewerDialog(
     onDismiss: () -> Unit,
     /** 下载当前张（远程图集用；本地历史文件已在本地，不传则不显示按钮）。 */
     onDownloadCurrent: ((String) -> Unit)? = null,
+    /**
+     * 下载键文案。远程图集是直接下当前张（「下载当前张」）；
+     * 最近保存是整条重新解析，调用方传「重新解析下载」，同名不同义要分开。
+     */
+    downloadLabel: String = "下载当前张",
 ) {
     if (urls.isEmpty()) return
 
@@ -265,7 +270,7 @@ fun ImageViewerDialog(
                 )
             }
 
-            // 下载当前张（仅远程图集传入回调时显示）
+            // 下载键（仅传入回调时显示；文案由调用方按语义传）
             if (onDownloadCurrent != null) {
                 Box(
                     Modifier
@@ -277,7 +282,7 @@ fun ImageViewerDialog(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                 ) {
                     Text(
-                        text = "下载当前张",
+                        text = downloadLabel,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.Black,

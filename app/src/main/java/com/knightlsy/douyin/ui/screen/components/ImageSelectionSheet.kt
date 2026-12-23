@@ -541,14 +541,14 @@ private fun SelectionCell(
         BgCheckBox(
             checked = isSelected,
             overlay = true,
-            // 40dp（布局审查 L16）：格子小的时候 44dp 热区占近半宽易误触；
-            // 视觉框仍 17dp。外层 size 与内部 touchSize 必须一致，否则外层钳住热区。
-            touchSize = 40.dp,
+            // 44dp 触控目标（视觉框仍 17dp）。外层 size 与内部 touchSize
+            // 必须一致，否则外层钳住热区。
+            touchSize = 44.dp,
             onToggle = onToggle,
             modifier = Modifier
                 .padding(4.dp)
                 .align(Alignment.TopEnd)
-                .size(40.dp),
+                .size(44.dp),
         )
     }
 }

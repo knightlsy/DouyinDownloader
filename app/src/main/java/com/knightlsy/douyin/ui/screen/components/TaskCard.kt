@@ -70,6 +70,7 @@ fun TaskCard(
     val isPartial = task.status == DownloadStatus.COMPLETED &&
         !task.errorMessage.isNullOrBlank()
     var showDeleteDialog by remember(task.id) { mutableStateOf(false) }
+    var showCancelDialog by remember(task.id) { mutableStateOf(false) }
 
     val statusText = when {
         isPartial -> "部分完成"
@@ -231,18 +232,28 @@ fun TaskCard(
         }
 
         // 操作行：胶囊按钮，主行动（继续/重试/打开）黑底，其余描边，删除红字
+        // 取消先确认（与暂停拉开层级：暂停直达、取消要过确认，
+        // 误点取消代价是整条重下）；删除/清空已完成确认保持不变。
+        val askCancel: () -> Unit = { showCancelDialog = true }
         val actions: List<@Composable () -> Unit> = when {
             task.status == DownloadStatus.DOWNLOADING -> listOf(
                 { PillAction("暂停", primary = true, onClick = onPause) },
-                { PillAction("取消", onClick = onCancel) },
+                { PillAction("取消", onClick = askCancel) },
             )
             task.status == DownloadStatus.PENDING -> listOf(
-                { PillAction("取消", onClick = onCancel) },
+                { PillAction("取消", onClick = askCancel) },
             )
             task.status == DownloadStatus.CANCELLING -> emptyList()
             task.status == DownloadStatus.PAUSED -> listOf(
                 { PillAction("继续", primary = true, onClick = onRetry) },
-                { PillAction("取消", onClick = onCancel) },
+                { PillAction("取消", onClick = askCancel) },
+            )
+            // 部分完成：已下好的先能打开，再重试补齐（原来只有重试/删除，
+            // 已保存的那几张找不到入口）
+            isPartial && task.downloadedFiles.isNotEmpty() -> listOf(
+                { PillAction("打开", primary = true) { openTaskFile(context, task, share = false) } },
+                { PillAction("重试", onClick = onRetry) },
+                { PillAction("删除", danger = true) { showDeleteDialog = true } },
             )
             task.status == DownloadStatus.FAILED ||
                 task.status == DownloadStatus.CANCELLED || isPartial -> listOf(
@@ -267,6 +278,21 @@ fun TaskCard(
                 }
             }
         }
+    }
+
+    if (showCancelDialog) {
+        BgConfirmSheet(
+            title = "取消下载",
+            message = "取消后需重新下载。",
+            confirmText = "取消下载",
+            cancelText = "继续下载",
+            danger = true,
+            onConfirm = {
+                showCancelDialog = false
+                onCancel()
+            },
+            onDismiss = { showCancelDialog = false },
+        )
     }
 
     if (showDeleteDialog) {
@@ -295,7 +321,7 @@ private fun PillAction(
     Box(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 40.dp)
+            .heightIn(min = 44.dp)
             .clip(CircleShape)
             .then(
                 if (primary) Modifier.background(c.accent)
@@ -343,13 +369,22 @@ private fun CoverFallbackLabel(type: ContentType) {
  * 不编造原因 —— 只在能确定的情形下给建议，其余情况让原文说话。
  */
 private fun humanizeError(raw: String?): String {
-    if (raw == null) return "下载失败"
+    if (raw.isNullOrBlank()) return "下载失败"
+    // 已是中文处置文案（仅 WiFi/权限/空间等上游写好的人话）直接透传，
+    // 不再被吞成「下载失败，可重试一次」——处置办法就在原文里。
+    if (raw.any { it in '\u4e00'..'\u9fff' }) return raw
+    val m = raw.lowercase()
     return when {
         // 403/404 也可能是限流/地址过期，文案留余地；图集也走这里，说「作品」
         "403" in raw -> "下载地址可能已失效（HTTP 403），可重试一次；仍失败可能是作品已删除、设为私密或访问受限"
         "404" in raw -> "内容可能不存在（HTTP 404），也可能是地址已失效，可重试一次"
-        "timeout" in raw.lowercase() || "timed out" in raw.lowercase() -> "请求超时，检查网络后重试"
-        "space" in raw.lowercase() || "ENOSPC" in raw -> "存储空间不足，清理后重试"
+        "timeout" in m || "timed out" in m -> "请求超时，检查网络后重试"
+        "space" in m || "enospc" in m -> "存储空间不足，清理后重试"
+        "permission" in m || "eacces" in m ->
+            "没有存储权限，文件无法保存到相册。请在系统设置里允许「存储」权限后重试"
+        "unable to resolve host" in m || "unknownhost" in m || "network" in m ||
+            "connect" in m || "socket" in m ->
+            "网络连接失败，检查 WiFi 或流量后重试"
         else -> "下载失败，可重试一次"
     }
 }

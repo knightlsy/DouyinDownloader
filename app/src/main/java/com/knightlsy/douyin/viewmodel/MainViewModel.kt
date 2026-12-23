@@ -234,6 +234,11 @@ class MainViewModel @JvmOverloads constructor(
      */
     @Volatile private var parseGeneration = 0
 
+    /** 批量解析任务句柄 + 代次：解析卡「取消」要能真取消批量，
+     *  旧批量收尾不许把新解析的 isLoading 打回去（同 parseGeneration）。 */
+    private var batchJob: Job? = null
+    @Volatile private var batchGeneration = 0
+
     private companion object {
         /** 解析超时：超过这个时间基本可判定网络或链接有问题，不该让用户干等。 */
         const val PARSE_TIMEOUT_MS = 25_000L
@@ -610,9 +615,13 @@ class MainViewModel @JvmOverloads constructor(
             if (url == dismissedClipboardUrl) return
             // 刚下载完清空的那条不要回填
             if (state.inputUrl.isEmpty() && url == consumedUrl) return
-            val replaceable = state.inputUrl.isEmpty() ||
-                (!userEditedInput && state.inputUrl == autoFilledInput) ||
-                state.inputUrl.trim() == state.parsedUrl
+            // 已有解析预览时新链接一律走候选条：自动替换会清掉用户
+            // 正在看的预览（还没决定下不下），必须由用户点「使用」。
+            val replaceable = state.contentInfo == null && (
+                state.inputUrl.isEmpty() ||
+                    (!userEditedInput && state.inputUrl == autoFilledInput) ||
+                    state.inputUrl.trim() == state.parsedUrl
+                )
             if (replaceable) {
                 autoFilledInput = url
                 userEditedInput = false
@@ -685,8 +694,17 @@ class MainViewModel @JvmOverloads constructor(
                 }
             }
             MainErrorKind.PASTE_NO_LINK -> pasteFromClipboard()
-            MainErrorKind.INVALID_LINK,
+            // 「重新粘贴」：清掉错链接 + 关错误条，界面同时聚焦输入框；
+            // 记住这条错链接，自动识别不要把剪贴板里同一条又填回来
+            //（手动点「粘贴并解析」不受影响）。
+            MainErrorKind.INVALID_LINK -> {
+                dismissedClipboardUrl =
+                    error.retryUrl?.takeIf { it.isNotBlank() } ?: dismissedClipboardUrl
+                autoFilledInput = null
+                _uiState.update { it.copy(inputUrl = "", error = null) }
+            }
             MainErrorKind.SHARE_NO_LINK,
+            // PERMISSION 的「去设置」在界面层跳系统设置，不走这里
             MainErrorKind.PERMISSION -> clearError()
         }
     }
@@ -944,10 +962,21 @@ class MainViewModel @JvmOverloads constructor(
     /** 多链接确认：全部逐条解析入队下载（审查 22），单条失败不影响其余。 */
     fun confirmBatchDownload() {
         pendingShareAutoDownload = false
+        if (batchJob?.isActive == true) return
         val urls = _uiState.value.multiLinkPrompt ?: return
-        _uiState.update { it.copy(multiLinkPrompt = null, inputUrl = "", error = null) }
+        // 批量期间置解析中状态 + 进度文案：原来确认后界面毫无反馈，
+        // 逐条解析要几十秒，用户以为点了没反应。
+        _uiState.update {
+            it.copy(
+                multiLinkPrompt = null, inputUrl = "", error = null,
+                isLoading = true,
+                batchProgress = "批量解析中，已加入 0/${urls.size}",
+            )
+        }
         consumedUrl = urls.firstOrNull()
-        viewModelScope.launch {
+        val generation = ++batchGeneration
+        batchJob = viewModelScope.launch {
+          try {
             var queued = 0
             var failed = 0
             for (url in urls) {
@@ -986,17 +1015,36 @@ class MainViewModel @JvmOverloads constructor(
                 } catch (e: Exception) {
                     failed++
                     LogStore.w("parse", "批量解析异常: ${url.take(60)} ${e.message?.take(60)}")
+                } finally {
+                    if (generation == batchGeneration) {
+                        _uiState.update {
+                            it.copy(
+                                batchProgress = "批量解析中，已加入 $queued/${urls.size}" +
+                                    if (failed > 0) "，$failed 条失败" else "",
+                            )
+                        }
+                    }
                 }
             }
-            _uiState.update {
-                it.copy(
-                    successMessage = when {
-                        failed == 0 -> "已加入下载队列 $queued 条"
-                        queued == 0 -> "批量解析全部失败（$failed 条），检查链接后重试"
-                        else -> "已加入下载队列 $queued 条，$failed 条解析失败"
-                    }
-                )
+            if (generation == batchGeneration) {
+                _uiState.update {
+                    it.copy(
+                        successMessage = when {
+                            failed == 0 -> "已加入下载队列 $queued 条"
+                            queued == 0 -> "批量解析全部失败（$failed 条），检查链接后重试"
+                            else -> "已加入下载队列 $queued 条，$failed 条解析失败"
+                        },
+                        successMessageLong = false,
+                    )
+                }
             }
+          } finally {
+            // 只有当前代次许复位：取消后用户立刻新解析，旧批量收尾
+            // 不能把新解析的 isLoading 打回去
+            if (generation == batchGeneration) {
+                _uiState.update { it.copy(isLoading = false, batchProgress = null) }
+            }
+          }
         }
     }
 
@@ -1076,13 +1124,18 @@ class MainViewModel @JvmOverloads constructor(
         // 分享即下载标记随取消清掉（审查 S2）：不清的话下一次手动
         // 解析成功会被误触发自动下载，用户没点下载就开始下。
         pendingShareAutoDownload = false
-        val wasActive = parseJob?.isActive == true
+        val wasActive = parseJob?.isActive == true || batchJob?.isActive == true
         // 代次递增：被取消的 job 后到时不许再写 UI 状态
         parseGeneration++
         parseJob?.cancel()
         parseJob = null
+        // 批量解析期间解析卡的「取消」同样要真取消批量
+        batchGeneration++
+        batchJob?.cancel()
+        batchJob = null
         _uiState.value = _uiState.value.copy(
             isLoading = false,
+            batchProgress = null,
             // 只有真的打断了任务才提示，空点一下不弹 toast 烦人
             successMessage = if (wasActive) "已取消解析" else null,
         )
@@ -1235,7 +1288,13 @@ class MainViewModel @JvmOverloads constructor(
                     return
                 }
                 MobilePolicy.WARN ->
-                    _uiState.update { it.copy(successMessage = "当前是移动网络，正在使用流量下载") }
+                    // 流量警告用 long 时长：短 toast 一闪而过用户没看清就开始走流量了
+                    _uiState.update {
+                        it.copy(
+                            successMessage = "当前是移动网络，正在使用流量下载",
+                            successMessageLong = true,
+                        )
+                    }
                 MobilePolicy.ALLOW -> Unit
             }
         }
@@ -1402,6 +1461,22 @@ class MainViewModel @JvmOverloads constructor(
                             else "$partialNote；$note"
                         }
                         updateTaskStatus(taskId, DownloadStatus.COMPLETED, progress = 1f, error = partialNote)
+                        // App 内完成提示（通知之外）：用户正盯着任务列表时
+                        // 也能确认已落相册；图集带张数，部分完成明示。
+                        _uiState.update {
+                            it.copy(
+                                successMessage = when {
+                                    kind == DownloadKind.AUDIO -> "音频已保存"
+                                    contentInfo is ContentInfo.ImageCollection &&
+                                        result.filePaths.size > 1 ->
+                                        "已保存到相册（${result.filePaths.size} 张）" +
+                                            if (partialNote != null) "，部分文件失败" else ""
+                                    partialNote != null -> "已保存到相册，部分文件失败"
+                                    else -> "已保存到相册"
+                                },
+                                successMessageLong = false,
+                            )
+                        }
                     } else {
                         updateTaskStatus(taskId, DownloadStatus.FAILED, error = result.error)
                         updateStats { it.copy(totalDownloads = it.totalDownloads + 1, failedDownloads = it.failedDownloads + 1) }
@@ -1612,7 +1687,9 @@ class MainViewModel @JvmOverloads constructor(
         updateTask(taskId) { it.copy(downloadedFiles = it.downloadedFiles + filePath, completedFiles = it.completedFiles + 1) }
     }
 
-    fun clearSuccessMessage() { _uiState.value = _uiState.value.copy(successMessage = null) }
+    fun clearSuccessMessage() {
+        _uiState.value = _uiState.value.copy(successMessage = null, successMessageLong = false)
+    }
     fun clearError() { _uiState.value = _uiState.value.copy(error = null) }
 
     override fun onCleared() {
@@ -1641,7 +1718,11 @@ data class MainUiState(
     /** 已下载过且文件还在的首个文件（审查 26），非空时预览区提示。 */
     val alreadyDownloadedFile: String? = null,
     val error: MainError? = null,
-    val successMessage: String? = null
+    val successMessage: String? = null,
+    /** successMessage 是否用 long 时长 toast（移动网络警告等要看清的）。 */
+    val successMessageLong: Boolean = false,
+    /** 批量解析进度文案（如「批量解析中，已加入 2/5」），非空时解析卡下常驻显示。 */
+    val batchProgress: String? = null
 )
 
 /** 上次中断的下载（恢复入口用）：标题 + 原链接，原链接可能为空（老记录）。 */

@@ -4,7 +4,6 @@ import com.knightlsy.douyin.ui.components.AppToast
 
 import android.content.Intent
 import android.net.Uri
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -21,7 +20,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,6 +36,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -119,17 +118,14 @@ private data class AboutPanel(
  * 关于页。
  *
  * 居中大图标 + 应用名 + 版本 + 检查更新；更新日志逐版本一行；
- * 功能特性 / 技术架构 / 开源协议点开是内容面板；日志 / GitHub / 意见反馈。
+ * 功能特性 / 技术架构 / 开源协议点开是内容面板；GitHub / 意见反馈。
  *
  * 检查更新：有更新直接进全屏更新页（经 DailyUpdateGate 交给
  * ForceUpdateFlow，全屏强制形态不可跳过）；无更新 toast「已是最新版本」；
  * 检查失败单独报失败，不伪装成已是最新。
- *
- * [onOpenLogs] 由导航层接管日志页时传入；不传则页内打开日志页，
- * 入口不依赖导航接线也能用。
  */
 @Composable
-fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
+fun AboutScreen() {
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -137,7 +133,6 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
     var isChecking by remember { mutableStateOf(false) }
     var changelog by remember { mutableStateOf<List<ChangelogEntry>>(emptyList()) }
     var panel by remember { mutableStateOf<AboutPanel?>(null) }
-    var showLogs by remember { mutableStateOf(false) }
 
     fun openUrl(url: String, fallback: String) {
         try {
@@ -292,7 +287,7 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                     listOf(
                         ChangelogEntry(
                             version = BuildConfig.VERSION_NAME,
-                            summary = "本版更新内容",
+                            summary = "暂无更新内容",
                             body = "",
                         )
                     )
@@ -302,6 +297,7 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                     AboutRow(
                         title = "v${entry.version}",
                         subtitle = entry.summary,
+                        enabled = entry.body.isNotBlank(),
                         onClick = {
                             panel = AboutPanel(
                                 title = "v${entry.version}",
@@ -354,55 +350,12 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
                     )
                 }
                 BgHair()
-                AboutRow("日志", null) {
-                    if (onOpenLogs != null) onOpenLogs() else showLogs = true
-                }
-                BgHair()
                 AboutRow("GitHub", "knightlsy/DouyinDownloader") {
                     openUrl(GITHUB_URL, "无法打开浏览器，请手动访问 github.com/knightlsy/DouyinDownloader")
                 }
                 BgHair()
                 AboutRow("意见反馈", null) {
                     openUrl(FEEDBACK_URL, "无法打开浏览器，请到 GitHub 提交反馈")
-                }
-            }
-        }
-
-        // 页内日志页（导航未接管时）
-        if (showLogs) {
-            BackHandler { showLogs = false }
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .background(cs.background)
-                    .safeDrawingPadding(),
-            ) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "‹ 关于",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = cs.onBackground,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .pressable(onClick = { showLogs = false })
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "日志",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = cs.onBackground,
-                    )
-                }
-                Box(Modifier.weight(1f)) {
-                    LogScreen()
                 }
             }
         }
@@ -428,6 +381,7 @@ private fun SectionLabel(text: String) {
 private fun AboutRow(
     title: String,
     subtitle: String?,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -435,8 +389,9 @@ private fun AboutRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
+            .alpha(if (enabled) 1f else 0.5f)
             .clip(RoundedCornerShape(16.dp))
-            .pressable(onClick = onClick)
+            .pressable(onClick = onClick, enabled = enabled)
             .padding(horizontal = 10.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -458,11 +413,13 @@ private fun AboutRow(
                 )
             }
         }
-        Text(
-            text = "›",
-            fontSize = 18.sp,
-            color = cs.onSurfaceVariant,
-        )
+        if (enabled) {
+            Text(
+                text = "›",
+                fontSize = 18.sp,
+                color = cs.onSurfaceVariant,
+            )
+        }
     }
 }
 

@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -68,6 +69,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.ui.components.BgGlassCard
 import com.knightlsy.douyin.ui.components.BgHair
@@ -111,6 +115,7 @@ fun LogScreen(
     var entries by remember { mutableStateOf(LogStore.entries()) }
     var lineCount by remember { mutableIntStateOf(LogStore.lineCount()) }
     var showClearDialog by remember { mutableStateOf(false) }
+    var showDisableDialog by remember { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var levelFilterName by rememberSaveable { mutableStateOf(LogLevelFilter.ALL.name) }
     val levelFilter = LogLevelFilter.values().firstOrNull { it.name == levelFilterName }
@@ -126,6 +131,21 @@ fun LogScreen(
     }
 
     LaunchedEffect(Unit) { refresh() }
+
+    // 回前台刷新（同 SparkScreen/HistoryScreen 先例）：在抖音里触发的
+    // 模块日志切回来要能直接看到，不用退出重进
+    val lifecycleOwner = remember(context) {
+        generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<LifecycleOwner>()
+            .firstOrNull()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refresh()
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
 
     fun copyText(text: String, toast: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -251,12 +271,12 @@ fun LogScreen(
                                 .semantics { contentDescription = "搜索日志" },
                         )
                     }
-                    Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                         if (query.isNotEmpty()) {
-                            // 可点区扩满 36dp 槽位，视觉圆仍 26dp
+                            // 可点区扩满 44dp 槽位（触控下限），视觉圆仍 26dp
                             Box(
                                 Modifier
-                                    .size(36.dp)
+                                    .size(44.dp)
                                     .clip(CircleShape)
                                     .pressable(
                                         onClick = { query = "" },
@@ -310,10 +330,12 @@ fun LogScreen(
                             subtitle = "关闭后清空已有，警告和错误仍记录",
                             checked = enabled,
                             onToggle = {
-                                LogStore.setEnabled(!enabled)
-                                refresh()
-                                if (!enabled) {
-                                    AppToast.show("已有日志已清空")
+                                if (enabled) {
+                                    // 关 = 清空已有，先确认（同清空确认 sheet）
+                                    showDisableDialog = true
+                                } else {
+                                    LogStore.setEnabled(true)
+                                    refresh()
                                 }
                             },
                         )
@@ -409,6 +431,24 @@ fun LogScreen(
                 }
             }
         }
+    }
+
+    /* ── 关闭记录确认（关会清空已有，先说清再关）── */
+    if (showDisableDialog) {
+        BgConfirmSheet(
+            title = "关闭记录日志",
+            message = "关闭后会清空已有的 $lineCount 条日志，清空后不可恢复。" +
+                "警告和错误仍会记录。",
+            confirmText = "关闭并清空",
+            danger = true,
+            onConfirm = {
+                LogStore.setEnabled(false)
+                refresh()
+                showDisableDialog = false
+                AppToast.show("已有日志已清空")
+            },
+            onDismiss = { showDisableDialog = false },
+        )
     }
 
     /* ── 清空确认（带条数与不可恢复）── */

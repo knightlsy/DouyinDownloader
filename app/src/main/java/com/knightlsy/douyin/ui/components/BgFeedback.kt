@@ -299,7 +299,9 @@ fun BgSheetButton(
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
             color = when {
-                danger -> Color.White
+                // danger 深色档 #FF7A6B 压白字对比不足：paper 随主题
+                // 浅色近白/深色近黑，两档都保对比（同 HistoryScreen 做法）
+                danger -> c.paper
                 primary -> c.accentInk
                 else -> c.ink
             },

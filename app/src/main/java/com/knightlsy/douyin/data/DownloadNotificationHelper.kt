@@ -102,31 +102,32 @@ class DownloadNotificationHelper(private val context: Context) {
         firstFile: String? = null, mimeType: String? = null,
     ) {
         lastUpdateTime.remove(taskId)
+        // 点通知本体直接打开文件（视频进播放器、图片进相册）：
+        // 经 DownloadActionReceiver 中转，无可用应用时回退本应用，
+        // 不会出现点了没反应。图集打开第一张，文案带数量。
+        // 拿不到文件 URI 时才回退点开 App。
+        val uri = firstFile?.let { fileUri(it) }
+        val openPending = if (uri != null && mimeType != null) {
+            openFilePendingIntent(taskId, uri, mimeType)
+        } else {
+            contentIntent
+        }
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
             .setContentTitle("下载完成")
-            .setContentText("$title ($count 个文件)")
+            .setContentText(
+                if (count > 1) "$title · $count 个文件，点按打开"
+                else "$title，点按打开"
+            )
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setContentIntent(contentIntent)
+            .setContentIntent(openPending)
             .apply {
-                // 完成通知带打开/分享（审查 27）：下完发给朋友不用去相册翻。
-                val uri = firstFile?.let { fileUri(it) }
+                // 完成通知带打开/分享：下完发给朋友不用去相册翻。
                 if (uri != null && mimeType != null) {
-                    val open = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, mimeType)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    addAction(
-                        0, "打开",
-                        PendingIntent.getActivity(
-                            context, taskId.hashCode() + 1,
-                            Intent.createChooser(open, "打开"),
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                        )
-                    )
+                    addAction(0, "打开", openPending)
                     val share = Intent(Intent.ACTION_SEND).apply {
                         type = mimeType
                         putExtra(Intent.EXTRA_STREAM, uri)
@@ -146,6 +147,21 @@ class DownloadNotificationHelper(private val context: Context) {
         mainHandler.post {
             notificationManager.notify(taskId.hashCode(), notification)
         }
+    }
+
+    /** 打开已下载文件：广播中转到接收器再 ACTION_VIEW，失败可回退。 */
+    private fun openFilePendingIntent(
+        taskId: String, uri: Uri, mimeType: String,
+    ): PendingIntent {
+        val intent = Intent(context, DownloadActionReceiver::class.java).apply {
+            action = DownloadActionReceiver.ACTION_OPEN_FILE
+            putExtra(DownloadActionReceiver.EXTRA_FILE_URI, uri.toString())
+            putExtra(DownloadActionReceiver.EXTRA_MIME_TYPE, mimeType)
+        }
+        return PendingIntent.getBroadcast(
+            context, taskId.hashCode() + 1, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     fun showError(taskId: String, error: String) {
