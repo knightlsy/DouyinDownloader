@@ -71,6 +71,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -387,7 +388,7 @@ private fun ChildBackRow(label: String, onBack: () -> Unit) {
  *   内容全高铺到 Dock 背后，最后一行靠各页滚动底部内边距滚出，
  *   不再有实色底带挡字。
  * - 指示器静止：圆角矩形（圆角 19dp，宽 cell-16dp、高 Dock-16dp），
- *   同 Dock 毛玻璃但深两档（浅灰蓝 alpha .27 / 深白 .26），
+ *   半透毛玻璃、深两档于 Dock 本体（浅灰蓝 alpha .42 / 深白 .27），透光晕，
  *   显现按钮感；完全静止，零动画开销。
  * - 按钮跟手：按住拖动指示器 1:1 跟手指移动，松手吸附最近格；
  *   点按平滑滑动过去，带轻微拉长流动感（前端圆角隆起、后端收细）。
@@ -477,7 +478,7 @@ private fun DockBar(
                     .bgHazeGlass(
                         haze = haze,
                         radius = 29.dp,
-                        blurRadius = 26.dp,
+                        blurRadius = 32.dp,
                         backgroundAlpha = if (dark) {
                             0.34f + 0.08f * activeV
                         } else {
@@ -538,9 +539,9 @@ private fun DockBar(
                     .clip(pillShape)
                     .background(
                         if (dark) {
-                            Color.White.copy(alpha = 0.42f)
+                            Color.White.copy(alpha = 0.27f)
                         } else {
-                            Color(0xFF697687).copy(alpha = 0.72f)
+                            Color(0xFF697687).copy(alpha = 0.42f)
                         },
                     )
                     .border(
@@ -716,7 +717,10 @@ private fun DockItem(
     ) {
         Text(
             text = label,
-            style = CjkTabLabel,
+            // 文字居中：行高收紧到字号（原 16sp 行高让字形在
+            // 58dp Dock 内视觉偏位），水平居中，Box 垂直居中。
+            style = CjkTabLabel.copy(lineHeight = 12.5.sp),
+            textAlign = TextAlign.Center,
             color = textColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
