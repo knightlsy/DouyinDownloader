@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.BuildConfig
 import com.knightlsy.douyin.data.BackupTransfer
+import com.knightlsy.douyin.data.DailyUpdateGate
 import com.knightlsy.douyin.data.DownloadSettings
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.MobilePolicy
@@ -1275,8 +1276,10 @@ fun SettingsScreen(
                                     updateStatus = "检查失败，点按重试"
                                 }
                                 result.hasUpdate -> {
+                                    // 有更新即全屏强制提示，不可跳过
                                     updateAvailable = true
-                                    updateStatus = "v${result.version} · 点按去更新"
+                                    updateStatus = "v${result.version}"
+                                    DailyUpdateGate.publish(result.copy(manual = true))
                                 }
                                 else -> {
                                     updateAvailable = false

@@ -180,33 +180,18 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     /**
-     * 启动自动检查更新（每天第一次冷启动查，解析时不查）。
+     * 启动自动检查更新：每次冷启动查一次，解析时不查。
      *
-     * 后台静默跑：查不到 / 超时 / 已是最新 / 已延后跳过都不打扰用户；
-     * 只有明确有新版本且未延后才 publish 给 ForceUpdateFlow 弹窗。
-     * 每日闸门见函数内注释。
+     * 后台静默跑：查不到 / 超时 / 已是最新都不打扰用户；
+     * 明确有新版本就 publish 给 ForceUpdateFlow 全屏强制提示，
+     * 不受历史稍后/跳过记录影响（不可跳过）。
      */
     private fun checkUpdateOnStartup() {
         viewModelScope.launch {
             try {
                 val app = getApplication<Application>()
-                // 确认已升级后才清失败计数/放行窗口（条目 17：安装前清是错的）
+                // 确认已升级后清掉旧的失败/延后/跳过记录（历史记录不再生效）
                 ForceUpdateGuard.reconcileInstalledVersion(app, BuildConfig.VERSION_NAME)
-                // 每日闸门（条目 17：以前 DailyUpdateGate 全仓无调用，每次冷启动
-                // 三线竞速）：今天查过就用缓存结果，不再发请求；但已知有未延后的
-                // 新版本时照常弹窗，闸门不能把更新提醒一起省掉。
-                if (!DailyUpdateGate.shouldCheckToday(app)) {
-                    val cached = DailyUpdateGate.cachedResult(app)
-                    if (cached != null && cached.hasUpdate &&
-                        !ForceUpdateGuard.isDeferred(app, cached.version)
-                    ) {
-                        LogStore.i("update", "今日已检查，仍有新版本 ${cached.version} 待更新")
-                        DailyUpdateGate.publish(cached)
-                    } else {
-                        LogStore.i("update", "今日已检查过更新，跳过")
-                    }
-                    return@launch
-                }
                 if (!DailyUpdateGate.tryAcquire()) return@launch
                 try {
                     LogStore.i("update", "启动更新检查开始")
@@ -215,14 +200,7 @@ class MainViewModel @JvmOverloads constructor(
                             UpdateChecker(app).checkForUpdate(BuildConfig.VERSION_NAME)
                         }
                     }.getOrNull()
-                    DailyUpdateGate.markChecked(app)
-                    if (check != null && !check.checkFailed) {
-                        DailyUpdateGate.cacheResult(app, check)
-                    }
                     when {
-                        check != null && check.hasUpdate &&
-                            ForceUpdateGuard.isDeferred(app, check.version) ->
-                            LogStore.i("update", "新版本 ${check.version} 已延后/跳过，不弹窗")
                         check != null && check.hasUpdate -> {
                             LogStore.i("update", "发现新版本 ${check.version}")
                             DailyUpdateGate.publish(check)

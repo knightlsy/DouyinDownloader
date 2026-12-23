@@ -99,7 +99,8 @@ private fun parseChangelog(notes: String, fallbackVersion: String): List<Changel
         return ChangelogEntry(version, summary, clean)
     }
     if (matches.isEmpty()) return listOf(entry(fallbackVersion, notes))
-    return matches.mapIndexed { i, match ->
+    // 只显示最近 3 个版本（含最新版），摘要与展开同源截取。
+    return matches.take(3).mapIndexed { i, match ->
         val from = match.range.last + 1
         val to = matches.getOrNull(i + 1)?.range?.first ?: notes.length
         entry(match.groupValues[1], notes.substring(from, to))
@@ -121,7 +122,7 @@ private data class AboutPanel(
  * 功能特性 / 技术架构 / 开源协议点开是内容面板；日志 / GitHub / 意见反馈。
  *
  * 检查更新：有更新直接进全屏更新页（经 DailyUpdateGate 交给
- * ForceUpdateFlow，manual=true 可选形态）；无更新 toast「已是最新版本」；
+ * ForceUpdateFlow，全屏强制形态不可跳过）；无更新 toast「已是最新版本」；
  * 检查失败单独报失败，不伪装成已是最新。
  *
  * [onOpenLogs] 由导航层接管日志页时传入；不传则页内打开日志页，
@@ -146,12 +147,12 @@ fun AboutScreen(onOpenLogs: (() -> Unit)? = null) {
         }
     }
 
-    // 进关于页静默拉一次更新日志（最近多版本），不弹更新页、不 toast。
+    // 进关于页静默拉一次更新日志（最近 3 个版本），不弹更新页、不 toast。
     LaunchedEffect(Unit) {
         try {
             val versions = UpdateChecker(context).fetchChangelog()
             if (versions.isNotEmpty()) {
-                changelog = versions.map { v ->
+                changelog = versions.take(3).map { v ->
                     parseChangelog(v.notes, v.version).firstOrNull()
                         ?: ChangelogEntry(v.version, "", v.notes)
                 }
