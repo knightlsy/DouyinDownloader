@@ -478,11 +478,11 @@ private fun DockBar(
                     .bgHazeGlass(
                         haze = haze,
                         radius = 29.dp,
-                        blurRadius = 20.dp,
+                        blurRadius = 26.dp,
                         backgroundAlpha = if (dark) {
-                            0.30f + 0.10f * activeV
+                            0.34f + 0.08f * activeV
                         } else {
-                            0.42f + 0.14f * activeV
+                            0.48f + 0.10f * activeV
                         },
                     )
                     .border(
@@ -497,6 +497,10 @@ private fun DockBar(
             )
 
             // ── 跟手指示器 ──
+            // 静止横杠根因（Liu 2026-12-23 截图）：指示器本身没画下划线，
+            // 是页面分隔线透过 alpha .30 的半透明指示器显成一条横杠；
+            // 指示器底色加深到 .54/.48（深色 .40/.32）、Dock 模糊 20→26dp
+            // 且底色略提，背景线条不再透进按钮，仍透光晕。
             val restW = tabWidthPx - with(density) { 16.dp.toPx() }
             val restH = dockHeightPx - with(density) { 16.dp.toPx() }
             // 按住只微放大（不超出 Dock），流动时轻微拉长变扁
@@ -532,7 +536,7 @@ private fun DockBar(
                     .height(with(density) { pillH.toDp() })
                     .graphicsLayer {
                         shadowElevation = with(density) {
-                            (4f + 8f * liftV).dp.toPx()
+                            (2f + 8f * liftV).dp.toPx()
                         }
                         shape = pillShape
                         clip = false
@@ -542,13 +546,13 @@ private fun DockBar(
                         Brush.verticalGradient(
                             colors = if (dark) {
                                 listOf(
-                                    Color.White.copy(alpha = 0.30f),
-                                    Color.White.copy(alpha = 0.22f),
+                                    Color.White.copy(alpha = 0.40f),
+                                    Color.White.copy(alpha = 0.32f),
                                 )
                             } else {
                                 listOf(
-                                    Color(0xFF697687).copy(alpha = 0.30f),
-                                    Color(0xFF697687).copy(alpha = 0.24f),
+                                    Color(0xFF697687).copy(alpha = 0.54f),
+                                    Color(0xFF697687).copy(alpha = 0.48f),
                                 )
                             },
                         ),
