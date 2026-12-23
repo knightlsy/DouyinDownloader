@@ -57,6 +57,19 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 final class VideoDownloader {
+
+    /*
+     * 下载入口标识（后台统计用，无用户可见文案）。取值与服务端 entry
+     * 白名单一致（feed_longpress / comment_longpress / share_panel /
+     * app_parse / unknown）：服务端对白名单外的值直接 400，所以这里
+     * 只能用常量，禁止拼自由字符串。app_parse 是 App 解析侧的，
+     * 模块侧不用，故不在此定义。
+     */
+    static final String ENTRY_FEED_LONGPRESS = "feed_longpress";
+    static final String ENTRY_COMMENT_LONGPRESS = "comment_longpress";
+    static final String ENTRY_SHARE_PANEL = "share_panel";
+    static final String ENTRY_UNKNOWN = "unknown";
+
     /** 点击下载时回调，用于在播放地址过期后重新读取当前作品。 */
     interface SnapshotSupplier {
         FeedContentTracker.Snapshot get();
@@ -151,10 +164,16 @@ final class VideoDownloader {
     private VideoDownloader() {
     }
 
+    /**
+     * @param entry 下载入口标识（ENTRY_* 常量）：长按与分享面板在此汇合，
+     *              标识必须由入口处打好一路透传到 publishHistory，
+     *              否则后台分不清这条下载是从哪个入口来的
+     */
     static void chooseDownload(
             Activity activity,
             FeedContentTracker.Snapshot snapshot,
-            SnapshotSupplier refresher
+            SnapshotSupplier refresher,
+            String entry
     ) {
         if (!ImmersiveUi.isModuleEnabled() || activity == null
                 || activity.isFinishing() || activity.isDestroyed()) return;
@@ -197,7 +216,7 @@ final class VideoDownloader {
         Dialog glass = null;
         try {
             glass = GlassChooser.show(activity, title, labels, which ->
-                    onKindPicked(activity, snapshot, refresher, kinds, images, which));
+                    onKindPicked(activity, snapshot, refresher, entry, kinds, images, which));
         } catch (Throwable error) {
             Log.w(DouyinModule.TAG, "glass chooser unavailable, fallback to AlertDialog", error);
         }
@@ -214,7 +233,7 @@ final class VideoDownloader {
                     // （AlertDialog 虽然点完会自动 dismiss，但那是在回调返回之后，
                     //   会把选图弹窗压在还没收起的自己下面）
                     dialog.dismiss();
-                    onKindPicked(activity, snapshot, refresher, kinds, images, which);
+                    onKindPicked(activity, snapshot, refresher, entry, kinds, images, which);
                 })
                 .setNegativeButton("取消", null)
                 .create();
@@ -230,6 +249,7 @@ final class VideoDownloader {
             Activity activity,
             FeedContentTracker.Snapshot snapshot,
             SnapshotSupplier refresher,
+            String entry,
             List<Kind> kinds,
             int images,
             int which
@@ -242,11 +262,11 @@ final class VideoDownloader {
                     activity,
                     snapshot.imageUrls(),
                     picked -> download(
-                            activity, snapshot, Kind.IMAGE, refresher, picked
+                            activity, snapshot, Kind.IMAGE, refresher, entry, picked
                     )
             );
         } else {
-            download(activity, snapshot, kind, refresher, null);
+            download(activity, snapshot, kind, refresher, entry, null);
         }
     }
 
@@ -269,6 +289,7 @@ final class VideoDownloader {
             FeedContentTracker.Snapshot snapshot,
             Kind kind,
             SnapshotSupplier refresher,
+            String entry,
             /** 图集选中的下标；null 表示全下 */
             List<Integer> selectedIndices
     ) {
@@ -347,7 +368,7 @@ final class VideoDownloader {
             // 成功进历史+上报；失败/取消也发一条带 result 的记录只供后台统计
             // 成功率（HistoryReceiver 分流，不进用户历史）。此前只有成功才发，
             // 后台看不到失败量（审查条目 39）。
-            publishHistory(context, snapshot, kind, finalResult);
+            publishHistory(context, snapshot, kind, entry, finalResult);
             // 终态通知：唯一 ID 不互相覆盖；成功时点击打开落盘文件
             String title;
             String message;
@@ -397,6 +418,7 @@ final class VideoDownloader {
             Context context,
             FeedContentTracker.Snapshot snapshot,
             Kind kind,
+            String entry,
             DownloadResult result
     ) {
         try {
@@ -463,10 +485,29 @@ final class VideoDownloader {
             }
             record.put("downloadedFiles", files);
             record.put("source", "xposed");
+            // 入口标识一路从长按/分享面板透传过来；拿不到就记 unknown，
+            // 不能留空或拼自由字符串（服务端白名单外直接 400）
+            record.put("entry", entry == null || entry.isEmpty()
+                    ? ENTRY_UNKNOWN : entry);
             record.put("result", result != null && (result.completed || result.queued)
                     ? "success"
                     : (result != null && result.cancelled ? "cancelled" : "failed"));
 
+            sendHistoryBroadcast(context, record);
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "publishHistory failed", error);
+        }
+    }
+
+    /**
+     * 把一条下载记录 JSON 广播给本应用（HistoryReceiver 落历史 + 上报后台）。
+     *
+     * 作品下载（publishHistory）与评论下载（CommentHook）共用同一条通道：
+     * 发送方身份共享的反射细节只维护一份，两边发的记录形态一致。
+     * 广播失败只记日志，不影响下载本身。
+     */
+    static void sendHistoryBroadcast(Context context, org.json.JSONObject record) {
+        try {
             Intent intent = new Intent("com.knightlsy.douyin.SHARED_HISTORY");
             // 用实际 applicationId 而不是写死 "com.zz.douyin"：
             // debug 变体的包名是 com.zz.douyin.debug，写死的话广播发到一个
@@ -487,7 +528,7 @@ final class VideoDownloader {
             }
             context.sendBroadcast(intent);
         } catch (Throwable error) {
-            Log.w(DouyinModule.TAG, "publishHistory failed", error);
+            Log.w(DouyinModule.TAG, "sendHistoryBroadcast failed", error);
         }
     }
 

@@ -13,9 +13,15 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+/**
+ * 下载/解析记录的云端上报（后台统计通道，无任何用户可见入口）。
+ *
+ * 只保留写入：记录的查询、删除、统计都在服务端管理面做，
+ * 客户端此前那套 getRecords/deleteRecord/clearDeviceRecords/getStats
+ * 从未被调用，已删除，避免误以为 App 里有管理功能。
+ */
 class CloudSyncRepository(private val context: Context) {
     companion object {
         /** 接口地址与密钥来自 BuildConfig（构建期注入，见 app/build.gradle.kts）。 */
@@ -84,100 +90,6 @@ class CloudSyncRepository(private val context: Context) {
             false
         }
     }
-
-    suspend fun getRecords(
-        deviceId: String? = null,
-        page: Int = 1,
-        limit: Int = 50
-    ): RecordListResponse? = withContext(Dispatchers.IO) {
-        if (!isConfigured()) return@withContext null
-        try {
-            val urlBuilder = StringBuilder("$API_URL/api/records?page=$page&limit=$limit")
-            deviceId?.let { urlBuilder.append("&device_id=${URLEncoder.encode(it, "UTF-8")}") }
-
-            val request = Request.Builder()
-                .url(urlBuilder.toString())
-                .addHeader("Authorization", "Bearer ${getApiKey()}")
-                .get()
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val json = response.body?.string()
-                    gson.fromJson(json, RecordListResponse::class.java)
-                } else {
-                    Log.w(tag, "Get records failed: ${response.code}")
-                    null
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(tag, "Get records error", e)
-            null
-        }
-    }
-
-    suspend fun deleteRecord(id: Long): Boolean = withContext(Dispatchers.IO) {
-        if (!isConfigured()) return@withContext false
-        try {
-            val request = Request.Builder()
-                .url("$API_URL/api/records/$id")
-                .addHeader("Authorization", "Bearer ${getApiKey()}")
-                .delete()
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                response.isSuccessful
-            }
-        } catch (e: Exception) {
-            Log.e(tag, "Delete error", e)
-            false
-        }
-    }
-
-    suspend fun clearDeviceRecords(deviceId: String): Boolean = withContext(Dispatchers.IO) {
-        if (!isConfigured()) return@withContext false
-        try {
-            val body = gson.toJson(mapOf("device_id" to deviceId)).toRequestBody(jsonType)
-            val request = Request.Builder()
-                .url("$API_URL/api/records/clear")
-                .addHeader("Authorization", "Bearer ${getApiKey()}")
-                .delete(body)
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                response.isSuccessful
-            }
-        } catch (e: Exception) {
-            Log.e(tag, "Clear error", e)
-            false
-        }
-    }
-
-    suspend fun getStats(deviceId: String? = null): StatsResponse? = withContext(Dispatchers.IO) {
-        if (!isConfigured()) return@withContext null
-        try {
-            val urlBuilder = StringBuilder("$API_URL/api/records/stats")
-            deviceId?.let { urlBuilder.append("?device_id=$it") }
-
-            val request = Request.Builder()
-                .url(urlBuilder.toString())
-                .addHeader("Authorization", "Bearer ${getApiKey()}")
-                .get()
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val json = response.body?.string()
-                    gson.fromJson(json, StatsResponse::class.java)
-                } else {
-                    null
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(tag, "Stats error", e)
-            null
-        }
-    }
 }
 
 data class ParseRecord(
@@ -197,44 +109,15 @@ data class ParseRecord(
     /** 原始机型代码（device_model 为可读机型名，这里保留代码便于排查） */
     @SerializedName("device_model_code") val deviceModelCode: String = "",
     /** 结果：success/failed/cancelled。失败也计一条，后台算成功率（审查条目 39）。 */
-    val result: String = "success"
-)
-
-data class RecordItem(
-    val id: Long,
-    @SerializedName("device_id") val deviceId: String,
-    @SerializedName("device_model") val deviceModel: String = "",
-    @SerializedName("device_model_code") val deviceModelCode: String = "",
-    @SerializedName("original_url") val originalUrl: String,
-    @SerializedName("content_id") val contentId: String,
-    @SerializedName("content_type") val contentType: String,
-    val title: String,
-    val author: String,
-    @SerializedName("cover_url") val coverUrl: String,
-    @SerializedName("parsed_at") val parsedAt: Long,
-    @SerializedName("created_at") val createdAt: Long
-)
-
-data class Pagination(
-    val page: Int,
-    val limit: Int,
-    val total: Int,
-    val pages: Int
-)
-
-data class RecordListResponse(
-    val records: List<RecordItem>,
-    val pagination: Pagination
-)
-
-data class StatsData(
-    @SerializedName("total_records") val totalRecords: Int,
-    @SerializedName("total_devices") val totalDevices: Int,
-    @SerializedName("unique_content") val uniqueContent: Int,
-    @SerializedName("video_count") val videoCount: Int,
-    @SerializedName("image_count") val imageCount: Int
-)
-
-data class StatsResponse(
-    val stats: StatsData
+    val result: String = "success",
+    /**
+     * 来源大类：xposed（模块内下载）/ share（App 分享解析）/ unknown。
+     * 与服务端白名单一致，白名单外的值服务端直接 400，禁止拼自由字符串。
+     */
+    val source: String = "unknown",
+    /**
+     * 下载入口：feed_longpress / comment_longpress / share_panel /
+     * app_parse / unknown。同上，只能用白名单值。
+     */
+    val entry: String = "unknown"
 )

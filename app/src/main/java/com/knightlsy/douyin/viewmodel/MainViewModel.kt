@@ -892,7 +892,10 @@ class MainViewModel @JvmOverloads constructor(
                         coverUrl = contentInfo.coverUrl,
                         appVersion = cloudSyncRepository.getAppVersion(),
                         appVersionCode = cloudSyncRepository.getAppVersionCode(),
-                        androidVersion = cloudSyncRepository.getAndroidVersion()
+                        androidVersion = cloudSyncRepository.getAndroidVersion(),
+                        // App 分享解析入口，与模块下载（xposed/*）分开统计
+                        source = "share",
+                        entry = "app_parse"
                     )
                 )
             } catch (e: CancellationException) {

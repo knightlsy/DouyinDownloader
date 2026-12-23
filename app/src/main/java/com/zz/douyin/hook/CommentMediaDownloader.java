@@ -31,9 +31,17 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class CommentMediaDownloader {
 
-    /** 下载结束回调（在下载线程触发，UI 操作需自行回主线程）。 */
+    /**
+     * 下载结束回调（在下载线程触发，UI 操作需自行回主线程）。
+     *
+     * @param result 终态：success / failed / cancelled（与服务端 result
+     *               枚举一致，下载记录上报用；部分图片保存成功算 success）
+     * @param files  已保存文件的裸文件名（历史记录用，App 侧按名在
+     *               MediaStore 里兼容查找）；失败/取消时可能为空或部分
+     */
     interface Callback {
-        void onFinish(String message, boolean success);
+        void onFinish(String message, boolean success, String result,
+                      List<String> files);
     }
 
     private static final ExecutorService WORKER =
@@ -72,6 +80,8 @@ final class CommentMediaDownloader {
             String message;
             String title;
             boolean success;
+            String result;
+            List<String> files = new ArrayList<>();
             task.bindCurrentThread();
             try {
                 if (task.isCancelled()) {
@@ -81,8 +91,9 @@ final class CommentMediaDownloader {
                     int total = media.imageCandidates.size();
                     task.progressCount(
                             "正在保存评论图片… 已完成 0/" + total, 0, total);
-                    int saved = saveImages(app, media, task);
+                    int saved = saveImages(app, media, task, files);
                     success = saved > 0;
+                    result = success ? "success" : "failed";
                     if (saved == total) {
                         title = "下载完成";
                         message = "评论图片已保存到相册（" + saved + " 张）";
@@ -97,8 +108,9 @@ final class CommentMediaDownloader {
                     }
                 } else {
                     task.progressText("正在下载评论语音并转 MP3…");
-                    saveAudio(app, media, task);
+                    files.add(saveAudio(app, media, task));
                     success = true;
+                    result = "success";
                     title = "下载完成";
                     message = "评论语音已转 MP3，保存在音乐目录";
                 }
@@ -106,11 +118,13 @@ final class CommentMediaDownloader {
                 if (task.isCancelled()) {
                     Log.i(DouyinModule.TAG, "comment media download cancelled");
                     success = false;
+                    result = "cancelled";
                     title = "下载已取消";
                     message = "已停止保存" + label;
                 } else {
                     Log.e(DouyinModule.TAG, "comment media download failed", error);
                     success = false;
+                    result = "failed";
                     title = "下载失败";
                     message = "评论媒体保存失败：" + describe(error);
                 }
@@ -120,7 +134,7 @@ final class CommentMediaDownloader {
             }
             task.finish(title, message);
             try {
-                done.onFinish(message, success);
+                done.onFinish(message, success, result, files);
             } catch (RuntimeException ignored) {
                 // 回调方异常不影响下载线程
             }
@@ -129,7 +143,9 @@ final class CommentMediaDownloader {
 
     private static int saveImages(
             Context context, CommentHook.Media media,
-            VideoDownloader.ExternalTask task)
+            VideoDownloader.ExternalTask task,
+            /** 已保存文件名收集（历史记录用），边存边加，取消/失败时保留已存部分 */
+            List<String> savedFiles)
             throws IOException {
         int total = media.imageCandidates.size();
         int saved = 0;
@@ -170,6 +186,7 @@ final class CommentMediaDownloader {
                             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                             Environment.DIRECTORY_PICTURES + "/" + albumName());
                     Log.i(DouyinModule.TAG, "comment image saved: " + fileName);
+                    savedFiles.add(fileName);
                     saved++;
                     savedThis = true;
                     break;
@@ -205,7 +222,8 @@ final class CommentMediaDownloader {
         return saved;
     }
 
-    private static void saveAudio(
+    /** @return 已保存的 MP3 裸文件名（历史记录用） */
+    private static String saveAudio(
             Context context, CommentHook.Media media,
             VideoDownloader.ExternalTask task)
             throws IOException {
@@ -223,13 +241,15 @@ final class CommentMediaDownloader {
                 // 语音评论原始是 AAC/MP4 容器，相册和文件管理器普遍不认 ——
                 // 转成 MP3 再入库，这是本模块比参考项目强的地方（参考项目直接存原容器）
                 AudioTranscoder.toMp3(source, mp3);
+                String fileName =
+                        "douyin_comment_" + System.currentTimeMillis() + ".mp3";
                 publish(context, mp3,
-                        "douyin_comment_" + System.currentTimeMillis() + ".mp3",
+                        fileName,
                         "audio/mpeg",
                         MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                         Environment.DIRECTORY_MUSIC + "/" + albumName());
                 Log.i(DouyinModule.TAG, "comment audio saved as mp3");
-                return;
+                return fileName;
             } catch (Throwable error) {
                 if (task.isCancelled()) {
                     throw new IOException("下载已取消");
