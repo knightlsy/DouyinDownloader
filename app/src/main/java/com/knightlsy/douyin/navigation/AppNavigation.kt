@@ -434,6 +434,9 @@ private fun DockBar(
             val active = remember { Animatable(0f) }     // Dock 激活微亮胀框
             val stretch = remember { Animatable(0f) }    // -1..1 流动形变方向/量
             var dragging by remember { mutableStateOf(false) }
+            // 拖动实时切页：当前拖到的格（Liu 2026-12-24：滑动按钮时
+            // 跟随最近的文字切换页面，不等松手）。
+            var dragIndex by remember { mutableStateOf(selectedIndex) }
             var placed by remember { mutableStateOf(false) }
 
             fun centerOf(index: Int) = tabWidthPx * (index + 0.5f)
@@ -590,6 +593,7 @@ private fun DockBar(
                                 val down = awaitPointerEvent().changes
                                     .firstOrNull { it.changedToDown() } ?: continue
                                 val downX = down.position.x
+                                dragIndex = selectedNow
                                 val downTime = down.uptimeMillis
                                 var dragged = false
                                 var upX = downX
@@ -637,6 +641,33 @@ private fun DockBar(
                                     }
                                     if (dragged) {
                                         change.consume()
+                                        // 实时切页：指示器中心最近的格变化即切页，
+                                        // 跨界需越过格边界 + 迟滞（格宽 8%），
+                                        // 边界附近来回蹭不反复横跳。
+                                        val dragTarget = clampCenter(change.position.x)
+                                        val candidate = ((dragTarget / tabWidthPx) - 0.5f)
+                                            .roundToInt()
+                                            .coerceIn(0, MainTabs.size - 1)
+                                        if (candidate != dragIndex) {
+                                            val boundary = if (candidate > dragIndex) {
+                                                tabWidthPx * (dragIndex + 1)
+                                            } else {
+                                                tabWidthPx * dragIndex
+                                            }
+                                            val hysteresis = tabWidthPx * 0.08f
+                                            val crossed = if (candidate > dragIndex) {
+                                                dragTarget > boundary + hysteresis
+                                            } else {
+                                                dragTarget < boundary - hysteresis
+                                            }
+                                            if (crossed) {
+                                                dragIndex = candidate
+                                                haptic.performHapticFeedback(
+                                                    HapticFeedbackType.TextHandleMove
+                                                )
+                                                onSelectNow(MainTabs[candidate].first)
+                                            }
+                                        }
                                         val dt = (change.uptimeMillis - lastTime)
                                             .coerceAtLeast(1L)
                                         val velocity = (change.position.x - lastX) / dt * 16f
