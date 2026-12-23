@@ -62,34 +62,18 @@ private data class AuroraBlob(
     val phase: Float,
     val radius: Float,
     val breathePeriod: Float,
-    val colorA: Color,
-    val colorB: Color, // 色相缓变的另一端
-    val alpha: Float,
 )
 
-private val LightBlobs = listOf(
-    // 蜜桃橙：左上，大范围漂移
-    AuroraBlob(0.18f, 0.12f, 0.30f, 0.20f, 8f, 9f, 0.0f, 0.95f, 6f,
-        Color(0xFFFFC49B), Color(0xFFFFB8A8), 0.70f),
-    // 雾蓝：右侧
-    AuroraBlob(0.86f, 0.36f, 0.28f, 0.26f, 8.5f, 7.5f, 2.1f, 1.05f, 6.5f,
-        Color(0xFFA8D4F5), Color(0xFFA8E4F0), 0.65f),
-    // 薄荷：左下
-    AuroraBlob(0.30f, 0.88f, 0.32f, 0.18f, 9f, 8f, 4.2f, 0.85f, 5.5f,
-        Color(0xFFB5ECD2), Color(0xFFC8F0DC), 0.60f),
+// 4 个光晕槽位（几何），颜色由用户配置（1–4 色）逐槽取用
+private val Blobs = listOf(
+    AuroraBlob(0.18f, 0.12f, 0.30f, 0.20f, 8f, 9f, 0.0f, 0.95f, 6f),
+    AuroraBlob(0.86f, 0.36f, 0.28f, 0.26f, 8.5f, 7.5f, 2.1f, 1.05f, 6.5f),
+    AuroraBlob(0.30f, 0.88f, 0.32f, 0.18f, 9f, 8f, 4.2f, 0.85f, 5.5f),
+    AuroraBlob(0.82f, 0.90f, 0.26f, 0.22f, 7.5f, 8.5f, 1.2f, 0.80f, 6f),
 )
 
-private val DarkBlobs = listOf(
-    // 熔橙：与蜜桃橙同色相的深邃发光版
-    AuroraBlob(0.14f, 0.08f, 0.30f, 0.20f, 7.5f, 8.5f, 0.7f, 0.90f, 5.5f,
-        Color(0xFFE85D04), Color(0xFFDC2F02), 0.45f),
-    // 钴蓝：与雾蓝同色相
-    AuroraBlob(0.90f, 0.32f, 0.28f, 0.26f, 8f, 7.5f, 2.8f, 1.00f, 6f,
-        Color(0xFF1D4ED8), Color(0xFF0284C7), 0.48f),
-    // 翡翠：与薄荷同色相
-    AuroraBlob(0.26f, 0.92f, 0.32f, 0.18f, 8.5f, 8f, 4.9f, 0.80f, 5.5f,
-        Color(0xFF059669), Color(0xFF0D9488), 0.40f),
-)
+private val LightAlphas = listOf(0.70f, 0.65f, 0.60f, 0.58f)
+private val DarkAlphas = listOf(0.45f, 0.48f, 0.40f, 0.42f)
 
 /** 玻璃层不透明度：浅色压雾更重保对比度，深色轻压保发光感。 */
 private const val VEIL_ALPHA_LIGHT = 0.44f
@@ -107,7 +91,12 @@ private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
  * @param paper 已补间的页面底色，用作玻璃层颜色
  */
 @Composable
-fun AuroraBackground(darkTheme: Boolean, paper: Color, modifier: Modifier = Modifier) {
+fun AuroraBackground(
+    darkTheme: Boolean,
+    paper: Color,
+    modifier: Modifier = Modifier,
+    config: AuroraConfig = AuroraConfig(),
+) {
     val reducedMotion = rememberReducedMotion()
     val context = LocalContext.current
 
@@ -140,15 +129,15 @@ fun AuroraBackground(darkTheme: Boolean, paper: Color, modifier: Modifier = Modi
         }
     }
 
-    LaunchedEffect(resumed, reducedMotion) {
-        if (!resumed || reducedMotion) return@LaunchedEffect
+    LaunchedEffect(resumed, reducedMotion, config.speed) {
+        if (!resumed || reducedMotion || config.speed <= 0f) return@LaunchedEffect
         var last = -1L
         while (true) {
             withFrameMillis { frameMs ->
                 if (last >= 0L && frameMs - last >= FRAME_MS) {
                     // dt 钳制：卡顿/回前台后不跳变
                     val dt = ((frameMs - last).coerceAtMost(100L)) / 1000f
-                    timeSec.floatValue += dt
+                    timeSec.floatValue += dt * config.speed
                     last = frameMs
                 } else if (last < 0L) {
                     last = frameMs
@@ -171,42 +160,29 @@ fun AuroraBackground(darkTheme: Boolean, paper: Color, modifier: Modifier = Modi
                 // 只在 draw 阶段读时间：重绘不重组，滚动不卡
                 val t = timeSec.floatValue
                 val blend = if (mix < 0.5f) BlendMode.Multiply else BlendMode.Screen
-                for (i in LightBlobs.indices) {
-                    val l = LightBlobs[i]
-                    val d = DarkBlobs[i]
-                    val baseX = lerpF(l.baseX, d.baseX, mix)
-                    val baseY = lerpF(l.baseY, d.baseY, mix)
-                    val ampX = lerpF(l.ampX, d.ampX, mix)
-                    val ampY = lerpF(l.ampY, d.ampY, mix)
-                    val periodX = lerpF(l.periodX, d.periodX, mix)
-                    val periodY = lerpF(l.periodY, d.periodY, mix)
-                    val phase = lerpF(l.phase, d.phase, mix)
-                    // 多频正弦：主频看得出流动，慢频让轨迹长期演化不往复
-                    val wx = (2.0 * PI / periodX).toFloat()
-                    val wy = (2.0 * PI / periodY).toFloat()
-                    val x = baseX + ampX * (
-                        0.65f * sin(wx * t + phase) +
-                            0.35f * sin(wx * 0.37f * t + phase * 1.7f)
+                val count = maxOf(config.lightColors.size, config.darkColors.size)
+                    .coerceIn(1, 4)
+                for (i in 0 until count) {
+                    val b = Blobs[i]
+                    val wx = (2.0 * PI / b.periodX).toFloat()
+                    val wy = (2.0 * PI / b.periodY).toFloat()
+                    val x = b.baseX + b.ampX * (
+                        0.65f * sin(wx * t + b.phase) +
+                            0.35f * sin(wx * 0.37f * t + b.phase * 1.7f)
                         )
-                    val y = baseY + ampY * (
-                        0.65f * sin(wy * t + phase * 1.3f) +
-                            0.35f * sin(wy * 0.41f * t + phase)
+                    val y = b.baseY + b.ampY * (
+                        0.65f * sin(wy * t + b.phase * 1.3f) +
+                            0.35f * sin(wy * 0.41f * t + b.phase)
                         )
-                    val breathePeriod = lerpF(l.breathePeriod, d.breathePeriod, mix)
                     val breathe = 1f + 0.12f *
-                        sin((2.0 * PI / breathePeriod).toFloat() * t + phase * 2.0f)
-                    val radius = size.minDimension *
-                        lerpF(l.radius, d.radius, mix) * breathe
+                        sin((2.0 * PI / b.breathePeriod).toFloat() * t + b.phase * 2.0f)
+                    val radius = size.minDimension * b.radius * breathe
                     val center = Offset(size.width * x, size.height * y)
-                    // 色相在 A/B 间约 46s 周期缓变
-                    val hueT = (sin(t * 0.136f + phase) + 1f) / 2f
-                    val color = lerp(
-                        lerp(l.colorA, l.colorB, hueT),
-                        lerp(d.colorA, d.colorB, hueT),
-                        mix,
-                    )
-                    val alpha = lerpF(l.alpha, d.alpha, mix) *
-                        (0.88f + 0.12f * sin(t * 0.45f + phase * 3.0f))
+                    val light = config.lightColors[i % config.lightColors.size]
+                    val dark = config.darkColors[i % config.darkColors.size]
+                    val color = lerp(light, dark, mix)
+                    val alpha = lerpF(LightAlphas[i], DarkAlphas[i], mix) *
+                        (0.88f + 0.12f * sin(t * 0.45f + b.phase * 3.0f))
                     drawCircle(
                         brush = Brush.radialGradient(
                             colorStops = arrayOf(

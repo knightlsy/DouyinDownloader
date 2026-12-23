@@ -1,6 +1,5 @@
 package com.knightlsy.douyin.viewmodel
 
-import com.knightlsy.douyin.data.WallpaperTint
 import android.Manifest
 import android.app.Application
 import android.content.ClipboardManager
@@ -381,79 +380,6 @@ class MainViewModel @JvmOverloads constructor(
     // isSystemInDarkTheme() 实时判定，系统切换深色模式即刻生效。
     private val _themeMode = MutableStateFlow(themePreferences.mode())
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
-
-    /**
-     * 壁纸相关两个开关。默认都关，此时整个 WallpaperManager 都不会被碰。
-     *
-     * 这两个状态放 ViewModel 而不是留在设置页本地，是因为 Theme 需要读它们：
-     * 设置页直接写 Preferences 的话，Theme 不会重组，开关看起来「没反应」。
-     */
-    private val _wallpaperMood = MutableStateFlow(themePreferences.wallpaperMood())
-    val wallpaperMood: StateFlow<Boolean> = _wallpaperMood.asStateFlow()
-
-    private val _accentFromWallpaper = MutableStateFlow(themePreferences.accentFromWallpaper())
-    val accentFromWallpaper: StateFlow<Boolean> = _accentFromWallpaper.asStateFlow()
-
-    fun setWallpaperMood(enabled: Boolean) {
-        themePreferences.setWallpaperMood(enabled)
-        _wallpaperMood.value = enabled
-        if (enabled) refreshWallpaperDiag()
-    }
-
-    fun setAccentFromWallpaper(enabled: Boolean) {
-        themePreferences.setAccentFromWallpaper(enabled)
-        _accentFromWallpaper.value = enabled
-        if (enabled) refreshWallpaperDiag()
-    }
-
-    /** 壁纸读取诊断（设置页显示）。开关打开时立即取一次，失败原因直接可见。 */
-    private val _wallpaperDiag = MutableStateFlow("")
-    val wallpaperDiag: StateFlow<String> = _wallpaperDiag.asStateFlow()
-
-    /**
-     * 从相册选了一张背景图：降采样后存进私有目录 + 立刻刷新诊断。
-     * 失败必须有可见反馈（条目 19：以前只写一个从不渲染的诊断字段，
-     * 界面毫无反应），且失败时保留原背景图不被冲掉。
-     */
-    fun applyCustomBackdrop(uri: android.net.Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val error = WallpaperTint.saveCustomBackdrop(getApplication<Application>(), uri)
-            withContext(Dispatchers.Main) {
-                if (error == null) {
-                    _wallpaperDiag.value = "已设置自定义背景图"
-                    _hasCustomBackdrop.value = true
-                    _uiState.update { it.copy(successMessage = "已设置自定义背景图") }
-                } else {
-                    _wallpaperDiag.value = "背景图保存失败：$error"
-                    _uiState.update { it.copy(successMessage = "背景图保存失败：$error") }
-                }
-                _wallpaperTick.value += 1        // 触发 Theme 重算
-            }
-        }
-    }
-
-    fun clearCustomBackdrop() {
-        viewModelScope.launch(Dispatchers.IO) {
-            WallpaperTint.clearCustomBackdrop(getApplication<Application>())
-            withContext(Dispatchers.Main) {
-                _wallpaperDiag.value = "已清除自定义背景"
-                _hasCustomBackdrop.value = false
-                _wallpaperTick.value += 1
-            }
-        }
-    }
-
-    /** 让 Theme 的 remember 重新执行（壁纸/背景图变化时）。 */
-    private val _wallpaperTick = MutableStateFlow(0)
-    val wallpaperTick: StateFlow<Int> = _wallpaperTick.asStateFlow()
-
-    private val _hasCustomBackdrop = MutableStateFlow(themePreferences.customBackdrop() != null)
-    val hasCustomBackdrop: StateFlow<Boolean> = _hasCustomBackdrop.asStateFlow()
-
-    fun refreshWallpaperDiag() {
-        _wallpaperDiag.value = runCatching { WallpaperTint.get(getApplication<Application>()).diag }
-            .getOrElse { "诊断读取失败：${it.message}" }
-    }
 
     /** 在「跟随系统 → 浅色 → 深色」之间循环切换。 */
     fun cycleThemeMode() {

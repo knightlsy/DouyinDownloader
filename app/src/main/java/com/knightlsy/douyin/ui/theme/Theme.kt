@@ -3,7 +3,6 @@ package com.knightlsy.douyin.ui.theme
 import android.app.Activity
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -16,16 +15,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
-import com.knightlsy.douyin.data.WallpaperTint
 
 /**
  * 主题。
@@ -306,56 +304,19 @@ val LocalBgColors = staticCompositionLocalOf { LightTokens }
 @Composable
 fun DouyinDownloaderTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    /** 背景跟随桌面壁纸（压到很淡，只影响色温）。默认关。 */
-    wallpaperMood: Boolean = false,
-    /** 强调色跟随壁纸取色。默认关，关时用固定黑白主色。 */
-    accentFromWallpaper: Boolean = false,
-    /**
-     * 壁纸刷新信号。壁纸变更时由宿主递增，Theme 据此重算。
-     *
-     * 为什么不用 lifecycle 监听：`androidx.lifecycle.compose.LocalLifecycleOwner`
-     * 需要 lifecycle-runtime-compose 2.8+，本项目只引了 lifecycle-runtime-ktx 2.6.2。
-     * 用 Activity 的 onResume 递增一个 Int 更简单，也不引入新依赖。
-     */
-    wallpaperRefreshKey: Int = 0,
     content: @Composable () -> Unit
 ) {
+
+    val context = LocalContext.current
+    remember { AuroraStore.init(context); true }
     val target = if (darkTheme) DarkColorScheme else LightColorScheme
 
     // 关键：不在两套方案之间硬切，而是对颜色做补间，消除切换时的生硬感。
     val colorScheme = animateColorScheme(target)
 
-    // 壁纸提取：两个开关都关时完全不碰 WallpaperManager
-    val context = LocalContext.current
-    val wallpaper = remember(wallpaperMood, accentFromWallpaper, wallpaperRefreshKey) {
-        if (wallpaperMood || accentFromWallpaper) {
-            WallpaperTint.get(context)
-        } else {
-            WallpaperTint.Result(null, null)
-        }
-    }
-
     val baseTokens = if (darkTheme) DarkTokens else LightTokens
-    // 壁纸强调色由 WallpaperTint 约束明度/饱和度后替换 accent；
-    // accentInk 不跟着换（用户主动开启的取色，压字对比度按其约束走）。
-    val rawTokens = if (accentFromWallpaper && wallpaper.accent != null) {
-        baseTokens.copy(accent = wallpaper.accent)
-    } else {
-        baseTokens
-    }
-    // 壁纸开启 = busy 背景：玻璃整体升到 Mood 档（§12 heavier materials over
-    // busy content），否则壁纸纹理与光斑透过玻璃吃掉其上文字的对比度。
-    val moodTokens = if (wallpaperMood && wallpaper.backdrop != null) {
-        // mood 下交互档升结构档、临时档升交互档，结构档本身已最实不升
-        rawTokens.copy(
-            glass = if (darkTheme) BgGlassMoodDark else BgGlassMoodLight,
-            glassEphemeral = rawTokens.glass,
-        )
-    } else {
-        rawTokens
-    }
     // 和 colorScheme 同一个 420ms spec，保证两套颜色源同步过渡
-    val tokens = animateBgColors(moodTokens)
+    val tokens = animateBgColors(baseTokens)
 
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -380,30 +341,9 @@ fun DouyinDownloaderTheme(
                     .fillMaxSize()
                     .background(tokens.paper)
             ) {
-                // 背景层：自定义背景图开启时以它为准（光晕关闭，避免双重背景
-                // 互相污染）；否则流动光晕 + 玻璃层（AuroraBackground）。
-                val art = wallpaper.backdrop
-                if (wallpaperMood && art != null) {
-                    // 壁纸层：48×48 拉伸铺满，等效重度模糊。
-                    //
-                    // 遮罩比例决定「看不看得出」：
-                    //   0.88 → 壁纸只贡献 12%，在浅色壁纸上等于零，用户会以为功能坏了
-                    //   0.70 → 贡献 30%，能明显看出色温与构图，同时文字对比度仍然够
-                    // 原来写 0.88 过于保守，叠上各 Screen 的不透明底，效果彻底归零。
-                    Image(
-                        bitmap = art,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .background(tokens.paper.copy(alpha = 0.70f))
-                    )
-                } else {
-                    AuroraBackground(darkTheme = darkTheme, paper = tokens.paper)
-                }
+                // 背景层：流动光晕 + 玻璃层，颜色/速度读 AuroraStore（设置页实时预览）
+                val aurora by AuroraStore.config.collectAsState()
+                AuroraBackground(darkTheme = darkTheme, paper = tokens.paper, config = aurora)
                 content()
             }
         }

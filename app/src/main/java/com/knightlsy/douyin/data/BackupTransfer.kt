@@ -221,9 +221,7 @@ object BackupTransfer {
             .put(
                 "appearance",
                 JSONObject()
-                    .put("themeMode", theme.mode().name)
-                    .put("accentFromWallpaper", theme.accentFromWallpaper())
-                    .put("wallpaperMood", theme.wallpaperMood()),
+                    .put("themeMode", theme.mode().name),
             )
         // 远程偏好拿不到（增强未连接）就不写这两节，导入时只应用本地部分
         XposedServiceBridge.prefs()?.let { prefs ->
@@ -269,8 +267,6 @@ object BackupTransfer {
             autoParse = download.autoParseClipboard(),
             shareAuto = download.shareAutoDownload(),
             saveQuality = download.saveQuality(),
-            accent = theme.accentFromWallpaper(),
-            wallpaperMood = theme.wallpaperMood(),
         )
 
         var applied = 0
@@ -316,12 +312,6 @@ object BackupTransfer {
                     themeMode = runCatching { ThemeMode.valueOf(raw) }.getOrNull()
                     if (themeMode != null) applied++ else skipped++
                 }
-                if (obj.has("accentFromWallpaper")) {
-                    theme.setAccentFromWallpaper(obj.optBoolean("accentFromWallpaper")); applied++
-                }
-                if (obj.has("wallpaperMood")) {
-                    theme.setWallpaperMood(obj.optBoolean("wallpaperMood")); applied++
-                }
             }
         } catch (e: Exception) {
             // 回滚本地部分，不留半套设置
@@ -332,8 +322,6 @@ object BackupTransfer {
             download.setAutoParseClipboard(snapshot.autoParse)
             download.setShareAutoDownload(snapshot.shareAuto)
             download.setSaveQuality(snapshot.saveQuality)
-            theme.setAccentFromWallpaper(snapshot.accent)
-            theme.setWallpaperMood(snapshot.wallpaperMood)
             throw e
         }
 
@@ -386,8 +374,6 @@ object BackupTransfer {
         val autoParse: Boolean,
         val shareAuto: Boolean,
         val saveQuality: SaveQuality,
-        val accent: Boolean,
-        val wallpaperMood: Boolean,
     )
 
     /** 按白名单把 JSON 里的键写回远程偏好；类型不对的跳过计数。 */

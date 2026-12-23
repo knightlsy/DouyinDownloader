@@ -160,10 +160,6 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     var sparkFrom by rememberSaveable { mutableStateOf("settings") }
     val historyViewModel: HistoryViewModel = viewModel()
     val themeMode by mainViewModel.themeMode.collectAsState()
-    val wallpaperMood by mainViewModel.wallpaperMood.collectAsState()
-    val accentFromWallpaper by mainViewModel.accentFromWallpaper.collectAsState()
-    val wallpaperDiag by mainViewModel.wallpaperDiag.collectAsState()
-    val hasCustomBackdrop by mainViewModel.hasCustomBackdrop.collectAsState()
 
     BackHandler(enabled = currentScreen != "main") {
         currentScreen = parentOf(currentScreen, sparkFrom)
@@ -278,16 +274,6 @@ fun AppNavigation(mainViewModel: MainViewModel) {
                                     sparkFrom = "settings"
                                     currentScreen = "spark"
                                 },
-                                wallpaperMood = wallpaperMood,
-                                onWallpaperMoodChange = { mainViewModel.setWallpaperMood(it) },
-                                accentFromWallpaper = accentFromWallpaper,
-                                onAccentFromWallpaperChange = {
-                                    mainViewModel.setAccentFromWallpaper(it)
-                                },
-                                wallpaperDiag = wallpaperDiag,
-                                hasCustomBackdrop = hasCustomBackdrop,
-                                onPickBackdrop = { uri -> mainViewModel.applyCustomBackdrop(uri) },
-                                onClearBackdrop = { mainViewModel.clearCustomBackdrop() },
                             )
                             "logs" -> LogScreen(onBack = goBack)
                             "history" -> HistoryScreen(

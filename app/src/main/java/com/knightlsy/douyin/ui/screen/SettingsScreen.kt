@@ -25,6 +25,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -48,6 +49,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -55,6 +58,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,6 +94,8 @@ import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.BgSegmented
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.AuroraConfig
+import com.knightlsy.douyin.ui.theme.AuroraStore
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalThemeReveal
@@ -129,14 +135,6 @@ fun SettingsScreen(
     onCycleTheme: () -> Unit,
     onNavigateToLogs: () -> Unit,
     onNavigateToSpark: () -> Unit = {},
-    wallpaperMood: Boolean = false,
-    onWallpaperMoodChange: (Boolean) -> Unit = {},
-    accentFromWallpaper: Boolean = false,
-    wallpaperDiag: String = "",
-    hasCustomBackdrop: Boolean = false,
-    onPickBackdrop: (Uri) -> Unit = {},
-    onClearBackdrop: () -> Unit = {},
-    onAccentFromWallpaperChange: (Boolean) -> Unit = {},
     onSelectTheme: (ThemeMode) -> Unit = { target ->
         var cursor = themeMode
         while (cursor != target) {
@@ -183,7 +181,6 @@ fun SettingsScreen(
     var videoQuality by remember { mutableStateOf(FilterPreferences.DEFAULT_VIDEO_QUALITY) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
     var sparkEnabled by remember { mutableStateOf(false) }
-    var clearBackdropDialogOpen by remember { mutableStateOf(false) }
     var cacheDialogOpen by remember { mutableStateOf(false) }
     var cacheSizeBytes by remember { mutableStateOf<Long?>(null) }
 
@@ -594,81 +591,7 @@ fun SettingsScreen(
                 ThemeSegmented(selected = themeMode, onSelect = onSelectTheme)
             }
             RowDivider()
-            val picker = rememberLauncherForActivityResult(
-                ActivityResultContracts.PickVisualMedia()
-            ) { uri -> if (uri != null) onPickBackdrop(uri) }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .pressable(onClick = {
-                        picker.launch(
-                            androidx.activity.result.PickVisualMediaRequest(
-                                ActivityResultContracts.PickVisualMedia.ImageOnly
-                            )
-                        )
-                    })
-                    .padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    RowTitle("自定义背景")
-                    Spacer(Modifier.height(3.dp))
-                    RowSub(if (hasCustomBackdrop) "已设置" else "从相册选择")
-                }
-                if (hasCustomBackdrop) {
-                    Box(
-                        Modifier
-                            .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .pressable(onClick = { clearBackdropDialogOpen = true })
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "清除",
-                            fontSize = 12.5.sp,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-                Text(
-                    "选择",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.width(2.dp))
-                Chevron()
-            }
-            // 诊断行：成功不显示，失败只给人话（原始异常不进 UI）；
-            // 容器常驻，出现/消失走 animateContentSize 不跳变。
-            Box(Modifier.animateContentSize()) {
-                wallpaperDiagDisplay(wallpaperDiag)?.let { diagText ->
-                    Text(
-                        diagText,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(bottom = 10.dp),
-                    )
-                }
-            }
-            RowDivider()
-            SwitchRow(
-                title = "壁纸氛围",
-                description = null,
-                checked = wallpaperMood,
-                onChange = onWallpaperMoodChange,
-            )
-            RowDivider()
-            SwitchRow(
-                title = "强调色跟随背景",
-                description = null,
-                checked = accentFromWallpaper,
-                onChange = onAccentFromWallpaperChange,
-            )
+            AuroraSettingsRows(themeMode)
         }
 
         // ── 模块 ──
@@ -1272,20 +1195,6 @@ fun SettingsScreen(
                     doImport(uri, "settings")
                 },
                 onDismiss = { pendingImportSettingsUri = null },
-            )
-        }
-
-        if (clearBackdropDialogOpen) {
-            BgConfirmSheet(
-                title = "清除自定义背景",
-                message = "清除后恢复默认背景。",
-                confirmText = "清除",
-                danger = true,
-                onConfirm = {
-                    clearBackdropDialogOpen = false
-                    onClearBackdrop()
-                },
-                onDismiss = { clearBackdropDialogOpen = false },
             )
         }
 
@@ -1906,25 +1815,6 @@ private fun humanHealthLine(line: String): String {
     }
 }
 
-/**
- * 壁纸诊断显示文案：成功/中性状态不显示（null），失败只给人话一句，
- * 不把诊断字符串里的原始异常（类名/消息）带进 UI。
- */
-private fun wallpaperDiagDisplay(diag: String): String? {
-    val text = diag.trim()
-    if (text.isEmpty()) return null
-    return when {
-        text.startsWith("已设置") || text.startsWith("已清除") ||
-            text.startsWith("自定义背景") || text == "未选择背景图" -> null
-        text.contains("保存失败") -> "背景图保存失败，请换一张图片重试"
-        text.contains("已丢失") -> "背景图文件已丢失，请重新选择"
-        text.contains("无法解码") || text.contains("解码失败") ->
-            "图片无法解码，请换一张图片"
-        text.contains("失败") -> "背景图读取失败，请重新选择"
-        else -> "背景图状态异常，请重新选择"
-    }
-}
-
 private fun cacheDirs(context: android.content.Context): List<File> =
     listOfNotNull(context.cacheDir, context.externalCacheDir)
 
@@ -1962,4 +1852,232 @@ private fun formatBytes(bytes: Long): String = when {
     bytes < 1024L * 1024 -> "%.1f KB".format(bytes / 1024.0)
     bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024))
     else -> "%.2f GB".format(bytes / (1024.0 * 1024 * 1024))
+}
+
+/** 背景光晕：调色（深浅分别、1–4 色）+ 调速。改动即时预览。 */
+@Composable
+private fun AuroraSettingsRows(themeMode: ThemeMode) {
+    val config by AuroraStore.config.collectAsState()
+    val dark = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+    val colors = if (dark) config.darkColors else config.lightColors
+    var editing by remember(dark) { mutableStateOf(-1) }
+
+    fun setColors(next: List<Color>) {
+        AuroraStore.update {
+            if (dark) it.copy(darkColors = next) else it.copy(lightColors = next)
+        }
+    }
+
+    Column(Modifier.padding(vertical = 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                RowTitle("背景光晕")
+                Spacer(Modifier.height(3.dp))
+                RowSub(if (dark) "深色配色" else "浅色配色")
+            }
+            Box(
+                Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .pressable(onClick = { AuroraStore.reset(); editing = -1 })
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "恢复默认",
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            colors.forEachIndexed { index, color ->
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(color)
+                        .border(
+                            width = if (editing == index) 2.dp else 1.dp,
+                            color = if (editing == index) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                            shape = CircleShape,
+                        )
+                        .pressable(onClick = {
+                            editing = if (editing == index) -1 else index
+                        }),
+                )
+                Spacer(Modifier.width(10.dp))
+            }
+            if (colors.size < 4) {
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant,
+                            CircleShape,
+                        )
+                        .pressable(onClick = {
+                            setColors(colors + colors.last())
+                            editing = colors.size
+                        }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("+", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        ExpandGroup(visible = editing in colors.indices) {
+            if (editing in colors.indices) {
+                AuroraPalette(
+                    color = colors[editing],
+                    canRemove = colors.size > 1,
+                    onColor = { picked ->
+                        setColors(colors.toMutableList().also { it[editing] = picked })
+                    },
+                    onRemove = {
+                        setColors(colors.filterIndexed { i, _ -> i != editing })
+                        editing = -1
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            RowTitle("流动速度")
+            Spacer(Modifier.weight(1f))
+            Text(
+                when {
+                    config.speed <= 0f -> "静止"
+                    config.speed < 0.7f -> "慢"
+                    config.speed < 1.4f -> "默认"
+                    else -> "快"
+                },
+                fontSize = 12.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            value = config.speed,
+            onValueChange = { v ->
+                AuroraStore.update { it.copy(speed = if (v < 0.08f) 0f else v) }
+            },
+            valueRange = 0f..2.5f,
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.onSurface,
+                activeTrackColor = MaterialTheme.colorScheme.onSurface,
+                inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant,
+            ),
+        )
+    }
+}
+
+/** 调色盘：预设色 + 色相/饱和/明度滑杆，选色实时预览。 */
+@Composable
+private fun AuroraPalette(
+    color: Color,
+    canRemove: Boolean,
+    onColor: (Color) -> Unit,
+    onRemove: () -> Unit,
+) {
+    val hsv = remember(color) {
+        FloatArray(3).also {
+            android.graphics.Color.colorToHSV(
+                android.graphics.Color.rgb(
+                    (color.red * 255).toInt(),
+                    (color.green * 255).toInt(),
+                    (color.blue * 255).toInt(),
+                ), it,
+            )
+        }
+    }
+    var hue by remember(color) { mutableStateOf(hsv[0]) }
+    var sat by remember(color) { mutableStateOf(hsv[1]) }
+    var value by remember(color) { mutableStateOf(hsv[2]) }
+
+    fun emit() {
+        onColor(Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value))))
+    }
+
+    val presets = listOf(
+        0xFFFFC49B, 0xFFFF9E9E, 0xFFF5C6E8, 0xFFC9B8F5,
+        0xFFA8D4F5, 0xFF9FE8E0, 0xFFB5ECD2, 0xFFF7E7A1,
+        0xFFE85D04, 0xFFDC2626, 0xFF9333EA, 0xFF1D4ED8,
+        0xFF0284C7, 0xFF059669, 0xFF65A30D, 0xFFD97706,
+    )
+    Column(Modifier.padding(top = 14.dp)) {
+        presets.chunked(8).forEach { row ->
+            Row {
+                row.forEach { argb ->
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(argb))
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant,
+                                CircleShape,
+                            )
+                            .pressable(onClick = { onColor(Color(argb)) }),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        AuroraHsvSlider("色相", hue, 0f..360f) { hue = it; emit() }
+        AuroraHsvSlider("饱和", sat, 0f..1f) { sat = it; emit() }
+        AuroraHsvSlider("明度", value, 0f..1f) { value = it; emit() }
+        if (canRemove) {
+            Box(
+                Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .pressable(onClick = onRemove)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("删除此色", fontSize = 12.5.sp, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuroraHsvSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            fontSize = 12.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(36.dp),
+        )
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = range,
+            modifier = Modifier.weight(1f),
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.onSurface,
+                activeTrackColor = MaterialTheme.colorScheme.onSurface,
+                inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant,
+            ),
+        )
+    }
 }

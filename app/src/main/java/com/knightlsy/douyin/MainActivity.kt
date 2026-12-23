@@ -54,15 +54,6 @@ class MainActivity : ComponentActivity() {
     private val mainViewModel: MainViewModel by viewModels()
 
     /**
-     * 壁纸刷新信号。
-     *
-     * 用户可能在别处换了壁纸再切回来，此时 Compose 没有任何状态变化、不会重组，
-     * Theme 里的壁纸缓存就一直是旧的。每次 onResume 递增这个值，
-     * Theme 收到新 key 后重新比对壁纸 ID，变了才真正重算。
-     */
-    private val wallpaperTick = mutableIntStateOf(0)
-
-    /**
      * 通知权限的应用内说明 sheet 是否显示。第一次下载时先弹说明、
      * 用户点确认才拉系统权限框，不再 toast 与系统框同弹。
      */
@@ -82,8 +73,6 @@ class MainActivity : ComponentActivity() {
         // 每次回到前台都看一眼剪贴板。autoPasteFromClipboard 内部只在
         // 输入框为空时才填，不会覆盖用户正在编辑的内容。
         mainViewModel.autoPasteFromClipboard()
-        // 壁纸可能变了，让 Theme 重算一次（内部比对 ID，没变就直接命中缓存）
-        wallpaperTick.intValue++
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -140,13 +129,6 @@ class MainActivity : ComponentActivity() {
             }
             val context = this@MainActivity
 
-            // 背景只有一个来源：用户手动选的图。有图就画，没有就是纯纸色底。
-            val hasCustomBackdrop by mainViewModel.hasCustomBackdrop.collectAsState()
-            val accentFromWallpaper by mainViewModel.accentFromWallpaper.collectAsState()
-            // 选/清除自定义背景图时由 ViewModel 递增；与 onResume 的 tick 相加，
-            // 两者任一变化都会让 Theme 里的 remember 重算。
-            val vmWallpaperTick by mainViewModel.wallpaperTick.collectAsState()
-
             // 主题切换的圆形揭示协调器。浅色↔深色时不再整屏「啪」地换色，
             // 而是从触发它的那个按钮位置扩散一个圆，把旧画面擦掉。
             val revealScope = rememberCoroutineScope()
@@ -156,12 +138,7 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(LocalThemeReveal provides themeReveal) {
                 Box(Modifier.fillMaxSize()) {
-                    DouyinDownloaderTheme(
-                        darkTheme = isDarkMode,
-                        wallpaperMood = hasCustomBackdrop,
-                        accentFromWallpaper = accentFromWallpaper,
-                        wallpaperRefreshKey = wallpaperTick.intValue + vmWallpaperTick,
-                    ) {
+                    DouyinDownloaderTheme(darkTheme = isDarkMode) {
                         // color 必须透明：Theme 在 content() 之前已经画好了纸色底 + 壁纸层，
                         // Surface 再铺一层不透明 background 就会把壁纸整个盖掉。
                         // 这是「背景功能无效」的第二层遮挡（第一层是各 Screen 的 background(c.paper)）。
