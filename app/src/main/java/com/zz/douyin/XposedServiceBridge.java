@@ -137,6 +137,12 @@ public final class XposedServiceBridge implements XposedServiceHelper.OnServiceL
                     + (prefs(SparkPreferences.NAME) != null ? "ok" : "null"));
         } catch (Throwable ignored) {
         }
+        // 服务刚连上：把本地日志开关补同步到远程偏好。用户在服务未连接时
+        // 拨的开关此前只存了本地，hook 侧一直读不到（审查条目 11）。
+        try {
+            LogStore.syncToRemote();
+        } catch (Throwable ignored) {
+        }
         notifyChanged();
     }
 

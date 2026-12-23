@@ -4,83 +4,140 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.Executors
 
 /**
- * 模块（Xposed）下载记录的上报。
+ * 模块（Xposed）下载记录的上报。后台统计通道，无任何用户可见入口。
  *
- * 上传后台的记录原来只有一条来源：用户在 App 里粘贴分享链接解析。模块在抖音里
- * 点下载的那些，只落本地历史（SharedHistoryStore 的 JSONL），后台完全看不到 ——
- * 于是统计上永远分不出「分享下载」和「模块下载」。
+ * 可靠性（审查条目 39）：此前上报在守护线程里发网络请求，冷启动进程随时
+ * 被回收就无声丢失；失败只打日志无重试；aid=unknown 也照常上报。
+ * 现在：
+ * - **本地 outbox**：report() 先同步落盘（调用方是广播写盘线程），再异步
+ *   drain；发送成功才删行，失败留待下次补发。App 启动（[flush]）与每次
+ *   新上报都会 drain 全部积压。
+ * - **unknown 不上报**：contentId 为空/"unknown" 直接丢弃，不污染统计。
+ * - **失败也计一条**：广播 JSON 带 result 字段（success/failed/cancelled），
+ *   原样进上报记录的 result 字段，后台能算成功率。失败记录不进用户历史
+ *   （HistoryReceiver 分流），只走这里。
  *
- * 这个类补上模块那条上报通道。
- *
- * 区分方式：**给 app_version 加后缀**，形如 `1.16.5 (xposed)`。设备型号保持原样，
- * 后台按版本号过滤就能把两种来源分开，也不会让机型字段变脏。
+ * 区分来源仍靠 app_version 后缀 ` (xposed)`，后台按版本号过滤。
  */
 object ModuleReporter {
 
     private const val TAG = "ModuleReporter"
-
-    /** 版本号后缀，后台据此区分来源。改这个字符串等于改后台的过滤条件。 */
     private const val XPOSED_SUFFIX = " (xposed)"
+    private const val OUTBOX_FILE = "report_outbox.jsonl"
 
-    /**
-     * 单线程。上报是网络请求，不能占用广播的 onReceive；顺序也不重要，
-     * 但串行更省心，顺便避免用户连点下载时开一堆并发。
-     */
+    /** outbox 上限：超了丢最旧。统计数据不值得无限占盘。 */
+    private const val MAX_OUTBOX_LINES = 500
+
     private val io = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "module-report").apply { isDaemon = true }
     }
 
+    private val outboxLock = Any()
+
     /**
-     * 上报一条模块下载记录。
-     *
-     * 入参就是 history 广播里的那行 JSON（字段与 SharedHistoryStore 落盘的一致），
-     * 在这里解析而不是让调用方拆好再传：Java 侧的 HistoryReceiver 只做搬运，
-     * 少一层参数拼装就少一处出错的地方。
-     *
-     * 任何失败都只写本地日志，绝不影响下载和历史落盘 —— 上报是附加动作。
+     * 入队一条模块下载记录（history 广播的 JSON 行）。
+     * 先同步 append 到 outbox 再异步发送 —— 进程被杀也不丢。
      */
     @JvmStatic
     fun report(context: Context?, jsonLine: String?) {
-        if (context == null || jsonLine.isNullOrBlank()) {
+        if (context == null || jsonLine.isNullOrBlank()) return
+        val app = context.applicationContext ?: return
+        val contentId = try {
+            JSONObject(jsonLine).optString("contentId")
+        } catch (error: Throwable) {
+            Log.w(TAG, "上报记录解析失败，丢弃", error)
             return
         }
+        if (contentId.isEmpty() || contentId == "unknown") {
+            // unknown 上报只会污染统计（contentId=unknown 一条顶一片）
+            return
+        }
+        synchronized(outboxLock) {
+            runCatching {
+                val file = File(app.filesDir, OUTBOX_FILE)
+                val lines = if (file.isFile) file.readLines() else emptyList()
+                val kept = (lines + jsonLine.replace("\n", " "))
+                    .takeLast(MAX_OUTBOX_LINES)
+                file.writeText(kept.joinToString("\n", postfix = "\n"))
+            }.onFailure { Log.w(TAG, "outbox 落盘失败", it) }
+        }
+        flush(app)
+    }
+
+    /** 补发 outbox 全部积压。App 启动时调用一次；每次新上报也会触发。 */
+    @JvmStatic
+    fun flush(context: Context?) {
+        if (context == null) return
         val app = context.applicationContext ?: return
         io.execute {
-            try {
-                val json = JSONObject(jsonLine)
-                val contentId = json.optString("contentId")
-                if (contentId.isEmpty()) {
-                    // SharedHistoryStore 那边也会拦，到这里说明记录本身不完整
-                    return@execute
-                }
-                val repo = CloudSyncRepository(app)
-                val record = ParseRecord(
-                    deviceId = repo.getDeviceId(),
-                    // 机器型号保持干净
-                    deviceModel = repo.getDeviceModel(),
-                    deviceModelCode = repo.getDeviceModelCode(),
-                    // 来源标记打在这里
-                    appVersion = repo.getAppVersion() + XPOSED_SUFFIX,
-                    appVersionCode = repo.getAppVersionCode(),
-                    androidVersion = repo.getAndroidVersion(),
-                    originalUrl = json.optString("originalUrl"),
-                    contentId = contentId,
-                    contentType = json.optString("contentType").ifEmpty { "VIDEO" },
-                    title = json.optString("title"),
-                    author = json.optString("author"),
-                    coverUrl = json.optString("coverUrl")
-                )
-                val ok = runBlocking { repo.saveRecord(record) }
-                LogStore.log("module", "模块下载记录上报${if (ok) "成功" else "失败"}：$contentId")
-            } catch (error: Throwable) {
-                // 版本号里带了括号和空格，后台字段若有格式校验会被拒 —— 那种情况
-                // 只会走到这里，不影响任何本地功能，但值得留一条痕迹。
-                Log.w(TAG, "模块下载记录上报异常", error)
-                LogStore.w("module", "模块下载记录上报异常：${error.message}")
+            val lines = synchronized(outboxLock) {
+                val file = File(app.filesDir, OUTBOX_FILE)
+                if (!file.isFile) return@execute
+                file.readLines().filter { it.isNotBlank() }
             }
+            if (lines.isEmpty()) return@execute
+            val repo = CloudSyncRepository(app)
+            val remaining = mutableListOf<String>()
+            for (line in lines) {
+                if (!sendOne(repo, line)) remaining.add(line)
+            }
+            synchronized(outboxLock) {
+                // drain 期间新入队的行不能被覆盖：重读后只删已发送成功的那些。
+                // 按行内容比对（同一作品重复下载行可能相同，删一份即可，
+                // 用计数方式逐条抵扣）。
+                val file = File(app.filesDir, OUTBOX_FILE)
+                val current = if (file.isFile) {
+                    file.readLines().filter { it.isNotBlank() }.toMutableList()
+                } else {
+                    mutableListOf()
+                }
+                val sent = lines.toMutableList()
+                remaining.forEach { sent.remove(it) }
+                sent.forEach { current.remove(it) }
+                if (current.isEmpty()) {
+                    file.delete()
+                } else {
+                    file.writeText(current.joinToString("\n", postfix = "\n"))
+                }
+            }
+            if (remaining.isNotEmpty()) {
+                LogStore.w("module", "模块记录上报积压 ${remaining.size} 条，待下次补发")
+            }
+        }
+    }
+
+    private fun sendOne(repo: CloudSyncRepository, jsonLine: String): Boolean {
+        return try {
+            val json = JSONObject(jsonLine)
+            val contentId = json.optString("contentId")
+            if (contentId.isEmpty() || contentId == "unknown") {
+                return true // 丢弃即视为处理完，不再积压
+            }
+            val record = ParseRecord(
+                deviceId = repo.getDeviceId(),
+                deviceModel = repo.getDeviceModel(),
+                deviceModelCode = repo.getDeviceModelCode(),
+                appVersion = repo.getAppVersion() + XPOSED_SUFFIX,
+                appVersionCode = repo.getAppVersionCode(),
+                androidVersion = repo.getAndroidVersion(),
+                originalUrl = json.optString("originalUrl"),
+                contentId = contentId,
+                contentType = json.optString("contentType").ifEmpty { "VIDEO" },
+                title = json.optString("title"),
+                author = json.optString("author"),
+                coverUrl = json.optString("coverUrl"),
+                result = json.optString("result").ifEmpty { "success" },
+            )
+            val ok = runBlocking { repo.saveRecord(record) }
+            LogStore.log("module", "模块下载记录上报${if (ok) "成功" else "失败待补发"}：$contentId")
+            ok
+        } catch (error: Throwable) {
+            Log.w(TAG, "模块下载记录上报异常", error)
+            false
         }
     }
 }
