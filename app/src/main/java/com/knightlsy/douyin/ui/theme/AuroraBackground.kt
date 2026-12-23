@@ -46,7 +46,7 @@ import kotlin.math.sin
  * 肉眼明确看出实时流动；叠加慢频漂移与色相 A→B 缓变，轨迹不机械往复）。
  * 相位种子取墙钟，每次打开、不同时段光晕构图都不同。
  *
- * 功耗：帧率节流到约 30fps（光晕慢速运动足够）；时间状态只在 drawBehind
+ * 功耗：帧率节流到约 24fps（光晕慢速运动足够）；时间状态只在 drawBehind
  * 里读，重绘不触发重组，列表滚动不受影响；切后台暂停；系统减少动态
  * （动画时长缩放 = 0）时静止在种子构图。
  */
@@ -95,8 +95,8 @@ private val DarkBlobs = listOf(
 private const val VEIL_ALPHA_LIGHT = 0.44f
 private const val VEIL_ALPHA_DARK = 0.34f
 
-/** 帧间隔下限（ms）：约 30fps。 */
-private const val FRAME_MS = 33L
+/** 帧间隔下限（ms）：约 24fps。光晕慢速漂移，24fps 与 30fps 肉眼无差，省电优先。 */
+private const val FRAME_MS = 42L
 
 private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
