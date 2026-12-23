@@ -343,6 +343,18 @@ public final class SparkImBridge {
         return "";
     }
 
+    private static boolean isAllDigits(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            if (!Character.isDigit(value.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** uid 只留后四位，日志里能对上就行。 */
     private static String shortId(String uid) {
         if (uid == null) {
@@ -378,6 +390,11 @@ public final class SparkImBridge {
             if (n instanceof String) {
                 name = (String) n;
             }
+        }
+        /* 一对一会话 coreInfo 里若塞的是纯数字（uid/会话号），那不是名字，
+         * 不能因为非空就跳过备注/昵称查询 —— 显示优先级是备注 > 昵称 > ID。 */
+        if (!isGroup && isAllDigits(name)) {
+            name = "";
         }
         if (name.isEmpty() && !isGroup) {
             /* 个人会话的昵称不在 coreInfo 里 —— 那个字段只有群聊才有名字。

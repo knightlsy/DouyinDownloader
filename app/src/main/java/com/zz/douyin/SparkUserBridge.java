@@ -98,6 +98,16 @@ final class SparkUserBridge {
             "getRemarkName", "getNickname", "getNickName", "getName", "getDisplayName"
     };
 
+    /** getter 被混淆时退到同名字段（Kotlin 属性的 backing field 与 getter 同根）。 */
+    private static final String[] NAME_FIELDS = {
+            "remarkName", "nickname", "nickName", "name", "displayName"
+    };
+
+    /** 结果是包装对象时，往里钻一层的零参方法。 */
+    private static final String[] UNWRAP_METHODS = {
+            "getUser", "getImUser", "getUserInfo", "getData"
+    };
+
     private static final String[] LEVEL_NAMES = {"", "严格", "放宽返回类型", "放宽回调签名", "兜底探测"};
 
     /**
@@ -161,6 +171,15 @@ final class SparkUserBridge {
             return size() > MAX_CACHE;
         }
     };
+
+    /**
+     * 上次查通的组合（计划 + 仓库序号 + uid 字段名）。
+     *
+     * 没有它时每个会话都要从第一个组合试起：错误组合每次都要等满回调超时，
+     * 23 个会话就是 23 次重复踩坑，预算还可能在轮到正确组合前耗尽。
+     * 锁定后后续会话第一发就打正确组合。
+     */
+    private static volatile Winner winner;
 
     /** 最近一次链路构建的结构信息，logChain 直接读它，不用为了诊断再构建一遍。 */
     private static volatile String buildSummary = "尚未构建";
@@ -235,6 +254,21 @@ final class SparkUserBridge {
         String name = null;
         int hitLevel = 0;
 
+        Winner w = winner;
+        if (w != null && w.repoIndex < h.repositories.size()) {
+            Stat stat = new Stat();
+            String tag = "昵称 锁定组合 " + shortId(uid) + " " + w.plan.method.getName()
+                    + "/" + (w.uidFieldName == null ? "直传uid" : w.uidFieldName);
+            name = attempt(w.plan, h.repositories.get(w.repoIndex), uid, w.uidField,
+                    CALLBACK_TIMEOUT_SEC * 1000L, tag, stat);
+            if (name != null) {
+                hitLevel = Math.max(1, w.plan.level);
+            } else {
+                // 锁定组合这次没通（可能只是这个人没缓存），不解锁，继续走四级
+                why.append("锁定组合 ").append(stat.summary()).append("；");
+            }
+        }
+
         long deadline = System.currentTimeMillis() + RESOLVE_BUDGET_MS;
         for (int level = 1; level <= 3 && name == null; level++) {
             List<Plan> plans = h.plans(level);
@@ -302,6 +336,7 @@ final class SparkUserBridge {
         l4TriedUids = 0;
         l4Abandoned = false;
         l4Winner = null;
+        winner = null;
         lastDumpAt = 0L;
     }
 
@@ -644,20 +679,33 @@ final class SparkUserBridge {
 
     private static String fetchPlans(Handles h, List<Plan> plans, String uid, long deadline,
                                      Stat stat, long waitCapMs, int level) {
+        // 组合总数先算出来分预算：错误组合等满一次回调超时（5 秒）就会把
+        // 6 秒总预算吃光，正确组合排在后面永远轮不到 —— 这是「全员数字 ID」
+        // 的一条现行路径。均分后每个组合至少有机会被试到，查通的组合会被
+        // 锁定（winner），后续会话直接打它，不再均分。
+        int combosLeft = 0;
         for (Plan plan : plans) {
-            for (Object repository : h.repositories) {
+            combosLeft += h.repositories.size() * uidFieldsOf(plan).size();
+        }
+        for (Plan plan : plans) {
+            for (int repoIndex = 0; repoIndex < h.repositories.size(); repoIndex++) {
+                Object repository = h.repositories.get(repoIndex);
                 for (Field uidField : uidFieldsOf(plan)) {
                     long remain = deadline - System.currentTimeMillis();
                     if (remain <= 0) {
                         stat.budgetExhausted = true;
                         return null;
                     }
+                    long share = combosLeft > 0 ? remain / combosLeft : remain;
+                    long wait = Math.min(waitCapMs, Math.max(700L, share));
+                    wait = Math.min(wait, remain);
+                    combosLeft--;
                     String tag = "昵称 L" + level + " " + shortId(uid) + " "
                             + plan.method.getName() + "/"
                             + (uidField == null ? "直传uid" : uidField.getName());
-                    String name = attempt(plan, repository, uid, uidField,
-                            Math.min(remain, waitCapMs), tag, stat);
+                    String name = attempt(plan, repository, uid, uidField, wait, tag, stat);
                     if (name != null) {
+                        winner = new Winner(plan, repoIndex, uidField);
                         return name;
                     }
                 }
@@ -726,60 +774,116 @@ final class SparkUserBridge {
             plan.method.setAccessible(true);
             Object target = Modifier.isStatic(plan.method.getModifiers()) ? null : repository;
             result = plan.method.invoke(target, args);
-            if (result != null) {
-                HookLog.d(TAG, tag + " 同步返回了结果");
-            }
         } catch (Throwable t) {
             stat.threw++;
             HookLog.d(TAG, tag + " 调用抛异常 " + t);
             return null;
         }
 
-        if (result == null) {
-            try {
-                if (!latch.await(waitMs, TimeUnit.MILLISECONDS)) {
-                    stat.timeout++;
-                    HookLog.d(TAG, tag + " 回调超时（等了 " + waitMs + "ms）");
-                    return null;
-                }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                return null;
-            }
-            result = slot[0];
-            if (result == null) {
-                stat.noResult++;
-                HookLog.d(TAG, tag + " 回调进来了但没带对象");
-                return null;
+        /* 同步返回值不能短路回调等待。
+         *
+         * getUser 这类（请求, 回调）方法的同步返回可能是 Unit、可能是还没填好
+         * 名字的 IMUser 占位对象，真正的名字只在回调里。旧逻辑只要同步返回
+         * 非 null 就不再等回调，拿到空名字就判失败 —— 表现就是所有人查不到、
+         * 列表全是数字 ID。所以：同步结果先试着取名字，取不到继续等回调，
+         * 回调对象再取一次。 */
+        String name = extractName(result, uid, tag, stat, "同步");
+        if (name != null) {
+            return name;
+        }
+        if (slot[0] != null) {
+            name = extractName(slot[0], uid, tag, stat, "回调");
+            if (name != null) {
+                return name;
             }
         }
-
-        Object user = unwrap(result);
-        if (user == null) {
-            stat.noResult++;
-            HookLog.d(TAG, tag + " 结果里没有可用对象");
+        try {
+            if (!latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                stat.timeout++;
+                HookLog.d(TAG, tag + " 回调超时（等了 " + waitMs + "ms，同步返回 "
+                        + (result == null ? "null" : result.getClass().getName()) + "）");
+                return null;
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
             return null;
         }
+        if (slot[0] == null) {
+            stat.noResult++;
+            HookLog.d(TAG, tag + " 回调进来了但没带对象");
+            return null;
+        }
+        return extractName(slot[0], uid, tag, stat, "回调");
+    }
 
+    /**
+     * 从一次查询结果里取名字：备注 > 昵称。
+     *
+     * 依次试 getter、同名字段、Map 键、包装对象内层。取不到返回 null，
+     * 调用方继续等回调或试下一个组合。
+     */
+    private static String extractName(Object result, String uid, String tag, Stat stat,
+                                      String source) {
+        return extractName(result, uid, tag, stat, source, 0);
+    }
+
+    private static String extractName(Object result, String uid, String tag, Stat stat,
+                                      String source, int depth) {
+        if (result == null || depth > 1) {
+            return null;
+        }
+        if (result instanceof Map) {
+            Map<?, ?> map = (Map<?, ?>) result;
+            for (String key : NAME_FIELDS) {
+                String value = str(map.get(key));
+                if (!value.isEmpty()) {
+                    HookLog.d(TAG, tag + " " + source + " Map[" + key + "] 非空（"
+                            + value.length() + " 字）");
+                    return value;
+                }
+            }
+            return null;
+        }
+        Object user = unwrap(result);
+        if (user == null) {
+            return null;
+        }
         // 校验查回来的 uid 和要查的一致，避免 repository 返回默认/上一个缓存对象
         Object gotUid = SparkReflect.call(user, "getUid");
         if (gotUid instanceof String && !((String) gotUid).isEmpty() && !gotUid.equals(uid)) {
             stat.mismatch++;
-            HookLog.d(TAG, tag + " 返回了别人：要 " + shortId(uid)
+            HookLog.d(TAG, tag + " " + source + " 返回了别人：要 " + shortId(uid)
                     + " 得到 " + shortId(String.valueOf(gotUid)) + "，跳过");
             return null;
         }
-
         for (String getter : NAME_GETTERS) {
             String value = str(SparkReflect.call(user, getter));
             if (!value.isEmpty()) {
-                HookLog.d(TAG, tag + " " + getter + " 非空（" + value.length()
+                HookLog.d(TAG, tag + " " + source + " " + getter + " 非空（" + value.length()
                         + " 字），对象类型 " + user.getClass().getName());
                 return value;
             }
         }
+        for (String field : NAME_FIELDS) {
+            String value = str(SparkReflect.field(user, field));
+            if (!value.isEmpty()) {
+                HookLog.d(TAG, tag + " " + source + " 字段 " + field + " 非空（" + value.length()
+                        + " 字），对象类型 " + user.getClass().getName());
+                return value;
+            }
+        }
+        for (String method : UNWRAP_METHODS) {
+            Object inner = SparkReflect.call(user, method);
+            if (inner != null && inner != user) {
+                String value = extractName(inner, uid, tag, stat, source, depth + 1);
+                if (value != null) {
+                    return value;
+                }
+            }
+        }
         stat.emptyName++;
-        HookLog.d(TAG, tag + " 拿到对象（" + user.getClass().getName() + "）但候选 getter 都是空的");
+        HookLog.d(TAG, tag + " " + source + " 拿到对象（" + user.getClass().getName()
+                + "）但备注/昵称都是空的");
         return null;
     }
 
@@ -1134,6 +1238,21 @@ final class SparkUserBridge {
             return "?";
         }
         return uid.length() <= 4 ? uid : uid.substring(uid.length() - 4);
+    }
+
+    /** 查通一次的组合，后续会话优先复用。 */
+    private static final class Winner {
+        final Plan plan;
+        final int repoIndex;
+        final Field uidField;
+        final String uidFieldName;
+
+        Winner(Plan plan, int repoIndex, Field uidField) {
+            this.plan = plan;
+            this.repoIndex = repoIndex;
+            this.uidField = uidField;
+            this.uidFieldName = uidField == null ? null : uidField.getName();
+        }
     }
 
     /** 一次构建、多次使用的方法句柄。 */
