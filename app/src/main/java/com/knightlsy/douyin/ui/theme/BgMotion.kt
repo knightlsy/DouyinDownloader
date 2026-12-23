@@ -38,7 +38,8 @@ import kotlin.math.roundToInt
  * ## 全局约束（规范末节）
  * - 进入慢 / 退出快：[ENTER_MS] / [EXIT_MS]
  * - 位移上限 [MAX_TRANSLATION]：超过就是浮夸的滑动，不是「轻」
- * - 不用无限循环动画：省电，也不干扰阅读
+ * - 不用无限循环动画：省电，也不干扰阅读（唯一例外：背景光晕
+ *   AuroraBackground，用户明确要求实时流动，30fps 节流+后台暂停）
  * - 所有形变只改 scale / translation / radius / alpha / color，
  *   且走 graphicsLayer（draw 阶段），不触发 measure/layout 掉帧
  */

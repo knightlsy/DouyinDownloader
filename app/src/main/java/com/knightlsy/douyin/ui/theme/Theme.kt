@@ -19,9 +19,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
@@ -382,42 +379,17 @@ fun DouyinDownloaderTheme(
                 Modifier
                     .fillMaxSize()
                     .background(tokens.paper)
-                    // 极淡中性柔光：只给液态玻璃「可透之物」，不是主视觉。
-                    // 两团无边界径向光（右上偏冷、左下偏暖，alpha ≤12%），
-                    // 禁止橙色/极光渐变作主视觉的纪律下这是上限。
-                    .drawBehind {
-                        val glowA = if (darkTheme) GlowWarmDark else GlowWarmLight
-                        val glowB = if (darkTheme) GlowAmberDark else GlowAmberLight
-                        val r1 = size.minDimension * 0.9f
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                listOf(glowA, Color.Transparent),
-                                center = Offset(size.width * 0.92f, size.height * 0.02f),
-                                radius = r1,
-                            ),
-                            radius = r1,
-                            center = Offset(size.width * 0.92f, size.height * 0.02f),
-                        )
-                        val r2 = size.minDimension * 0.8f
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                listOf(glowB, Color.Transparent),
-                                center = Offset(size.width * 0.02f, size.height * 0.42f),
-                                radius = r2,
-                            ),
-                            radius = r2,
-                            center = Offset(size.width * 0.02f, size.height * 0.42f),
-                        )
-                    }
             ) {
-                // 壁纸层：48×48 拉伸铺满，等效重度模糊。
-                //
-                // 遮罩比例决定「看不看得出」：
-                //   0.88 → 壁纸只贡献 12%，在浅色壁纸上等于零，用户会以为功能坏了
-                //   0.70 → 贡献 30%，能明显看出色温与构图，同时文字对比度仍然够
-                // 原来写 0.88 过于保守，叠上各 Screen 的不透明底，效果彻底归零。
+                // 背景层：自定义背景图开启时以它为准（光晕关闭，避免双重背景
+                // 互相污染）；否则流动光晕 + 玻璃层（AuroraBackground）。
                 val art = wallpaper.backdrop
                 if (wallpaperMood && art != null) {
+                    // 壁纸层：48×48 拉伸铺满，等效重度模糊。
+                    //
+                    // 遮罩比例决定「看不看得出」：
+                    //   0.88 → 壁纸只贡献 12%，在浅色壁纸上等于零，用户会以为功能坏了
+                    //   0.70 → 贡献 30%，能明显看出色温与构图，同时文字对比度仍然够
+                    // 原来写 0.88 过于保守，叠上各 Screen 的不透明底，效果彻底归零。
                     Image(
                         bitmap = art,
                         contentDescription = null,
@@ -429,6 +401,8 @@ fun DouyinDownloaderTheme(
                             .fillMaxSize()
                             .background(tokens.paper.copy(alpha = 0.70f))
                     )
+                } else {
+                    AuroraBackground(darkTheme = darkTheme, paper = tokens.paper)
                 }
                 content()
             }
