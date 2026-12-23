@@ -637,7 +637,7 @@ class VideoRepository {
         return ContentRange(start, end, total)
     }
 
-    /** 解析 416 的 `bytes */total`，拿不到返回 -1。 */
+    /** 解析 416 的 bytes 星号/total，拿不到返回 -1。 */
     private fun parse416Total(header: String?): Long {
         val value = header?.trim() ?: return -1L
         if (!value.startsWith("bytes */")) return -1L
@@ -677,7 +677,7 @@ class VideoRepository {
      *   最终抛的是最后一次的错误，不残留旧错误。
      * - .part 已完整（长度 == meta 总长，上轮发布/转码失败留下的）
      *   先校验文件头直接复用，不发 Range 请求，避免 416 把整份删掉。
-     * - 416 时用 `bytes */total` 核对：本地恰好完整就复用，
+     * - 416 时用 bytes 星号/total 核对：本地恰好完整就复用，
      *   否则才作废重下。
      */
     private suspend fun downloadToPart(
