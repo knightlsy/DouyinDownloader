@@ -192,7 +192,7 @@ fun LogScreen(
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 20.dp),
+        contentPadding = PaddingValues(bottom = 96.dp),
     ) {
         item {
             Column(

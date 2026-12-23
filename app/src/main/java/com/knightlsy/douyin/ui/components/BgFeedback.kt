@@ -218,7 +218,7 @@ fun BgBottomSheet(
                         .padding(bottom = 10.dp)
                         .heightIn(max = maxHeight * 0.72f)
                         .bgGlassSurface(BgRadius.r4, BgGlassTier.STRUCTURAL)
-                        .background(c.surface.copy(alpha = 0.94f), RoundedCornerShape(BgRadius.r4))
+                        .background(c.surface.copy(alpha = 0.88f), RoundedCornerShape(BgRadius.r4))
                         .pressable(onClick = {}, pressedScale = 1f, role = null)
                         .padding(horizontal = 12.dp, vertical = 12.dp),
                 ) {

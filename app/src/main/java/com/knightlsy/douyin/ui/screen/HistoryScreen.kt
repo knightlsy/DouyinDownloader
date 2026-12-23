@@ -617,7 +617,7 @@ fun HistoryScreen(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 96.dp),
                     ) {
                         items(items, key = { it.id }) { item ->
                             HistoryItemRow(

@@ -369,7 +369,7 @@ fun SparkScreen() {
             start = BgSpace.gutter,
             end = BgSpace.gutter,
             top = 10.dp,
-            bottom = 40.dp,
+            bottom = 112.dp,
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {

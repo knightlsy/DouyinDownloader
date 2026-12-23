@@ -227,7 +227,7 @@ fun MainScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             state = listState,
-            contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(top = 14.dp, bottom = 104.dp),
         ) {
             // ── 头部 + 解析 ──
             item {

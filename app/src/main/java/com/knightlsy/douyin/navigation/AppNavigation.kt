@@ -7,11 +7,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -21,6 +20,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -42,6 +42,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,12 +53,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -67,8 +78,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knightlsy.douyin.data.DownloadStatus
-import com.knightlsy.douyin.ui.components.BgGlassTier
-import com.knightlsy.douyin.ui.components.bgGlassSurface
+import com.knightlsy.douyin.ui.components.bgHazeGlass
+import com.knightlsy.douyin.ui.components.rememberBgHaze
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import com.knightlsy.douyin.ui.components.pressable
 import com.knightlsy.douyin.ui.screen.AboutScreen
 import com.knightlsy.douyin.ui.screen.HistoryScreen
@@ -77,7 +93,6 @@ import com.knightlsy.douyin.ui.screen.MainScreen
 import com.knightlsy.douyin.ui.screen.SettingsScreen
 import com.knightlsy.douyin.ui.screen.SparkScreen
 import com.knightlsy.douyin.ui.theme.BgMotion
-import com.knightlsy.douyin.ui.theme.BgRadius
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.CjkTabLabel
 import com.knightlsy.douyin.ui.theme.LocalBgColors
@@ -181,19 +196,17 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     // 键盘弹起时底栏收起，内容区 imePadding 顶起，不盖输入框
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val reducedMotion = rememberReducedMotion()
-    // 底栏让位跟底栏滑出同一条 spring 平滑收放，不再 84→0 二值跳变；
-    // imePadding 随键盘 insets 动画增长，两者同向过渡不打架。
-    val dockClearance by animateDpAsState(
-        targetValue = if (imeVisible) 0.dp else DockClearance,
-        animationSpec = if (reducedMotion) snap() else DockSpring,
-        label = "dock_clearance",
-    )
+    // Dock 是悬浮毛玻璃：内容全高铺到 Dock 背后被虚化透出，
+    // 不再用底部 padding 把滚动内容硬切在 Dock 上方（截图里那圈
+    // 实色底带就是 84dp 让位区）。最后一行靠各页滚动内边距滚出。
+    val haze = rememberBgHaze()
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
             Modifier
                 .widthIn(max = 640.dp)
                 .fillMaxSize()
+                .hazeSource(haze)
                 .safeDrawingPadding(),
         ) {
             // 三级页返回行：日志页自带返回行（onBack 接线），
@@ -208,9 +221,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
             Box(
                 Modifier
                     .weight(1f)
-                    .imePadding()
-                    // 给浮动底栏让位：内容滚到最底也不被胶囊盖住
-                    .padding(bottom = dockClearance),
+                    .imePadding(),
             ) {
                 val screenStates = rememberSaveableStateHolder()
                 AnimatedContent(
@@ -312,6 +323,7 @@ fun AppNavigation(mainViewModel: MainViewModel) {
             },
         ) {
             DockBar(
+                haze = haze,
                 currentRoute = tabRouteOf(currentScreen, sparkFrom),
                 onSelect = { route ->
                     if (route != currentScreen) currentScreen = route
@@ -327,17 +339,12 @@ fun AppNavigation(mainViewModel: MainViewModel) {
     }
 }
 
-/** 内容区底部给胶囊栏的让位：栏高 58 + 底边距 14 + 呼吸 12。 */
-private val DockClearance = 84.dp
+/** 各页滚动内容底部内边距需 ≥ 此值，最后一行才能滚到 Dock 上方。 */
+private const val DockClearanceDp = 96
 
 /** 页面转场：固定 320ms 横向平移（理由见旧版注释：无手势输入，spring 尾段拖沓）。 */
 private val PageSlideTween = tween<IntOffset>(320, easing = FastOutSlowInEasing)
 
-/** 底栏选中胶囊与文字共用的 spring（临界阻尼，可中途反向续接）。 */
-private val DockSpring = BgMotion.liquidSpring<Dp>(
-    dampingRatio = 1f,
-    stiffness = Spring.StiffnessMediumLow,
-)
 private val DockTextSpring = BgMotion.liquidSpring<Color>(
     dampingRatio = 1f,
     stiffness = Spring.StiffnessMediumLow,
@@ -374,54 +381,216 @@ private fun ChildBackRow(label: String, onBack: () -> Unit) {
 }
 
 /**
- * 浮动胶囊底栏（样机 .dock）：液态玻璃结构面、整栏胶囊，
- * 选中格一块灰胶囊平滑滑动，文字提亮；不参与页面转场。
+ * 浮动胶囊底栏：iOS 26 Liquid Glass 质感的悬浮毛玻璃。
  *
- * 固定高 58dp：内部 BoxWithConstraints/Row 全是 fillMaxSize 链，
- * heightIn(min=) 会撑满父容器（2026-12-23 Tab 事故），绝不能改。
+ * - 本体用 Haze 真采样模糊（bgHazeGlass）：背后滚动内容透出并虚化，
+ *   底色不透明度约 66%，比旧结构面稍实；无整宽实色底带，
+ *   内容从 Dock 两侧与下方透过。
+ * - 边缘光：顶部细亮边 + 底部微暗边用纵向渐变描边模拟折射高光，
+ *   再叠顶部内高光短渐变。Compose 无真折射，这是模拟。
+ * - 选中指示器是液态水滴：点按时弹簧流动过去并拉伸回弹；
+ *   按住可左右拖动跟随手指，速度越快横向拉伸越明显、纵向微压，
+ *   松手吸附最近 tab（拖出范围也吸附最近，不回弹原位），
+ *   吸附带欠阻尼回弹 + 轻触感。拖动中文字颜色按水滴距离渐变。
+ * - 手势在整栏统一接管（点按与拖动同一 pointerInput），
+ *   横向拖动消费事件，不触发页面横滑/列表滚动。
+ * - 减少动态时：无拉伸、无回弹，直接吸附切换。
+ *
+ * 固定高 58dp：内部 fillMaxSize 链，heightIn(min=) 会撑满父容器
+ * （2026-12-23 Tab 事故），绝不能改。
+ *
+ * 手感参数（方便调）：吸附弹簧 stiffness=320、dampingRatio=0.58；
+ * 拉伸系数 scaleX = 1 + min(|速度|/5200, 0.38)，scaleY 反向微压至 0.90。
  */
 @Composable
 private fun DockBar(
+    haze: HazeState,
     currentRoute: String,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = LocalBgColors.current
+    val reducedMotion = rememberReducedMotion()
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val selectedIndex = MainTabs
+        .indexOfFirst { it.first == currentRoute }
+        .coerceAtLeast(0)
+
     Box(
         modifier
             .height(58.dp)
-            .bgGlassSurface(BgRadius.r4, BgGlassTier.STRUCTURAL)
+            .shadow(
+                elevation = 18.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.10f),
+                spotColor = Color.Black.copy(alpha = 0.14f),
+            )
+            .bgHazeGlass(
+                haze = haze,
+                radius = 29.dp,
+                blurRadius = 28.dp,
+                backgroundAlpha = 0.66f,
+            )
+            // 折射边缘光模拟：上亮下暗的渐变发丝描边
+            .border(
+                width = 0.8.dp,
+                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                    colors = listOf(
+                        c.glassEdge.copy(alpha = 0.95f),
+                        c.glassEdge.copy(alpha = 0.25f),
+                        c.ink.copy(alpha = 0.10f),
+                    ),
+                ),
+                shape = CircleShape,
+            )
             .padding(6.dp),
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
+            val tabWidthPx = with(LocalDensity.current) { (maxWidth / MainTabs.size).toPx() }
             val tabWidth = maxWidth / MainTabs.size
-            val selectedIndex = MainTabs
-                .indexOfFirst { it.first == currentRoute }
-                .coerceAtLeast(0)
-            val pillX by animateDpAsState(
-                targetValue = tabWidth * selectedIndex,
-                animationSpec = DockSpring,
-                label = "dock_pill_x",
-            )
-            // 选中胶囊
+            // 水滴左缘位置（px）。Animatable 自带速度，拉伸量由速度导出，
+            // 点按流动、拖动跟随、吸附回弹共用同一物理量。
+            val pillX = remember { Animatable(0f) }
+            var dragging by remember { mutableStateOf(false) }
+            var placed by remember { mutableStateOf(false) }
+
+            // 点按/外部切换：水滴弹簧流向目标格（欠阻尼，回弹感）
+            LaunchedEffect(selectedIndex, tabWidthPx) {
+                if (dragging || tabWidthPx <= 0f) return@LaunchedEffect
+                val target = tabWidthPx * selectedIndex
+                if (!placed || reducedMotion) {
+                    pillX.snapTo(target)
+                    placed = true
+                } else {
+                    pillX.animateTo(
+                        target,
+                        spring(dampingRatio = 0.58f, stiffness = 320f),
+                    )
+                }
+            }
+
+            // 液态水滴指示器：半透明填充透出底下文字轮廓，
+            // 边缘渐变描边 + 顶部内高光模拟液态玻璃折射；
+            // 拉伸随速度，形变锚点在水滴中心。
             Box(
                 Modifier
-                    .offset(x = pillX)
+                    .offset(x = with(LocalDensity.current) { pillX.value.toDp() })
                     .width(tabWidth)
                     .height(maxHeight)
+                    .graphicsLayer {
+                        val v = if (reducedMotion) 0f else abs(pillX.velocity)
+                        val stretch = (v / 5200f).coerceAtMost(0.38f)
+                        scaleX = 1f + stretch
+                        scaleY = 1f - stretch * 0.26f
+                        transformOrigin = TransformOrigin(0.5f, 0.5f)
+                    }
                     .clip(CircleShape)
-                    .background(c.ink.copy(alpha = 0.10f)),
+                    .background(c.ink.copy(alpha = 0.10f))
+                    .border(
+                        width = 0.8.dp,
+                        brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                            colors = listOf(
+                                c.glassEdge.copy(alpha = 0.9f),
+                                c.glassEdge.copy(alpha = 0.15f),
+                                c.ink.copy(alpha = 0.08f),
+                            ),
+                        ),
+                        shape = CircleShape,
+                    ),
             )
+
+            // 文字层：颜色按水滴中心与本格中心的距离渐变，
+            // 拖动经过时逐格提亮，不跳变。
             Row(Modifier.fillMaxSize()) {
-                MainTabs.forEach { (route, label) ->
+                MainTabs.forEachIndexed { index, (route, label) ->
+                    val center = tabWidthPx * (index + 0.5f)
+                    val pillCenter = pillX.value + tabWidthPx / 2f
+                    val proximity = if (tabWidthPx > 0f) {
+                        (1f - abs(pillCenter - center) / tabWidthPx).coerceIn(0f, 1f)
+                    } else if (index == selectedIndex) 1f else 0f
                     DockItem(
                         label = label,
-                        selected = route == currentRoute,
+                        selected = index == selectedIndex,
+                        textColor = lerp(c.inkInactive, c.ink, proximity),
                         modifier = Modifier.weight(1f),
                         onClick = { onSelect(route) },
                     )
                 }
             }
+
+            // 手势层：整栏统一接管点按与横向拖动。
+            // 按下先不消费位移判定；超过触摸阈值进入拖动并消费，
+            // 水滴中心跟随手指（夹在首尾格中心之间）；
+            // 松手吸附最近格并切换。未拖动则按落点格点按切换。
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(tabWidthPx, reducedMotion) {
+                        if (tabWidthPx <= 0f) return@pointerInput
+                        val slop = viewConfiguration.touchSlop
+                        awaitPointerEventScope {
+                            while (true) {
+                                val down = awaitPointerEvent().changes
+                                    .firstOrNull { it.changedToDown() } ?: continue
+                                val downX = down.position.x
+                                var dragged = false
+                                var upX = downX
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes
+                                        .firstOrNull { it.id == down.id } ?: break
+                                    upX = change.position.x
+                                    if (!change.pressed) break
+                                    if (!dragged && abs(change.position.x - downX) > slop) {
+                                        dragged = true
+                                        dragging = true
+                                        scope.launch { pillX.stop() }
+                                    }
+                                    if (dragged) {
+                                        change.consume()
+                                        val target = (change.position.x - tabWidthPx / 2f)
+                                            .coerceIn(0f, tabWidthPx * (MainTabs.size - 1))
+                                        scope.launch { pillX.snapTo(target) }
+                                    }
+                                }
+                                if (dragged) {
+                                    dragging = false
+                                    val nearest = (pillX.value / tabWidthPx)
+                                        .roundToInt()
+                                        .coerceIn(0, MainTabs.size - 1)
+                                    if (nearest != selectedIndex) {
+                                        haptic.performHapticFeedback(
+                                            HapticFeedbackType.TextHandleMove
+                                        )
+                                        onSelect(MainTabs[nearest].first)
+                                    } else {
+                                        // 吸附回原格也要有回弹
+                                        scope.launch {
+                                            if (reducedMotion) {
+                                                pillX.snapTo(tabWidthPx * nearest)
+                                            } else {
+                                                pillX.animateTo(
+                                                    tabWidthPx * nearest,
+                                                    spring(
+                                                        dampingRatio = 0.58f,
+                                                        stiffness = 320f,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    val tapped = (upX / tabWidthPx).toInt()
+                                        .coerceIn(0, MainTabs.size - 1)
+                                    if (tapped != selectedIndex) {
+                                        onSelect(MainTabs[tapped].first)
+                                    }
+                                }
+                            }
+                        }
+                    },
+            )
         }
     }
 }
@@ -430,23 +599,18 @@ private fun DockBar(
 private fun DockItem(
     label: String,
     selected: Boolean,
+    textColor: Color,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val c = LocalBgColors.current
-    val textColor by animateColorAsState(
-        targetValue = if (selected) c.ink else c.inkInactive,
-        animationSpec = DockTextSpring,
-        label = "dock_text_color",
-    )
     Box(
         modifier
             .fillMaxSize()
             .semantics {
                 role = Role.Tab
                 this.selected = selected
-            }
-            .pressable(onClick = onClick, role = null),
+                onClick { onClick(); true }
+            },
         contentAlignment = Alignment.Center,
     ) {
         Text(

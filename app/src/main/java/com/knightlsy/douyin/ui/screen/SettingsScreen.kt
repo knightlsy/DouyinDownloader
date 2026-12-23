@@ -466,7 +466,7 @@ fun SettingsScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = BgSpace.gutter)
-            .padding(top = 10.dp, bottom = 40.dp)
+            .padding(top = 10.dp, bottom = 112.dp)
     ) {
         // ── 大标题 + 副标题（样机 scr-settings）──
         Text(

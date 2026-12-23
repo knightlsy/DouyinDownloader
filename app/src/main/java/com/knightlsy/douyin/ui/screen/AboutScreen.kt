@@ -200,7 +200,7 @@ fun AboutScreen() {
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(top = 28.dp, bottom = 40.dp),
+                .padding(top = 28.dp, bottom = 112.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             // 居中大图标 + 应用名 + 版本
