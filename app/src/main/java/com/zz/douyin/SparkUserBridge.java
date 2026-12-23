@@ -98,6 +98,16 @@ final class SparkUserBridge {
             "getRemarkName", "getNickname", "getNickName", "getName", "getDisplayName"
     };
 
+    /** getter 被混淆时退到同名字段（Kotlin 属性的 backing field 与 getter 同根）。 */
+    private static final String[] NAME_FIELDS = {
+            "remarkName", "nickname", "nickName", "name", "displayName"
+    };
+
+    /** 结果是包装对象时，往里钻一层的零参方法。 */
+    private static final String[] UNWRAP_METHODS = {
+            "getUser", "getImUser", "getUserInfo", "getData"
+    };
+
     private static final String[] LEVEL_NAMES = {"", "严格", "放宽返回类型", "放宽回调签名", "兜底探测"};
 
     /**
@@ -121,7 +131,7 @@ final class SparkUserBridge {
     private static final long L4_BUDGET_MS = 3_000L;
 
     /** L4 探测单个方法时最多等回调多久。远小于正式查询：这一级是在「试」，不是在「查」。 */
-    private static final long L4_PROBE_WAIT_MS = 250L;
+    private static final long L4_PROBE_WAIT_MS = 1_000L;
 
     /** L4 整个进程最多对几个会话试。 */
     private static final int L4_MAX_UIDS = 5;
@@ -162,6 +172,15 @@ final class SparkUserBridge {
         }
     };
 
+    /**
+     * 上次查通的组合（计划 + 仓库序号 + uid 字段名）。
+     *
+     * 没有它时每个会话都要从第一个组合试起：错误组合每次都要等满回调超时，
+     * 23 个会话就是 23 次重复踩坑，预算还可能在轮到正确组合前耗尽。
+     * 锁定后后续会话第一发就打正确组合。
+     */
+    private static volatile Winner winner;
+
     /** 最近一次链路构建的结构信息，logChain 直接读它，不用为了诊断再构建一遍。 */
     private static volatile String buildSummary = "尚未构建";
 
@@ -178,6 +197,9 @@ final class SparkUserBridge {
 
     /** 上次签名 dump 的时间戳。 */
     private static volatile long lastDumpAt;
+
+    /** Builder 构造日志只发一次，planOf 对每个方法都会走到这里。 */
+    private static volatile boolean builderLogged;
 
     private SparkUserBridge() {
     }
@@ -235,6 +257,21 @@ final class SparkUserBridge {
         String name = null;
         int hitLevel = 0;
 
+        Winner w = winner;
+        if (w != null && w.repoIndex < h.repositories.size()) {
+            Stat stat = new Stat();
+            String tag = "昵称 锁定组合 " + shortId(uid) + " " + w.plan.method.getName()
+                    + "/" + (w.uidFieldName == null ? "直传uid" : w.uidFieldName);
+            name = attempt(w.plan, h.repositories.get(w.repoIndex), uid, w.uidField,
+                    CALLBACK_TIMEOUT_SEC * 1000L, tag, stat);
+            if (name != null) {
+                hitLevel = Math.max(1, w.plan.level);
+            } else {
+                // 锁定组合这次没通（可能只是这个人没缓存），不解锁，继续走四级
+                why.append("锁定组合 ").append(stat.summary()).append("；");
+            }
+        }
+
         long deadline = System.currentTimeMillis() + RESOLVE_BUDGET_MS;
         for (int level = 1; level <= 3 && name == null; level++) {
             List<Plan> plans = h.plans(level);
@@ -278,8 +315,11 @@ final class SparkUserBridge {
             return name;
         }
 
-        recordMiss(uid);
-        HookLog.w(TAG, "昵称 uid=" + shortId(uid) + " 四级全失败 · " + why
+        // 预算耗尽型失败不是「查过且没有」，不记 30 秒负缓存，刷新立刻能重查
+        if (why.indexOf("预算耗尽") < 0) {
+            recordMiss(uid);
+        }
+        HookLog.wMust(TAG, "昵称 uid=" + shortId(uid) + " 四级全失败 · " + why
                 + "（" + (NEGATIVE_TTL_MS / 1000) + " 秒后重查）");
         return null;
     }
@@ -302,6 +342,7 @@ final class SparkUserBridge {
         l4TriedUids = 0;
         l4Abandoned = false;
         l4Winner = null;
+        winner = null;
         lastDumpAt = 0L;
     }
 
@@ -325,7 +366,8 @@ final class SparkUserBridge {
 
     private static Handles handles(ClassLoader loader) {
         Handles h = handles;
-        if (h != null) {
+        if (h != null && !(h.instanceMissing
+                && System.currentTimeMillis() - h.builtAt > BROKEN_RETRY_MS)) {
             return h;
         }
         long now = System.currentTimeMillis();
@@ -333,7 +375,8 @@ final class SparkUserBridge {
             return null;
         }
         synchronized (LOCK) {
-            if (handles != null) {
+            if (handles != null && !(handles.instanceMissing
+                    && System.currentTimeMillis() - handles.builtAt > BROKEN_RETRY_MS)) {
                 return handles;
             }
             now = System.currentTimeMillis();
@@ -367,11 +410,20 @@ final class SparkUserBridge {
              * 多一个构造出来的实例就多一条能查通的路径。
              */
             List<Object> repositories = new ArrayList<>();
-            Object instance = SparkReflect.singleton(CLS_REPO, loader);
+            // 实例来源逐项记诊断：类在不在、单例字段叫什么、构造为何失败，
+            // 三种失败分开写，下一轮日志一屏分诊，不再一句「都不行」。
+            StringBuilder instDiag = new StringBuilder();
+            Object instance = SparkReflect.singletonOf(repoClass);
             if (instance != null) {
                 repositories.add(instance);
+                instDiag.append("单例=拿到");
+            } else {
+                instDiag.append("单例=无（INSTANCE字段")
+                        .append(hasField(repoClass, "INSTANCE") ? "在但值空" : "不在")
+                        .append("，自类型静态字段=").append(selfFieldNames(repoClass)).append("）");
             }
             boolean hasCtor = false;
+            String ctorWhy;
             try {
                 Constructor<?> ctor = repoClass.getDeclaredConstructor();
                 ctor.setAccessible(true);
@@ -380,12 +432,30 @@ final class SparkUserBridge {
                     repositories.add(fresh);
                     hasCtor = true;
                 }
-            } catch (Throwable ignored) {
+                ctorWhy = fresh == null ? "构造返回 null" : "构造=拿到";
+            } catch (Throwable t) {
+                ctorWhy = "构造失败=" + t.getClass().getSimpleName();
             }
+            instDiag.append("，").append(ctorWhy);
             if (repositories.isEmpty()) {
-                buildSummary = "拿不到 IMUserRepository 实例（INSTANCE 和无参构造都不行）";
-                return null;
+                // 拿不到实例不等于查不了：样本里 getUser 等查询方法本身是
+                // static，attempt 对静态方法传 null 接收者即可。放一个 null
+                // 占位继续构建，非静态计划会在 attempt 里抛异常被逐个跳过。
+                boolean hasStatic = false;
+                for (Method m : repoClass.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) && m.getParameterTypes().length == 2) {
+                        hasStatic = true;
+                        break;
+                    }
+                }
+                if (!hasStatic) {
+                    buildSummary = "拿不到 IMUserRepository 实例且无静态查询方法 · " + instDiag;
+                    return null;
+                }
+                repositories.add(null);
+                instDiag.append("，无实例走静态方法");
             }
+            HookLog.i(TAG, "昵称实例来源 · " + instDiag);
 
             Class<?> imUser = SparkReflect.findClass(CLS_IM_USER, loader);
             Class<?> function1 = SparkReflect.findClass(CLS_FUNCTION1, loader);
@@ -415,19 +485,29 @@ final class SparkUserBridge {
                 if (!"getUser".equals(m.getName())) {
                     continue;
                 }
-                Plan plan = planOf(m, 0, function1, new StringBuilder());
+                StringBuilder l0Why = new StringBuilder();
+                Plan plan = planOf(m, 0, function1, l0Why);
                 if (plan != null) {
                     l0.add(plan);
                     taken.add(m);
+                } else {
+                    // 明文 getUser 在却建不了计划：原因必须出声。第三轮真机
+                    // 就是栽在这里——UserRequestParam 没有声明构造器，
+                    // planOf 静默返回 null，L0/L1 全是 0 还看不出为什么。
+                    HookLog.wMust(TAG, "昵称链路 · 明文 getUser 在但计划构建失败："
+                            + l0Why);
                 }
             }
             if (!l0.isEmpty()) {
-                HookLog.i(TAG, "昵称链路 · 明文方法 getUser 直接命中 " + l0.size() + " 个，跳过四级匹配");
-                return new Handles(repositories, l0, null, null, null, "", "", "", "");
+                // 明文 getUser 排最优先，但绝不短路后面的四级：以前真正查通的
+                // 是 L3，L0 一旦命中就切断 L3、且 Handles 里塞 null 会让
+                // resolve 在 level=2 时 NPE 丢会话。getUser 查不通必须有兜底。
+                HookLog.i(TAG, "昵称链路 · 明文方法 getUser 命中 " + l0.size()
+                        + " 个，排最优先，四级兜底照常构建");
             }
 
             // ── L1 严格：返回 IMUser + 第二参数 Function1（原来的规则） ──
-            List<Plan> l1 = new ArrayList<>();
+            List<Plan> l1 = new ArrayList<>(l0);
             for (Method m : all) {
                 Class<?>[] types = m.getParameterTypes();
                 if (types.length == 2
@@ -515,6 +595,15 @@ final class SparkUserBridge {
                             .append(" 不是接口，没法用代理；");
                     continue;
                 }
+                if (Collection.class.isAssignableFrom(types[1])
+                        || Map.class.isAssignableFrom(types[1])) {
+                    // LJFF(String, List) 这种第二参数是集合不是回调，
+                    // 直传 uid 只会抛异常，还白吃 L4 预算排在最前面。
+                    continue;
+                }
+                if (m.getName().startsWith("delete")) {
+                    continue;
+                }
                 l4.add(m);
             }
             if (notTwoArgs > 0) {
@@ -523,7 +612,7 @@ final class SparkUserBridge {
             }
 
             StringBuilder sb = new StringBuilder();
-            sb.append("仓库实例 ").append(repositories.size()).append(" 个（INSTANCE=")
+            sb.append("仓库实例 ").append(repositories.size()).append(" 个（单例=")
                     .append(instance != null).append(" 构造=").append(hasCtor)
                     .append("），声明方法 ").append(all.size())
                     .append(" 个 · L1=").append(l1.size())
@@ -540,13 +629,38 @@ final class SparkUserBridge {
             }
             buildSummary = sb.toString();
 
+            buildSummary = "L0明文=" + l0.size() + " · " + sb.toString();
             return new Handles(repositories, l1, l2, l3, l4,
-                    why1.toString(), why2.toString(), why3.toString(), why4.toString());
+                    why1.toString(), why2.toString(), why3.toString(), why4.toString(),
+                    instance == null);
         } catch (Throwable t) {
             buildSummary = "构建抛异常 " + t;
             HookLog.e(TAG, "构建昵称查询链路失败", t);
             return null;
         }
+    }
+
+    private static boolean hasField(Class<?> c, String name) {
+        try {
+            c.getDeclaredField(name);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 自类型静态字段名清单（单例字段被混淆改名时日志里能直接看到新名）。 */
+    private static String selfFieldNames(Class<?> c) {
+        StringBuilder sb = new StringBuilder();
+        for (Field f : c.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) && f.getType() == c) {
+                if (sb.length() > 0) {
+                    sb.append('/');
+                }
+                sb.append(f.getName());
+            }
+        }
+        return sb.length() == 0 ? "无" : sb.toString();
     }
 
     private static Plan firstNonEmpty(List<Plan> a, List<Plan> b, List<Plan> c) {
@@ -572,6 +686,11 @@ final class SparkUserBridge {
             why.append(method.getName()).append(" 参数个数 ").append(types.length).append("；");
             return null;
         }
+        // 回调代理必须实现方法实际声明的第二参数类型：按类名找的 Function1
+        // 若与宿主类加载器不一致，代理传进去直接 argument type mismatch。
+        if (types[1].isInterface()) {
+            callbackType = types[1];
+        }
         if (callbackType == null) {
             why.append(method.getName()).append(" 的回调接口类没找到；");
             return null;
@@ -585,12 +704,27 @@ final class SparkUserBridge {
                     .append(" 不是可构造的请求对象；");
             return null;
         }
+        boolean hasCtor = true;
         try {
             Constructor<?> ctor = first.getDeclaredConstructor();
             ctor.setAccessible(true);
         } catch (Throwable t) {
+            hasCtor = false;
+        }
+        if (!hasCtor) {
+            /* UserRequestParam 这一类请求对象没有声明构造器：41.7.0 样本
+             * dex 核过，类里只有字段、零方法，Builder.<init> 是裸分配
+             * （new-instance 后直接调 Object.<init>）再逐字段填默认值
+             * （source=""、scene=CACHE_DB_NET、LJII=true、时间戳）。
+             * 反射 getDeclaredConstructor 必然失败，于是所有
+             * (UserRequestParam, Function1) 方法的计划全被拒，L0/L1=0。
+             * 正道是走它自己的 Builder：setUid/setScene 都是明文。 */
+            Plan viaBuilder = planViaBuilder(method, level, callbackType, first, why);
+            if (viaBuilder != null) {
+                return viaBuilder;
+            }
             why.append(method.getName()).append(" 的请求对象 ").append(first.getName())
-                    .append(" 没有无参构造；");
+                    .append(" 没有无参构造也没有可用 Builder；");
             return null;
         }
         List<Field> uidFields = new ArrayList<>();
@@ -615,6 +749,89 @@ final class SparkUserBridge {
             return pa == pb ? 0 : (pa ? -1 : 1);
         });
         return new Plan(level, method, callbackType, first, uidFields, sceneField);
+    }
+
+    /**
+     * 请求对象没有无参构造时，找它的 Builder 构造计划。
+     *
+     * 认结构不认混淆名：嵌套类里找「无参构造 + build() 返回请求类型 +
+     * setUid(String)」的那个。setScene(枚举) 有就用，没有就退回字段填 scene。
+     */
+    private static Plan planViaBuilder(Method method, int level, Class<?> callbackType,
+                                       Class<?> first, StringBuilder why) {
+        List<Class<?>> candidates = new ArrayList<>();
+        try {
+            candidates.addAll(Arrays.asList(first.getDeclaredClasses()));
+        } catch (Throwable ignored) {
+        }
+        try {
+            candidates.add(Class.forName(first.getName() + "$Builder", false,
+                    first.getClassLoader()));
+        } catch (Throwable ignored) {
+        }
+        for (Class<?> builder : candidates) {
+            try {
+                Constructor<?> ctor = builder.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                Method build = null;
+                Method setUid = null;
+                Method setScene = null;
+                for (Method bm : builder.getDeclaredMethods()) {
+                    Class<?>[] bp = bm.getParameterTypes();
+                    if ("build".equals(bm.getName()) && bp.length == 0
+                            && first.isAssignableFrom(bm.getReturnType())) {
+                        build = bm;
+                    } else if ("setUid".equals(bm.getName()) && bp.length == 1
+                            && bp[0] == String.class) {
+                        setUid = bm;
+                    } else if ("setScene".equals(bm.getName()) && bp.length == 1
+                            && bp[0].isEnum() && hasEnum(bp[0], SCENE_CACHE_DB_NET)) {
+                        setScene = bm;
+                    }
+                }
+                if (build == null || setUid == null) {
+                    continue;
+                }
+                build.setAccessible(true);
+                setUid.setAccessible(true);
+                if (setScene != null) {
+                    setScene.setAccessible(true);
+                }
+                Field sceneField = null;
+                if (setScene == null) {
+                    for (Field f : allFields(first)) {
+                        if (f.getType().isEnum() && hasEnum(f.getType(), SCENE_CACHE_DB_NET)) {
+                            sceneField = f;
+                            break;
+                        }
+                    }
+                }
+                if (!builderLogged) {
+                    builderLogged = true;
+                    HookLog.i(TAG, "昵称链路 · 请求对象 " + first.getSimpleName()
+                            + " 走 Builder 构造（setUid 明文，scene="
+                            + (setScene != null ? "setScene" : "字段") + "）");
+                }
+                return new Plan(level, method, callbackType, first,
+                        Collections.<Field>emptyList(), sceneField,
+                        builder, setUid, setScene, build);
+            } catch (Throwable t) {
+                why.append("Builder ").append(builder.getName()).append(" 不可用：")
+                        .append(rootCause(t)).append("；");
+            }
+        }
+        return null;
+    }
+
+    /** InvocationTargetException 只记包装层没用，unwrap 到根因类名+消息。 */
+    private static String rootCause(Throwable t) {
+        Throwable cur = t;
+        while (cur.getCause() != null && cur.getCause() != cur) {
+            cur = cur.getCause();
+        }
+        String msg = cur.getMessage();
+        return cur.getClass().getSimpleName()
+                + (msg == null || msg.isEmpty() ? "" : ": " + msg);
     }
 
     /** 接口是不是「只有一个抽象方法，且那个方法的参数里带对象」—— 很像回调。 */
@@ -644,20 +861,38 @@ final class SparkUserBridge {
 
     private static String fetchPlans(Handles h, List<Plan> plans, String uid, long deadline,
                                      Stat stat, long waitCapMs, int level) {
+        // 组合总数先算出来分预算：错误组合等满一次回调超时（5 秒）就会把
+        // 6 秒总预算吃光，正确组合排在后面永远轮不到 —— 这是「全员数字 ID」
+        // 的一条现行路径。均分后每个组合至少有机会被试到，查通的组合会被
+        // 锁定（winner），后续会话直接打它，不再均分。
+        int combosLeft = 0;
         for (Plan plan : plans) {
-            for (Object repository : h.repositories) {
-                for (Field uidField : uidFieldsOf(plan)) {
+            combosLeft += h.repositories.size() * uidFieldsOf(plan).size();
+        }
+        for (Plan plan : plans) {
+            // field 外层、repository 内层：(INSTANCE,LIZ)、(构造,LIZ) 成为
+            // 前两个 attempt，正确仓库不会被错误仓库的全部字段挡在预算外。
+            for (Field uidField : uidFieldsOf(plan)) {
+                for (int repoIndex = 0; repoIndex < h.repositories.size(); repoIndex++) {
+                    Object repository = h.repositories.get(repoIndex);
                     long remain = deadline - System.currentTimeMillis();
                     if (remain <= 0) {
                         stat.budgetExhausted = true;
                         return null;
                     }
+                    long share = combosLeft > 0 ? remain / combosLeft : remain;
+                    // 探索阶段单 attempt 上限 1500ms：同步空结果也要等回调后，
+                    // 错误组合不能个个等满 5 秒；锁定 winner 后恢复 5 秒。
+                    long cap = level == 4 ? waitCapMs : Math.min(waitCapMs, 1_500L);
+                    long wait = Math.min(cap, Math.max(700L, share));
+                    wait = Math.min(wait, remain);
+                    combosLeft--;
                     String tag = "昵称 L" + level + " " + shortId(uid) + " "
                             + plan.method.getName() + "/"
                             + (uidField == null ? "直传uid" : uidField.getName());
-                    String name = attempt(plan, repository, uid, uidField,
-                            Math.min(remain, waitCapMs), tag, stat);
+                    String name = attempt(plan, repository, uid, uidField, wait, tag, stat);
                     if (name != null) {
+                        winner = new Winner(plan, repoIndex, uidField);
                         return name;
                     }
                 }
@@ -680,6 +915,43 @@ final class SparkUserBridge {
 
         if (plan.requestClass == null) {
             args[0] = uid;
+        } else if (plan.builderClass != null) {
+            try {
+                Constructor<?> bctor = plan.builderClass.getDeclaredConstructor();
+                bctor.setAccessible(true);
+                Object builder = bctor.newInstance();
+                plan.builderSetUid.invoke(builder, uid);
+                if (plan.builderSetScene != null) {
+                    Object scene = enumOf(plan.builderSetScene.getParameterTypes()[0],
+                            SCENE_CACHE_DB_NET);
+                    if (scene != null) {
+                        plan.builderSetScene.invoke(builder, scene);
+                    }
+                }
+                Object request = plan.builderBuild.invoke(builder);
+                if (request == null) {
+                    stat.unusable++;
+                    HookLog.d(TAG, tag + " Builder.build() 返回 null");
+                    return null;
+                }
+                if (plan.sceneField != null) {
+                    try {
+                        plan.sceneField.setAccessible(true);
+                        Object scene = enumOf(plan.sceneField.getType(), SCENE_CACHE_DB_NET);
+                        if (scene != null) {
+                            plan.sceneField.set(request, scene);
+                        }
+                    } catch (Throwable t) {
+                        HookLog.d(TAG, tag + " scene 字段填充失败 " + rootCause(t));
+                    }
+                }
+                args[0] = request;
+            } catch (Throwable t) {
+                stat.unusable++;
+                stat.lastCause = rootCause(t);
+                HookLog.d(TAG, tag + " Builder 构造请求失败 " + rootCause(t));
+                return null;
+            }
         } else {
             Object request;
             try {
@@ -695,7 +967,11 @@ final class SparkUserBridge {
                 try {
                     uidField.setAccessible(true);
                     uidField.set(request, uid);
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    // 填不进去就放弃这个组合，不要拿 null uid 去吃回调超时
+                    stat.unusable++;
+                    HookLog.d(TAG, tag + " uid 字段填充失败 " + t);
+                    return null;
                 }
             }
             if (plan.sceneField != null) {
@@ -705,16 +981,17 @@ final class SparkUserBridge {
                     if (scene != null) {
                         plan.sceneField.set(request, scene);
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    HookLog.d(TAG, tag + " scene 字段填充失败 " + t);
                 }
             }
             args[0] = request;
         }
 
         final CountDownLatch latch = new CountDownLatch(1);
-        final Object[] slot = new Object[1];
+        final List<Object> candidates = Collections.synchronizedList(new ArrayList<>());
         try {
-            args[1] = newCallback(plan.callbackType, latch, slot);
+            args[1] = newCallback(plan.callbackType, latch, candidates);
         } catch (Throwable t) {
             stat.unusable++;
             HookLog.d(TAG, tag + " 回调动态代理创建失败 " + t);
@@ -726,60 +1003,133 @@ final class SparkUserBridge {
             plan.method.setAccessible(true);
             Object target = Modifier.isStatic(plan.method.getModifiers()) ? null : repository;
             result = plan.method.invoke(target, args);
-            if (result != null) {
-                HookLog.d(TAG, tag + " 同步返回了结果");
-            }
         } catch (Throwable t) {
             stat.threw++;
-            HookLog.d(TAG, tag + " 调用抛异常 " + t);
+            stat.lastCause = rootCause(t);
+            HookLog.d(TAG, tag + " 调用抛异常 " + rootCause(t));
             return null;
         }
 
-        if (result == null) {
-            try {
-                if (!latch.await(waitMs, TimeUnit.MILLISECONDS)) {
-                    stat.timeout++;
-                    HookLog.d(TAG, tag + " 回调超时（等了 " + waitMs + "ms）");
-                    return null;
+        /* 同步返回值不能短路回调等待。
+         *
+         * getUser 这类（请求, 回调）方法的同步返回可能是 Unit、可能是还没填好
+         * 名字的 IMUser 占位对象，真正的名字只在回调里。旧逻辑只要同步返回
+         * 非 null 就不再等回调，拿到空名字就判失败 —— 表现就是所有人查不到、
+         * 列表全是数字 ID。所以：同步结果先试着取名字，取不到继续等回调，
+         * 回调对象再取一次。 */
+        String name = extractName(result, uid, tag, stat, "同步");
+        if (name != null) {
+            return name;
+        }
+        // 回调可能先来 onStart/错误对象、真数据随后：候选逐个试，窗口内轮询，
+        // 不被第一次调用的第一个参数锁死。
+        long waitDeadline = System.currentTimeMillis() + waitMs;
+        int scanned = 0;
+        while (true) {
+            List<Object> snapshot;
+            synchronized (candidates) {
+                snapshot = new ArrayList<>(candidates);
+            }
+            while (scanned < snapshot.size()) {
+                name = extractName(snapshot.get(scanned++), uid, tag, stat, "回调");
+                if (name != null) {
+                    return name;
                 }
+            }
+            long remainWait = waitDeadline - System.currentTimeMillis();
+            if (remainWait <= 0) {
+                break;
+            }
+            try {
+                latch.await(Math.min(remainWait, 100L), TimeUnit.MILLISECONDS);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 return null;
             }
-            result = slot[0];
-            if (result == null) {
-                stat.noResult++;
-                HookLog.d(TAG, tag + " 回调进来了但没带对象");
-                return null;
+            if (latch.getCount() == 0 && scanned >= candidates.size()
+                    && System.currentTimeMillis() >= waitDeadline) {
+                break;
             }
         }
-
-        Object user = unwrap(result);
-        if (user == null) {
+        if (candidates.isEmpty()) {
+            stat.timeout++;
+            HookLog.d(TAG, tag + " 回调超时（等了 " + waitMs + "ms，同步返回 "
+                    + (result == null ? "null" : result.getClass().getName()) + "）");
+        } else {
             stat.noResult++;
-            HookLog.d(TAG, tag + " 结果里没有可用对象");
+            HookLog.d(TAG, tag + " 回调候选 " + candidates.size() + " 个都取不出名字");
+        }
+        return null;
+    }
+
+    /**
+     * 从一次查询结果里取名字：备注 > 昵称。
+     *
+     * 依次试 getter、同名字段、Map 键、包装对象内层。取不到返回 null，
+     * 调用方继续等回调或试下一个组合。
+     */
+    private static String extractName(Object result, String uid, String tag, Stat stat,
+                                      String source) {
+        return extractName(result, uid, tag, stat, source, 0);
+    }
+
+    private static String extractName(Object result, String uid, String tag, Stat stat,
+                                      String source, int depth) {
+        if (result == null || depth > 1) {
             return null;
         }
-
+        if (result instanceof Map) {
+            Map<?, ?> map = (Map<?, ?>) result;
+            for (String key : NAME_FIELDS) {
+                String value = str(map.get(key));
+                if (!value.isEmpty()) {
+                    HookLog.d(TAG, tag + " " + source + " Map[" + key + "] 非空（"
+                            + value.length() + " 字）");
+                    return value;
+                }
+            }
+            return null;
+        }
+        Object user = unwrap(result);
+        if (user == null) {
+            return null;
+        }
         // 校验查回来的 uid 和要查的一致，避免 repository 返回默认/上一个缓存对象
         Object gotUid = SparkReflect.call(user, "getUid");
         if (gotUid instanceof String && !((String) gotUid).isEmpty() && !gotUid.equals(uid)) {
             stat.mismatch++;
-            HookLog.d(TAG, tag + " 返回了别人：要 " + shortId(uid)
+            HookLog.d(TAG, tag + " " + source + " 返回了别人：要 " + shortId(uid)
                     + " 得到 " + shortId(String.valueOf(gotUid)) + "，跳过");
             return null;
         }
-
         for (String getter : NAME_GETTERS) {
             String value = str(SparkReflect.call(user, getter));
             if (!value.isEmpty()) {
-                HookLog.d(TAG, tag + " " + getter + " 非空（" + value.length()
+                HookLog.d(TAG, tag + " " + source + " " + getter + " 非空（" + value.length()
                         + " 字），对象类型 " + user.getClass().getName());
                 return value;
             }
         }
+        for (String field : NAME_FIELDS) {
+            String value = str(SparkReflect.field(user, field));
+            if (!value.isEmpty()) {
+                HookLog.d(TAG, tag + " " + source + " 字段 " + field + " 非空（" + value.length()
+                        + " 字），对象类型 " + user.getClass().getName());
+                return value;
+            }
+        }
+        for (String method : UNWRAP_METHODS) {
+            Object inner = SparkReflect.call(user, method);
+            if (inner != null && inner != user) {
+                String value = extractName(inner, uid, tag, stat, source, depth + 1);
+                if (value != null) {
+                    return value;
+                }
+            }
+        }
         stat.emptyName++;
-        HookLog.d(TAG, tag + " 拿到对象（" + user.getClass().getName() + "）但候选 getter 都是空的");
+        HookLog.d(TAG, tag + " " + source + " 拿到对象（" + user.getClass().getName()
+                + "）但备注/昵称都是空的");
         return null;
     }
 
@@ -805,7 +1155,8 @@ final class SparkUserBridge {
      *
      * 返回值必须按返回类型给默认值：接口方法声明成 boolean/int 时返回 null 会 NPE。
      */
-    private static Object newCallback(Class<?> iface, CountDownLatch latch, Object[] slot) {
+    private static Object newCallback(Class<?> iface, CountDownLatch latch,
+                                      List<Object> candidates) {
         ClassLoader cl = iface.getClassLoader();
         if (cl == null) {
             cl = SparkUserBridge.class.getClassLoader();
@@ -829,10 +1180,7 @@ final class SparkUserBridge {
             if (args != null) {
                 for (Object arg : args) {
                     if (arg != null) {
-                        if (slot[0] == null) {
-                            slot[0] = arg;
-                        }
-                        break;
+                        candidates.add(arg);
                     }
                 }
             }
@@ -885,7 +1233,7 @@ final class SparkUserBridge {
             Stat stat = new Stat();
             long deadline = System.currentTimeMillis() + L4_BUDGET_MS;
             String name = fetchPlans(h, Collections.singletonList(winner), uid, deadline,
-                    stat, L4_PROBE_WAIT_MS, 4);
+                    stat, CALLBACK_TIMEOUT_SEC * 1000L, 4);
             if (name != null) {
                 return name;
             }
@@ -1030,9 +1378,31 @@ final class SparkUserBridge {
                 + "，Function1=" + (function1 == null ? "没找到" : "找到")
                 + "；声明方法 " + methods.size() + " 个，签名分片在后台线程发出");
 
-        final List<String> lines = new ArrayList<>(methods.size());
+        // 只发和查名字相关的方法：14 条全量 dump 会把限流配额吃光，
+        // 真正关键的「四级全失败」汇总行反而被丢（第三轮真机就是这样）。
+        final List<String> lines = new ArrayList<>();
+        int omitted = 0;
         for (int i = 0; i < methods.size(); i++) {
-            lines.add(signatureOf(i + 1, methods.get(i)));
+            Method m = methods.get(i);
+            boolean relevant = "getUser".equals(m.getName())
+                    || CLS_IM_USER.equals(m.getReturnType().getName());
+            if (!relevant) {
+                for (Class<?> pt : m.getParameterTypes()) {
+                    if (pt.getName().contains("UserRequestParam")
+                            || CLS_FUNCTION1.equals(pt.getName())) {
+                        relevant = true;
+                        break;
+                    }
+                }
+            }
+            if (relevant) {
+                lines.add(signatureOf(i + 1, m));
+            } else {
+                omitted++;
+            }
+        }
+        if (omitted > 0) {
+            lines.add("（另 " + omitted + " 个无关方法省略）");
         }
         Thread dumper = new Thread(() -> emitSignatureChunks(lines), "douyin-spark-sigdump");
         dumper.setDaemon(true);
@@ -1074,14 +1444,15 @@ final class SparkUserBridge {
             if (cur.length() > 0) {
                 chunks.add(cur.toString());
             }
-            for (int i = 0; i < chunks.size(); i++) {
-                HookLog.w(TAG, "昵称签名 " + (i + 1) + "/" + chunks.size() + " · " + chunks.get(i));
+            int emit = Math.min(chunks.size(), 3);
+            for (int i = 0; i < emit; i++) {
+                HookLog.w(TAG, "昵称签名 " + (i + 1) + "/" + emit + " · " + chunks.get(i));
                 if ((i + 1) % DUMP_GROUP == 0) {
                     Thread.sleep(DUMP_GROUP_PAUSE_MS);
                 }
             }
-            HookLog.w(TAG, "昵称诊断 · 签名 dump 完成：" + lines.size() + " 个方法 / "
-                    + chunks.size() + " 条");
+            HookLog.w(TAG, "昵称诊断 · 签名 dump 完成：相关 " + lines.size() + " 条 / 发 "
+                    + Math.min(chunks.size(), 3) + " 条");
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
@@ -1125,7 +1496,7 @@ final class SparkUserBridge {
     }
 
     private static String str(Object o) {
-        return o instanceof String ? (String) o : "";
+        return o instanceof CharSequence ? o.toString() : "";
     }
 
     /** uid 只留后四位。日志里能对上就行，不需要完整 uid。 */
@@ -1134,6 +1505,21 @@ final class SparkUserBridge {
             return "?";
         }
         return uid.length() <= 4 ? uid : uid.substring(uid.length() - 4);
+    }
+
+    /** 查通一次的组合，后续会话优先复用。 */
+    private static final class Winner {
+        final Plan plan;
+        final int repoIndex;
+        final Field uidField;
+        final String uidFieldName;
+
+        Winner(Plan plan, int repoIndex, Field uidField) {
+            this.plan = plan;
+            this.repoIndex = repoIndex;
+            this.uidField = uidField;
+            this.uidFieldName = uidField == null ? null : uidField.getName();
+        }
     }
 
     /** 一次构建、多次使用的方法句柄。 */
@@ -1148,9 +1534,13 @@ final class SparkUserBridge {
         final String why2;
         final String why3;
         final String why4;
+        /** 构建时 INSTANCE 还没就绪：这种句柄可能冻结在 IM 未初始化时刻，允许到期重建。 */
+        final boolean instanceMissing;
+        final long builtAt = System.currentTimeMillis();
 
         Handles(List<Object> repositories, List<Plan> l1, List<Plan> l2, List<Plan> l3,
-                List<Method> l4Methods, String why1, String why2, String why3, String why4) {
+                List<Method> l4Methods, String why1, String why2, String why3, String why4,
+                boolean instanceMissing) {
             this.repositories = repositories;
             this.l1 = l1;
             this.l2 = l2;
@@ -1160,19 +1550,26 @@ final class SparkUserBridge {
             this.why2 = why2;
             this.why3 = why3;
             this.why4 = why4;
+            this.instanceMissing = instanceMissing;
         }
 
         List<Plan> plans(int level) {
+            List<Plan> out;
             switch (level) {
                 case 1:
-                    return l1;
+                    out = l1;
+                    break;
                 case 2:
-                    return l2;
+                    out = l2;
+                    break;
                 case 3:
-                    return l3;
+                    out = l3;
+                    break;
                 default:
-                    return Collections.emptyList();
+                    out = null;
+                    break;
             }
+            return out == null ? Collections.<Plan>emptyList() : out;
         }
 
         String why(int level) {
@@ -1205,15 +1602,32 @@ final class SparkUserBridge {
         final Class<?> requestClass;
         final List<Field> uidFields;
         final Field sceneField;
+        /** 请求对象无无参构造时走 Builder；null 表示直接构造请求对象。 */
+        final Class<?> builderClass;
+        final Method builderSetUid;
+        final Method builderSetScene;
+        final Method builderBuild;
 
         Plan(int level, Method method, Class<?> callbackType, Class<?> requestClass,
              List<Field> uidFields, Field sceneField) {
+            this(level, method, callbackType, requestClass, uidFields, sceneField,
+                    null, null, null, null);
+        }
+
+        Plan(int level, Method method, Class<?> callbackType, Class<?> requestClass,
+             List<Field> uidFields, Field sceneField,
+             Class<?> builderClass, Method builderSetUid, Method builderSetScene,
+             Method builderBuild) {
             this.level = level;
             this.method = method;
             this.callbackType = callbackType;
             this.requestClass = requestClass;
             this.uidFields = uidFields;
             this.sceneField = sceneField;
+            this.builderClass = builderClass;
+            this.builderSetUid = builderSetUid;
+            this.builderSetScene = builderSetScene;
+            this.builderBuild = builderBuild;
         }
     }
 
@@ -1227,6 +1641,7 @@ final class SparkUserBridge {
         int mismatch;
         int emptyName;
         boolean budgetExhausted;
+        String lastCause;
 
         String summary() {
             StringBuilder sb = new StringBuilder();
@@ -1251,6 +1666,9 @@ final class SparkUserBridge {
             }
             if (budgetExhausted) {
                 sb.append("，预算耗尽");
+            }
+            if (lastCause != null) {
+                sb.append("，根因 ").append(lastCause);
             }
             return sb.toString();
         }

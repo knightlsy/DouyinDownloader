@@ -121,6 +121,20 @@ final class CommentMediaProbe {
         String sample = "";
         /** 实际扫描的节点数，扫描预算用尽时它会顶到上限。 */
         int nodes;
+        /*
+         * 评论元数据（下载记录上报用，见 CommentHook.publishCommentHistory）：
+         * 与媒体 URL 同一趟扫描顺带采集，采不到一律留空字符串，绝不猜。
+         * 字段识别与本类其它逻辑一致：字段名 + @SerializedName 双路匹配，
+         * 值形状校验不过就当没采到。
+         */
+        /** 评论 id（cid / comment_id），采不到为空。 */
+        String commentId = "";
+        /** 评论所属作品 id（aweme_id），采不到为空。 */
+        String awemeId = "";
+        /** 评论文字（text），语音评论的 JSON content 不算正文；采不到为空。 */
+        String text = "";
+        /** 评论作者昵称（user/author 下的 nickname），采不到为空。 */
+        String author = "";
 
         boolean isEmpty() {
             return imageGroups.isEmpty() && audioUrls.isEmpty();
@@ -176,6 +190,7 @@ final class CommentMediaProbe {
         Scan scan = new Scan(result);
         scan.object(root, simpleName(root.getClass()), 0, "g0");
         scan.finish();
+        extractMeta(root, result);
         if (result.nodes == 0 || result.urlCount == 0) {
             // 「扫了但空」是常态（很多评论本来就没媒体）：键固定不含计数，
             // 靠 HookFailure 去重只报第一次，不会刷屏
@@ -224,6 +239,126 @@ final class CommentMediaProbe {
             lines.add("字段总数=" + fields.size() + "，仅列出前 " + shown + " 个");
         }
         return lines;
+    }
+
+    // ---------------------------------------------------------------- 评论元数据
+
+    /**
+     * 从评论对象顶层字段采上报用的元数据（评论 id / 作品 id / 正文 / 作者）。
+     *
+     * 只看顶层字段（作者昵称多看一层 user/author 对象），不递归：
+     * 递归扫到的同名字段多半是回复链、引用评论等别人的数据，采错比采不到糟。
+     * 每个字段都做值形状校验，校验不过留空 —— 上报侧对空值有降级
+     * （content_id 空服务端放宽、original_url 空仅 comment_longpress 放行），
+     * 但采错一个 id 会把记录挂到别人作品上，没有降级可言。
+     */
+    private static void extractMeta(Object root, Result result) {
+        String contentText = "";
+        for (FieldInfo info : fieldsOf(root.getClass())) {
+            Object value = readValue(info, root);
+            if (value == null) {
+                continue;
+            }
+            if (result.commentId.isEmpty()
+                    && matches(info, "cid", "comment_id", "commentid")) {
+                result.commentId = idValue(value);
+            } else if (result.awemeId.isEmpty()
+                    && matches(info, "aweme_id", "awemeid")) {
+                result.awemeId = idValue(value);
+            } else if (result.text.isEmpty() && matches(info, "text")) {
+                result.text = textValue(value);
+            } else if (contentText.isEmpty() && matches(info, "content")) {
+                // content 可能是语音评论的 JSON（{"video_list":...}），
+                // textValue 会把 JSON 形态挡掉；正文优先用 text 字段
+                contentText = textValue(value);
+            } else if (result.author.isEmpty()
+                    && matches(info, "user", "author")) {
+                result.author = nicknameOf(value);
+            } else if (result.author.isEmpty() && matches(info, "nickname")) {
+                result.author = textValue(value);
+            }
+        }
+        if (result.text.isEmpty()) {
+            result.text = contentText;
+        }
+    }
+
+    /** 字段名或 @SerializedName 任一命中即算（混淆后字段名不可靠，序列化名通常保留）。 */
+    private static boolean matches(FieldInfo info, String... names) {
+        for (String name : names) {
+            if (name.equals(info.name) || name.equals(info.serialized)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Object readValue(FieldInfo info, Object target) {
+        try {
+            return info.field.get(target);
+        } catch (Throwable error) {
+            // Scan.object 已对同一字段的读取失败留痕，这里不重复报
+            return null;
+        }
+    }
+
+    /**
+     * id 值校验：字符串或数字，长度与字符集都像 id 才采。
+     * "0"/空/超长/带空格的一律当没采到（服务端 content_id 上限 64）。
+     */
+    private static String idValue(Object value) {
+        String text;
+        if (value instanceof String string) {
+            text = string.trim();
+        } else if (value instanceof Number number) {
+            long id = number.longValue();
+            if (id <= 0) {
+                return "";
+            }
+            text = Long.toString(id);
+        } else {
+            return "";
+        }
+        if (text.length() < 5 || text.length() > 64) {
+            return "";
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+            if (!ok) {
+                return "";
+            }
+        }
+        return text;
+    }
+
+    /** 正文/昵称校验：非空字符串、不是 JSON 形态，上限 500 字（与服务端 title 上限一致）。 */
+    private static String textValue(Object value) {
+        if (!(value instanceof String string)) {
+            return "";
+        }
+        String text = string.trim();
+        if (text.isEmpty() || text.startsWith("{") || text.startsWith("[")) {
+            return "";
+        }
+        return text.length() <= 500 ? text : text.substring(0, 500);
+    }
+
+    /** 作者对象里读 nickname（字段名/序列化名双路），读不到留空。 */
+    private static String nicknameOf(Object authorObject) {
+        if (authorObject == null || isSkipped(authorObject.getClass())) {
+            return "";
+        }
+        for (FieldInfo info : fieldsOf(authorObject.getClass())) {
+            if (matches(info, "nickname")) {
+                String nickname = textValue(readValue(info, authorObject));
+                if (!nickname.isEmpty()) {
+                    return nickname;
+                }
+            }
+        }
+        return "";
     }
 
     // ---------------------------------------------------------------- 扫描

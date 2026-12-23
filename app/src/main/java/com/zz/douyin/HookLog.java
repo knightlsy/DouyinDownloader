@@ -191,6 +191,17 @@ public final class HookLog {
         write('W', tag, msg);
     }
 
+    /**
+     * 保底送达的 W 级：绕过每秒限流。
+     *
+     * 只给「丢了就没法分诊」的汇总行用（如昵称四级全失败）——诊断 dump
+     * 一刷屏，关键行被限流丢掉，下一轮真机日志就白拿了。调用方必须
+     * 自己节流，别拿它当普通日志刷。
+     */
+    public static void wMust(String tag, String msg) {
+        write('W', tag, msg, true);
+    }
+
     public static void e(String tag, String msg) {
         write('E', tag, msg);
     }
@@ -201,6 +212,10 @@ public final class HookLog {
     }
 
     private static void write(char level, String tag, String msg) {
+        write(level, tag, msg, false);
+    }
+
+    private static void write(char level, String tag, String msg, boolean must) {
         if (tag == null) {
             tag = "hook";
         }
@@ -245,7 +260,8 @@ public final class HookLog {
                     forwarded = 1;
                 }
             }
-            if (forwarded < MAX_PER_WINDOW && (high || lowForwarded < LOW_PRIORITY_BUDGET)) {
+            if (must || (forwarded < MAX_PER_WINDOW
+                    && (high || lowForwarded < LOW_PRIORITY_BUDGET))) {
                 forwarded++;
                 if (!high) {
                     lowForwarded++;

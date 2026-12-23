@@ -81,8 +81,11 @@ final class SharePanelInjector {
                         + "，当前 aid=" + (snapshot == null ? "无" : snapshot.aid));
                 return;
             }
+            // 入口打标：本方法只被分享面板调用，标识在此定死，
+            // 透传到 publishHistory 进后台统计（无用户可见文案）
             VideoDownloader.chooseDownload(
-                    activity, snapshot, () -> currentSnapshot(decor));
+                    activity, snapshot, () -> currentSnapshot(decor),
+                    VideoDownloader.ENTRY_SHARE_PANEL);
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板下载入口失败：" + error);
         }
@@ -114,9 +117,12 @@ final class SharePanelInjector {
                 toast(activity, "读不到这个作品的信息，下载已取消");
                 return false;
             }
-            // 播放地址会过期：刷新时仍从同一个作品对象现算，不换作品
+            // 播放地址会过期：刷新时仍从同一个作品对象现算，不换作品。
+            // 入口打标：本方法只被 Feed 长按面板调用，标识在此定死，
+            // 透传到 publishHistory 进后台统计（无用户可见文案）
             VideoDownloader.chooseDownload(
-                    activity, snapshot, () -> snapshotOf(aweme));
+                    activity, snapshot, () -> snapshotOf(aweme),
+                    VideoDownloader.ENTRY_FEED_LONGPRESS);
             return true;
         } catch (Throwable error) {
             HostMenuInjector.log("长按面板下载入口失败：" + error);

@@ -78,7 +78,9 @@ public final class HistoryReceiver extends BroadcastReceiver {
                         SharedHistoryStore.append(appContext, json);
                     }
                     Log.i("DouyinShared", "收到模块下载记录");
-                    // 顺带上报后台（app_version 打 (xposed) 标记，用来区分来源）。
+                    // 顺带上报后台（记录自带 source/entry 区分来源与入口）。
+                    // 评论下载也走这条广播：成功且有评论 id 的进历史，
+                    // 缺 contentId 的 SharedHistoryStore 自动不落盘、只上报。
                     // report() 内部自己起线程、自己吞异常，这里不等它、也不因它失败
                     // 影响落盘 —— 本地历史才是用户直接看到的东西。
                     com.knightlsy.douyin.data.ModuleReporter.report(appContext, json);

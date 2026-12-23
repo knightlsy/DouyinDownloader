@@ -688,6 +688,10 @@ final class CommentHook {
         }
         media.imageCandidates.addAll(result.imageGroups);
         media.audioCandidates.addAll(result.audioUrls);
+        media.commentId = result.commentId;
+        media.awemeId = result.awemeId;
+        media.text = result.text;
+        media.author = result.author;
         return media;
     }
 
@@ -1049,8 +1053,78 @@ final class CommentHook {
         }
         /* 进度/排队/取消/终态都走通知（审查条目 36），这里不再叠 Toast；
          * 通知发不出去时 VideoDownloader.finishProgress 会退回 Toast。 */
-        CommentMediaDownloader.downloadAsync(context, media, images, (message, success) ->
-                ACTIVE.remove(key));
+        CommentMediaDownloader.downloadAsync(context, media, images,
+                (message, success, result, files) -> {
+                    ACTIVE.remove(key);
+                    // 两条子路径（注入菜单行/悬浮按钮）都汇到 startDownload，
+                    // 入口统一标 comment_longpress，终态（含失败/取消）都记一条
+                    publishCommentHistory(context, media, images, result, files);
+                });
+    }
+
+    /**
+     * 把这次评论下载记进共享历史并上报后台，与作品下载同一条广播通道
+     * （VideoDownloader.sendHistoryBroadcast → HistoryReceiver 落盘/上报）。
+     *
+     * 此前评论下载完全不上报、也不进历史，后台一直看不见这条入口。
+     * 字段降级（采不到就留空，不猜）：
+     * - contentId 用评论 id。不能拿作品 id 顶：服务端按
+     *   (device_id, content_id) 去重，作品 id 会和同一作品的视频下载
+     *   记录撞键，评论记录会被当重复直接丢掉。作品 id 改拼进
+     *   originalUrl（标准链接，App 里能重新解析）；两者都采不到时
+     *   contentId/originalUrl 留空 —— 服务端对 comment_longpress
+     *   放宽了 original_url 必填，本地历史则因缺 contentId 自动不落盘，
+     *   只剩上报一条，不会在历史页留一条打不开的空记录。
+     * - title 用评论文字截断，author 用评论作者昵称。
+     * - 失败/取消记录由 HistoryReceiver 分流，只上报不进用户历史，
+     *   与作品下载一致。
+     */
+    private static void publishCommentHistory(
+            Context context,
+            Media media,
+            boolean images,
+            String result,
+            List<String> files
+    ) {
+        try {
+            org.json.JSONObject record = new org.json.JSONObject();
+            String commentId = media == null ? "" : media.commentId;
+            String awemeId = media == null ? "" : media.awemeId;
+            // id 带评论 id：同一条评论重复下载不堆记录；采不到 id 时用时间戳，
+            // 这种记录缺 contentId 本来就不进历史，只供上报区分
+            record.put("id", "xposed-comment-"
+                    + (commentId.isEmpty()
+                            ? Long.toString(System.currentTimeMillis()) : commentId)
+                    + (images ? "-img" : "-aud"));
+            record.put("contentId", commentId);
+            String text = media == null ? "" : media.text;
+            record.put("title", text.length() <= 200 ? text : text.substring(0, 200));
+            record.put("author", media == null ? "" : media.author);
+            record.put("coverUrl", "");
+            // kind 供本地历史页分类（image/audio 两档）；contentType 是
+            // 服务端枚举，评论图片/语音与作品图集/音频分开统计
+            record.put("kind", images ? "image" : "audio");
+            record.put("contentType", images ? "COMMENT_IMAGE" : "COMMENT_AUDIO");
+            record.put("originalUrl", awemeId.isEmpty()
+                    ? "" : "https://www.douyin.com/video/" + awemeId);
+            record.put("downloadTime", System.currentTimeMillis());
+            org.json.JSONArray downloaded = new org.json.JSONArray();
+            if (files != null) {
+                for (String name : files) {
+                    if (name != null && !name.isEmpty()) {
+                        downloaded.put(name);
+                    }
+                }
+            }
+            record.put("downloadedFiles", downloaded);
+            record.put("source", "xposed");
+            record.put("entry", VideoDownloader.ENTRY_COMMENT_LONGPRESS);
+            record.put("result", result == null || result.isEmpty()
+                    ? "failed" : result);
+            VideoDownloader.sendHistoryBroadcast(context, record);
+        } catch (Throwable error) {
+            Log.w(TAG, "publishCommentHistory failed", error);
+        }
     }
 
     private static void toast(Context context, String message) {
@@ -1194,6 +1268,14 @@ final class CommentHook {
         final List<List<String>> imageCandidates = new ArrayList<>();
         /** 语音候选：main_url 解码版在前，原串 / backup_url 兜底。 */
         final List<String> audioCandidates = new ArrayList<>();
+        /*
+         * 评论元数据（下载记录上报用）：与媒体 URL 同一趟探测采集，
+         * 采不到为空字符串。见 CommentMediaProbe.extractMeta。
+         */
+        String commentId = "";
+        String awemeId = "";
+        String text = "";
+        String author = "";
 
         boolean hasImages() {
             return !imageCandidates.isEmpty();
