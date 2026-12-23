@@ -49,7 +49,8 @@ final class FeedContentTracker {
 
     private static Class<?> panelClass;
     private static Method getCurrentAweme;
-    private static Field viewPagerField;
+    /** 可能在运行期由兜底扫描补上（见 panelViewCandidates），故 volatile。 */
+    private static volatile Field viewPagerField;
 
     /*
      * readField / invokeNoArg 的按类+名字缓存。
@@ -68,9 +69,54 @@ final class FeedContentTracker {
             Collections.synchronizedMap(new WeakHashMap<>());
     private static WeakReference<Object> selectedPanel = new WeakReference<>(null);
     private static WeakReference<Object> lastPanel = new WeakReference<>(null);
+    /*
+     * 初值 fail-closed（条目 10）：configurePreferences 读到真实配置前，
+     * 过滤全关。原来初值是 defaults()（广告/图文/直播全跳），配置通道
+     * 失效时用户关掉的过滤会自己回来。
+     */
     private static volatile FilterPreferences.Values filterSettings =
-            FilterPreferences.defaults();
+            FilterPreferences.failClosed();
     private static SharedPreferences filterPreferences;
+    /*
+     * Snapshot 短 TTL 缓存（条目 37）：current() 被触摸 DOWN、扫描链、
+     * 内容过滤候选确认反复调用，每次都反射几十个字段构造完整快照。
+     * 同一 aweme 实例 + 同一份过滤设置 + 同一画质设置在 TTL 内直接复用。
+     * TTL 故意短（400ms）：宿主模型字段会后填（video/ad 标记晚到），
+     * 长缓存会把过渡态误判固化。下载路径走 snapshot(aweme, settings)
+     * 直构，不经过这里，地址新鲜度不受影响。
+     */
+    private static final long SNAPSHOT_CACHE_TTL_MS = 400L;
+    private static final Map<Object, CachedSnapshot> SNAPSHOT_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    private static final class CachedSnapshot {
+        final FilterPreferences.Values settings;
+        final String quality;
+        final long createdAt;
+        final Snapshot snapshot;
+
+        CachedSnapshot(
+                FilterPreferences.Values settings,
+                String quality,
+                long createdAt,
+                Snapshot snapshot
+        ) {
+            this.settings = settings;
+            this.quality = quality;
+            this.createdAt = createdAt;
+            this.snapshot = snapshot;
+        }
+    }
+
+    private static final class PanelSelection {
+        final Object panel;
+        final Object aweme;
+
+        PanelSelection(Object panel, Object aweme) {
+            this.panel = panel;
+            this.aweme = aweme;
+        }
+    }
     private static final SharedPreferences.OnSharedPreferenceChangeListener
             FILTER_PREFERENCE_LISTENER =
             (preferences, key) -> filterSettings = FilterPreferences.read(preferences);
@@ -90,19 +136,34 @@ final class FeedContentTracker {
                 false,
                 loader
         );
-        getCurrentAweme = panelClass.getDeclaredMethod("getCurrentAweme");
-        try {
-            viewPagerField = panelClass.getField("f");
-        } catch (NoSuchFieldException error) {
-            // "f" 是混淆后的 panel ViewPager 字段名，抖音每次大版本都可能改。
-            // 原来这里不包 try —— 一旦改名就抛异常把**整个 install 带崩**：
-            // constructor hook、page-selected hook、Snapshot 全部不装，
-            // 表现为内容过滤/下载按钮/图文识别一起静默失效，而日志里只有一行
-            // installSubsystem 的失败。current() 与 currentPager() 都已判 null
-            // 并退回 view 树查找，所以这里降级是安全的。
-            viewPagerField = null;
+        /* getCurrentAweme 是单点依赖（审查条目 34）：它一改名，内容过滤、
+         * 分享下载、双击进评论的作品识别一起死。先按名在继承链上找，
+         * 找不到再按签名兜底（无参、返回 Aweme 类型）；两条都落空才抛，
+         * 让 install 如实失败而不是假装装载成功。 */
+        getCurrentAweme = findCurrentAwemeMethod(panelClass);
+        if (getCurrentAweme == null) {
+            throw new NoSuchMethodException(
+                    "BaseListFragmentPanel.getCurrentAweme (and no no-arg Aweme-returning"
+                            + " fallback) not found");
+        }
+        if (!"getCurrentAweme".equals(getCurrentAweme.getName())) {
             module.log(Log.WARN, DouyinModule.TAG,
-                    "'f' (panel ViewPager) not found - paging falls back to view-tree lookup");
+                    "getCurrentAweme renamed; using signature fallback "
+                            + getCurrentAweme.getName() + "()");
+        }
+        /* "f" 是混淆后的 panel ViewPager 字段名，抖音每次大版本都可能改。
+         * 先按名找（校验是 View 类型），再按类型找（字段类型名含 ViewPager），
+         * 都找不到才降级为运行期扫 panel 的 View 字段兜底（current() 已实现，
+         * 兑现旧注释承诺的 view 树查找）。 */
+        viewPagerField = findViewPagerField(panelClass);
+        if (viewPagerField == null) {
+            module.log(Log.WARN, DouyinModule.TAG,
+                    "panel ViewPager field not found by name/type"
+                            + " - falling back to scanning panel View fields");
+        } else if (!"f".equals(viewPagerField.getName())) {
+            module.log(Log.WARN, DouyinModule.TAG,
+                    "panel ViewPager field 'f' renamed; using type-matched field '"
+                            + viewPagerField.getName() + "'");
         }
 
         for (Constructor<?> constructor : panelClass.getDeclaredConstructors()) {
@@ -142,6 +203,83 @@ final class FeedContentTracker {
         module.log(Log.INFO, DouyinModule.TAG, "current feed model hook installed");
     }
 
+    /**
+     * 找「当前作品」方法：先按名 getCurrentAweme 在继承链上找（旧实现只查
+     * panelClass 本类，方法上移到父类就死）；找不到再按签名兜底 ——
+     * 无参、非静态、返回类型简单名是 Aweme。多个候选取第一个（子类优先）。
+     */
+    private static Method findCurrentAwemeMethod(Class<?> panel) {
+        for (Class<?> type = panel; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            try {
+                Method method = type.getDeclaredMethod("getCurrentAweme");
+                method.setAccessible(true);
+                return method;
+            } catch (NoSuchMethodException | SecurityException absent) {
+                // 继续往父类找
+            }
+        }
+        for (Class<?> type = panel; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                if (Modifier.isStatic(method.getModifiers())
+                        || method.getParameterCount() != 0
+                        || !"Aweme".equals(method.getReturnType().getSimpleName())) {
+                    continue;
+                }
+                try {
+                    method.setAccessible(true);
+                    return method;
+                } catch (SecurityException absent) {
+                    // 换下一个候选
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 找 panel 的 ViewPager 字段：先按混淆名 f（继承链、校验 View 类型，
+     * 防止 f 被复用成别的含义），再按类型名含 ViewPager 找（ViewPager2 优先）。
+     */
+    private static Field findViewPagerField(Class<?> panel) {
+        for (Class<?> type = panel; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            try {
+                Field field = type.getDeclaredField("f");
+                if (View.class.isAssignableFrom(field.getType())) {
+                    field.setAccessible(true);
+                    return field;
+                }
+            } catch (NoSuchFieldException | SecurityException absent) {
+                // 继续往父类找
+            }
+        }
+        Field fallback = null;
+        for (Class<?> type = panel; type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())
+                        || !View.class.isAssignableFrom(field.getType())
+                        || !field.getType().getName().contains("ViewPager")) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                } catch (SecurityException absent) {
+                    continue;
+                }
+                if (field.getType().getName().contains("ViewPager2")) {
+                    return field;
+                }
+                if (fallback == null) {
+                    fallback = field;
+                }
+            }
+        }
+        return fallback;
+    }
+
     private static synchronized void configurePreferences(
             SharedPreferences preferences
     ) {
@@ -164,15 +302,73 @@ final class FeedContentTracker {
     }
 
     static Snapshot current(View decor) {
-        Class<?> expectedPanelClass = panelClass;
-        Method currentMethod = getCurrentAweme;
-        Field pagerField = viewPagerField;
-        if (decor == null
-                || expectedPanelClass == null
-                || currentMethod == null
-                || pagerField == null) {
+        PanelSelection selection = selectPanel(decor, true);
+        if (selection == null || selection.aweme == null) {
             return null;
         }
+        FilterPreferences.Values settings = filterSettings;
+        String quality = FilterPreferences.readVideoQuality(filterPreferences);
+        long now = SystemClock.uptimeMillis();
+        synchronized (SNAPSHOT_CACHE) {
+            CachedSnapshot cached = SNAPSHOT_CACHE.get(selection.aweme);
+            if (cached != null
+                    && cached.settings == settings
+                    && quality.equals(cached.quality)
+                    && now - cached.createdAt <= SNAPSHOT_CACHE_TTL_MS) {
+                return cached.snapshot;
+            }
+        }
+        Snapshot snapshot = snapshot(selection.aweme, settings);
+        synchronized (SNAPSHOT_CACHE) {
+            SNAPSHOT_CACHE.put(
+                    selection.aweme,
+                    new CachedSnapshot(settings, quality, now, snapshot)
+            );
+        }
+        return snapshot;
+    }
+
+    /**
+     * 只读当前 aid，不构造完整快照（条目 37）：触摸 DOWN 只需要知道
+     * 按下的是哪一条，完整快照的几十次反射不该压在触摸热路径上。
+     */
+    static String currentAid(View decor) {
+        PanelSelection selection = selectPanel(decor, true);
+        if (selection == null || selection.aweme == null) {
+            return null;
+        }
+        Object aid = readField(selection.aweme.getClass(), selection.aweme, "aid");
+        return aid == null ? null : aid.toString();
+    }
+
+    /**
+     * Feed 面板是否正占屏（条目 5/6 的页面限定判据）：已登记的
+     * BaseListFragmentPanel 的 ViewPager 附着在当前 decor、实际可见、
+     * 盖住屏幕中心且面积够大。搜索/个人页/图片查看/直播间没有这样的
+     * 面板占屏，双击拦截与沉浸隐藏在那里一律不生效。
+     * 不调用 getCurrentAweme、不构造快照，扫描链每拍调用也便宜。
+     */
+    static boolean isFeedPanelVisible(View decor) {
+        if (panelClass == null || viewPagerField == null) {
+            // 无法确认 Feed 占屏时按不在 Feed 处理（双击/沉浸不生效），
+            // 但必须留痕：否则宿主改名后功能静默消失无从排查。
+            HookFailure.record(HookFailure.TARGET_ABSENT,
+                    "FeedContentTracker 面板/pager 字段缺失，Feed 占屏判定恒为否");
+            return false;
+        }
+        return selectPanel(decor, false) != null;
+    }
+
+    private static PanelSelection selectPanel(View decor, boolean loadAweme) {
+        Class<?> expectedPanelClass = panelClass;
+        Method currentMethod = getCurrentAweme;
+        if (decor == null || expectedPanelClass == null || (loadAweme && currentMethod == null)) {
+            return null;
+        }
+        /* viewPagerField 为 null 不再直接放弃（审查条目 34）：旧实现注释说
+         * 「退回 view 树查找」但 current() 直接 return null，字段一改名
+         * 过滤+分享下载一起死。现在扫已登记 panel 的 View 字段兜底，
+         * 用同样的可见性/占屏判据挑占屏面板。 */
 
         List<Object> panels;
         synchronized (PANELS) {
@@ -196,17 +392,26 @@ final class FeedContentTracker {
                 continue;
             }
             try {
-                Object pagerObject = pagerField.get(panel);
-                if (!(pagerObject instanceof View pager)
-                        || !pager.isAttachedToWindow()
-                        || pager.getRootView() != decor
-                        || !isEffectivelyVisible(pager, decor)
-                        || !pager.getGlobalVisibleRect(visible)
-                        || !visible.contains(centerX, centerY)) {
-                    continue;
+                long area = -1L;
+                for (PanelView candidate : panelViewCandidates(panel)) {
+                    View pager = candidate.view;
+                    if (!pager.isAttachedToWindow()
+                            || pager.getRootView() != decor
+                            || !isEffectivelyVisible(pager, decor)
+                            || !pager.getGlobalVisibleRect(visible)
+                            || !visible.contains(centerX, centerY)) {
+                        continue;
+                    }
+                    long candidateArea = (long) visible.width() * visible.height();
+                    if (candidateArea < (long) decor.getWidth() * decor.getHeight() / 5L) {
+                        continue;
+                    }
+                    if (candidateArea > area) {
+                        area = candidateArea;
+                        rememberPagerField(candidate.field);
+                    }
                 }
-                long area = (long) visible.width() * visible.height();
-                if (area < (long) decor.getWidth() * decor.getHeight() / 5L) {
+                if (area < 0L) {
                     continue;
                 }
 
@@ -214,9 +419,12 @@ final class FeedContentTracker {
                 synchronized (PANELS) {
                     recent = PANELS.getOrDefault(panel, 0L);
                 }
-                Object aweme = currentMethod.invoke(panel);
-                if (aweme == null) {
-                    continue;
+                Object aweme = null;
+                if (loadAweme) {
+                    aweme = currentMethod.invoke(panel);
+                    if (aweme == null) {
+                        continue;
+                    }
                 }
                 long agePenalty = Math.min(999_999L, Math.max(0L, now - recent));
                 long score = panel == selected
@@ -231,30 +439,112 @@ final class FeedContentTracker {
                 Log.d(DouyinModule.TAG, "current feed model lookup failed", error);
             }
         }
-        if (bestPanel != null) {
-            lastPanel = new WeakReference<>(bestPanel);
+        if (bestPanel == null) {
+            return null;
         }
-        return bestAweme == null ? null : snapshot(bestAweme, filterSettings);
+        lastPanel = new WeakReference<>(bestPanel);
+        return new PanelSelection(bestPanel, bestAweme);
+    }
+
+    /** panel 的一个 View 字段值（字段句柄留着，兜底命中时可缓存为 pager 字段）。 */
+    private static final class PanelView {
+        final Field field;
+        final View view;
+
+        PanelView(Field field, View view) {
+            this.field = field;
+            this.view = view;
+        }
+    }
+
+    /**
+     * panel 上可能当 ViewPager 用的 View：已知字段时只读它（快路径）；
+     * 字段未知时扫继承链上全部 View 类型字段的值（降级路径，只在字段改名时走）。
+     */
+    private static List<PanelView> panelViewCandidates(Object panel) {
+        Field pagerField = viewPagerField;
+        List<PanelView> candidates = new ArrayList<>();
+        if (pagerField != null) {
+            try {
+                Object value = pagerField.get(panel);
+                if (value instanceof View view) {
+                    candidates.add(new PanelView(pagerField, view));
+                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // 字段读不到就当这个 panel 没有 pager，调用方跳过
+            }
+            return candidates;
+        }
+        for (Class<?> type = panel.getClass(); type != null && type != Object.class;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())
+                        || !View.class.isAssignableFrom(field.getType())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(panel);
+                    if (value instanceof View view) {
+                        candidates.add(new PanelView(field, view));
+                    }
+                } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    // 单个字段读不到不影响其它候选
+                }
+            }
+        }
+        return candidates;
+    }
+
+    /**
+     * 兜底扫描命中占屏 View 时，把它的字段缓存下来走快路径 —— 只缓存声明在
+     * panelClass 或其父类、且类型名含 ViewPager 的字段：子类私有字段对其它
+     * panel 实例不成立，缓存了会让别的 panel 读字段抛异常被跳过。
+     */
+    private static void rememberPagerField(Field field) {
+        if (viewPagerField != null || field == null) {
+            return;
+        }
+        Class<?> base = panelClass;
+        if (base != null
+                && field.getDeclaringClass().isAssignableFrom(base)
+                && field.getType().getName().contains("ViewPager")) {
+            viewPagerField = field;
+            Log.w(DouyinModule.TAG,
+                    "panel ViewPager field recovered by scan: '" + field.getName() + "'");
+        }
     }
 
     /** ViewPager of the feed panel that currently owns the screen, used for programmatic paging. */
     static View currentPager(View decor) {
         Object panel = lastPanel.get();
-        Field pagerField = viewPagerField;
-        if (panel == null || pagerField == null) {
+        if (panel == null) {
             return null;
         }
-        try {
-            Object pager = pagerField.get(panel);
-            if (pager instanceof View view
-                    && view.isAttachedToWindow()
-                    && (decor == null || view.getRootView() == decor)) {
+        View best = null;
+        long bestArea = -1L;
+        Rect visible = new Rect();
+        for (PanelView candidate : panelViewCandidates(panel)) {
+            View view = candidate.view;
+            if (!view.isAttachedToWindow()
+                    || (decor != null && view.getRootView() != decor)) {
+                continue;
+            }
+            // 已知字段时候选只有一个，直接用；兜底扫描时优先 ViewPager 类型、再比面积
+            if (viewPagerField != null) {
                 return view;
             }
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
-            // Panels are recycled aggressively; the caller falls back to the decor view.
+            long area = view.getGlobalVisibleRect(visible)
+                    ? (long) visible.width() * visible.height() : 0L;
+            if (view.getClass().getName().contains("ViewPager")) {
+                area += Long.MAX_VALUE / 2L;
+            }
+            if (area > bestArea) {
+                bestArea = area;
+                best = view;
+            }
         }
-        return null;
+        return best;
     }
 
     private static boolean isEffectivelyVisible(View view, View decor) {
@@ -374,28 +664,34 @@ final class FeedContentTracker {
         boolean photoContent = photo || awemeType == 0xA3;
         String adMarkers = adMarkerText(ad, rawAd, adSource, gdAd, asyncAdInfo, linkAdData);
         FilterPreferences.Values activeSettings =
-                settings == null ? FilterPreferences.defaults() : settings;
+                settings == null ? FilterPreferences.failClosed() : settings;
 
+        /*
+         * 过滤判定（条目 33）：
+         * 1. video==null 本身不是图文证据 —— 字段漂移/模型未就绪时正常
+         *    视频也会暂时没有 video 对象，原来直接当图文批量划走。
+         *    只有 photo 标记、长图文类型或 article 对象才算图文证据；
+         *    无证据时不跳，只记一次诊断。
+         * 2. 关键词独立于类型开关：广告/直播/图文的类型开关关着时，
+         *    命中关键词照样划走（原来前三类分支直接吞掉关键词检查）。
+         */
+        boolean photoEvidence = photo || awemeType == 0xA3 || article != null;
+        if (video == null && !photoEvidence && !advertisement && !live) {
+            HookFailure.record(HookFailure.EMPTY_RESULT,
+                    "FeedContentTracker video 为空且无图文证据，不按图文跳过");
+        }
         String reason = null;
-        if (advertisement) {
-            if (activeSettings.skipAds) {
-                reason = "advertisement model";
-            }
-        } else if (live) {
-            if (activeSettings.skipLives) {
-                reason = "live model";
-            }
-        } else if (photo || awemeType == 0xA3 || video == null) {
-            if (activeSettings.skipImages) {
-                if (awemeType == 0xA3) {
-                    reason = "long article model";
-                } else if (photo) {
-                    reason = "photo article model";
-                } else if (article != null) {
-                    reason = "article model";
-                } else {
-                    reason = "non-video model";
-                }
+        if (advertisement && activeSettings.skipAds) {
+            reason = "advertisement model";
+        } else if (live && activeSettings.skipLives) {
+            reason = "live model";
+        } else if (photoEvidence && activeSettings.skipImages) {
+            if (awemeType == 0xA3) {
+                reason = "long article model";
+            } else if (photo) {
+                reason = "photo article model";
+            } else {
+                reason = "article model";
             }
         } else {
             String keyword = activeSettings.matchingVideoKeyword(
@@ -1054,13 +1350,63 @@ final class FeedContentTracker {
      * {@code download_url_list} 是客户端「保存」用的水印图，只在没有其它候选时才兜底。
      */
     private static List<ImageUrl> resolveImageUrls(Object images, Object imageInfos) {
-        List<ImageUrl> output = new ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
-        appendImageUrls(output, seen, images, "images");
-        appendImageUrls(output, seen, imageInfos, "imageInfos");
-        return output.isEmpty()
-                ? Collections.emptyList()
-                : Collections.unmodifiableList(output);
+        // 双数据源去重（审查 31）：images 与 image_infos 多数时候是同一组图的
+        // 两种表示，旧版两组都 append、只比第一条 URL 精确字符串，
+        // 同一张图换个域名/签名就出现两遍、计数翻倍。
+        // 两组数量接近时只取 images（带实况信息与无水印链）；数量差得多时
+        // 才合并，并按图片 key（路径主体，去签名 query 与 tplv 后缀）去重。
+        List<ImageUrl> fromImages = new ArrayList<>();
+        appendImageUrls(fromImages, new LinkedHashSet<>(), images, "images");
+        List<ImageUrl> fromInfos = new ArrayList<>();
+        appendImageUrls(fromInfos, new LinkedHashSet<>(), imageInfos, "imageInfos");
+        if (fromInfos.isEmpty()) {
+            return fromImages.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(fromImages);
+        }
+        if (fromImages.isEmpty()) {
+            return Collections.unmodifiableList(fromInfos);
+        }
+        if (Math.abs(fromImages.size() - fromInfos.size()) <= 1) {
+            return Collections.unmodifiableList(fromImages);
+        }
+        Set<String> seenKeys = new LinkedHashSet<>();
+        for (ImageUrl image : fromImages) {
+            for (String url : image.urls) seenKeys.add(imageKey(url));
+        }
+        List<ImageUrl> merged = new ArrayList<>(fromImages);
+        for (ImageUrl image : fromInfos) {
+            boolean duplicate = false;
+            for (String url : image.urls) {
+                if (seenKeys.contains(imageKey(url))) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                merged.add(image);
+                for (String url : image.urls) seenKeys.add(imageKey(url));
+            }
+        }
+        return Collections.unmodifiableList(merged);
+    }
+
+    /** 图片去重 key：URL 路径主体（去 query、去 ~tplv 变换后缀、去扩展名）。 */
+    private static String imageKey(String url) {
+        String path = url;
+        int query = path.indexOf('?');
+        if (query >= 0) path = path.substring(0, query);
+        int scheme = path.indexOf("://");
+        if (scheme >= 0) {
+            int slash = path.indexOf('/', scheme + 3);
+            if (slash >= 0) path = path.substring(slash);
+        }
+        int tplv = path.indexOf("~tplv");
+        if (tplv >= 0) path = path.substring(0, tplv);
+        int dot = path.lastIndexOf('.');
+        int slash = path.lastIndexOf('/');
+        if (dot > slash) path = path.substring(0, dot);
+        return path;
     }
 
     private static void appendImageUrls(
@@ -1074,9 +1420,21 @@ final class FeedContentTracker {
                 continue;
             }
             List<String> urls = pickImageUrls(item);
-            if (urls.isEmpty() || !seen.add(urls.get(0))) {
+            if (urls.isEmpty()) {
                 continue;
             }
+            // 组内去重也按 key：任一候选 URL 与已收录的同图即跳过
+            boolean duplicate = false;
+            for (String url : urls) {
+                if (seen.contains(imageKey(url))) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            for (String url : urls) seen.add(imageKey(url));
             output.add(new ImageUrl(urls, source, liveVideoUrlOf(item)));
         }
     }

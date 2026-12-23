@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 评论区媒体的落盘：图片进相册（Pictures），语音转 MP3 进音乐目录（Music）。
@@ -42,9 +43,17 @@ final class CommentMediaDownloader {
                 return thread;
             });
 
+    /** 已提交未结束的任务数：排队位置靠它算，排队不再无声（审查条目 36）。 */
+    private static final AtomicInteger PENDING = new AtomicInteger();
+
     private CommentMediaDownloader() {
     }
 
+    /**
+     * 提交评论媒体下载。进度/取消/终态走 VideoDownloader 的同一套通知
+     * （审查条目 36）：提交即建任务占通知，排队中显示前面还有几个，
+     * 通知上可取消；部分失败报「已保存 X/Y 张」。
+     */
     static void downloadAsync(
             Context context,
             CommentHook.Media media,
@@ -52,26 +61,64 @@ final class CommentMediaDownloader {
             Callback done
     ) {
         Context app = context.getApplicationContext();
+        int ahead = PENDING.getAndIncrement();
+        String label = images ? "评论图片" : "评论语音";
+        VideoDownloader.ExternalTask task = VideoDownloader.beginExternalTask(
+                app, label,
+                ahead > 0
+                        ? "排队中，前面还有 " + ahead + " 个任务"
+                        : (images ? "开始保存评论图片…" : "开始保存评论语音…"));
         WORKER.execute(() -> {
             String message;
+            String title;
             boolean success;
+            task.bindCurrentThread();
             try {
+                if (task.isCancelled()) {
+                    throw new IOException("下载已取消");
+                }
                 if (images) {
-                    int saved = saveImages(app, media);
+                    int total = media.imageCandidates.size();
+                    task.progressCount(
+                            "正在保存评论图片… 已完成 0/" + total, 0, total);
+                    int saved = saveImages(app, media, task);
                     success = saved > 0;
-                    message = success
-                            ? "评论图片已保存到相册（" + saved + " 张）"
-                            : "评论图片保存失败";
+                    if (saved == total) {
+                        title = "下载完成";
+                        message = "评论图片已保存到相册（" + saved + " 张）";
+                    } else if (saved > 0) {
+                        // 部分失败如实报 X/Y，不再只报成功数（审查条目 36）
+                        title = "部分保存成功";
+                        message = "评论图片已保存 " + saved + "/" + total + " 张（"
+                                + (total - saved) + " 张失败）";
+                    } else {
+                        title = "下载失败";
+                        message = "评论图片保存失败";
+                    }
                 } else {
-                    saveAudio(app, media);
+                    task.progressText("正在下载评论语音并转 MP3…");
+                    saveAudio(app, media, task);
                     success = true;
+                    title = "下载完成";
                     message = "评论语音已转 MP3，保存在音乐目录";
                 }
             } catch (Throwable error) {
-                Log.e(DouyinModule.TAG, "comment media download failed", error);
-                success = false;
-                message = "评论媒体保存失败：" + describe(error);
+                if (task.isCancelled()) {
+                    Log.i(DouyinModule.TAG, "comment media download cancelled");
+                    success = false;
+                    title = "下载已取消";
+                    message = "已停止保存" + label;
+                } else {
+                    Log.e(DouyinModule.TAG, "comment media download failed", error);
+                    success = false;
+                    title = "下载失败";
+                    message = "评论媒体保存失败：" + describe(error);
+                }
+            } finally {
+                task.unbindCurrentThread();
+                PENDING.decrementAndGet();
             }
+            task.finish(title, message);
             try {
                 done.onFinish(message, success);
             } catch (RuntimeException ignored) {
@@ -80,7 +127,9 @@ final class CommentMediaDownloader {
         });
     }
 
-    private static int saveImages(Context context, CommentHook.Media media)
+    private static int saveImages(
+            Context context, CommentHook.Media media,
+            VideoDownloader.ExternalTask task)
             throws IOException {
         int total = media.imageCandidates.size();
         int saved = 0;
@@ -119,12 +168,16 @@ final class CommentMediaDownloader {
                             + VideoDownloader.extensionOf(normalized.mime);
                     publish(context, prepared, fileName, normalized.mime,
                             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                            Environment.DIRECTORY_PICTURES);
+                            Environment.DIRECTORY_PICTURES + "/" + albumName());
                     Log.i(DouyinModule.TAG, "comment image saved: " + fileName);
                     saved++;
                     savedThis = true;
                     break;
                 } catch (Throwable error) {
+                    if (task.isCancelled()) {
+                        // 用户取消：整批停下，不换候选、不继续下一张
+                        throw new IOException("下载已取消");
+                    }
                     // 连 OOM 一起接：转码是全内存操作，大图会撑出 Error 而非 Exception，
                     // 漏接会导致整批图片被判死而不是换下一个候选（同 VideoDownloader 的教训）
                     lastError = describe(error);
@@ -141,6 +194,10 @@ final class CommentMediaDownloader {
             if (!savedThis) {
                 failures.add(lastError);
             }
+            task.progressCount(
+                    "正在保存评论图片… 已完成 " + saved + "/" + total
+                            + (failures.isEmpty() ? "" : "（" + failures.size() + " 张失败）"),
+                    index + 1, total);
         }
         if (saved == 0 && !failures.isEmpty()) {
             throw new IOException(failures.get(0));
@@ -148,7 +205,9 @@ final class CommentMediaDownloader {
         return saved;
     }
 
-    private static void saveAudio(Context context, CommentHook.Media media)
+    private static void saveAudio(
+            Context context, CommentHook.Media media,
+            VideoDownloader.ExternalTask task)
             throws IOException {
         String lastError = null;
         for (String url : media.audioCandidates) {
@@ -168,10 +227,13 @@ final class CommentMediaDownloader {
                         "douyin_comment_" + System.currentTimeMillis() + ".mp3",
                         "audio/mpeg",
                         MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                        Environment.DIRECTORY_MUSIC);
+                        Environment.DIRECTORY_MUSIC + "/" + albumName());
                 Log.i(DouyinModule.TAG, "comment audio saved as mp3");
                 return;
             } catch (Throwable error) {
+                if (task.isCancelled()) {
+                    throw new IOException("下载已取消");
+                }
                 lastError = describe(error);
                 Log.w(DouyinModule.TAG, "comment audio candidate failed: " + url, error);
             } finally {
@@ -184,6 +246,12 @@ final class CommentMediaDownloader {
             }
         }
         throw new IOException(lastError == null ? "语音评论下载失败" : lastError);
+    }
+
+    /** 保存相册名（App 设置同步到 content_filter 组），与其它下载链路统一。 */
+    private static String albumName() {
+        return com.zz.douyin.FilterPreferences.readAlbumName(
+                com.zz.douyin.HookLog.prefs());
     }
 
     /**
@@ -205,8 +273,13 @@ final class CommentMediaDownloader {
             publishScoped(context, source, fileName, mimeType, collection, relativePath);
             return;
         }
-        // API 26-28 没有 RELATIVE_PATH，直接写公共目录再扫媒体库（需要宿主有存储权限）
-        File directory = Environment.getExternalStoragePublicDirectory(relativePath);
+        // API 26-28 没有 RELATIVE_PATH，直接写公共目录再扫媒体库（需要宿主有存储权限）。
+        // relativePath 形如 Pictures/<相册名>：第一段是公共目录类型，其余是子目录。
+        String[] segments = relativePath.split("/", 2);
+        File directory = Environment.getExternalStoragePublicDirectory(segments[0]);
+        if (segments.length > 1 && !segments[1].isEmpty()) {
+            directory = new File(directory, segments[1]);
+        }
         if (!directory.isDirectory() && !directory.mkdirs()) {
             throw new IOException("无法创建 " + relativePath + " 目录");
         }
