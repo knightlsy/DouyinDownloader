@@ -84,7 +84,18 @@ final class ImmersiveUi {
     private static volatile boolean openCommentsOnDoubleTap;
     private static volatile boolean moduleEnabled = true;
     private static volatile boolean blockDoubleTap;
-    private static volatile boolean immersiveEnabled = true;
+    /*
+     * 初值 fail-closed（条目 10）：偏好读到之前沉浸/自动翻页都不生效。
+     * configurePreferences 会在子系统装载时立刻按真实配置刷新
+     * （从未设置时默认开，保持既有行为；读不到时保持上次值/关）。
+     */
+    private static volatile boolean immersiveEnabled;
+    private static volatile boolean autoNextOnComplete;
+    private static volatile boolean autoSkipOnError;
+    /** HIDDEN 非空的快速标志：触摸/每帧路径先看它，不拿锁查 WeakHashMap。 */
+    private static volatile boolean hiddenViewsActive;
+    /** 上次因宿主浮层暂停沉浸的浮层类名，只用于日志去重。 */
+    private static String lastOverlayClass;
     // 首次使用引导：只允许弹一次 Toast，避免每次暂停都骚扰用户。
     // 持久化（审查条目 7）：此前只有进程内标志，抖音每重启一次就再弹一遍。
     // 远程偏好在 hook 侧只读（libxposed 契约，写了静默失效），所以「已展示」
@@ -186,12 +197,27 @@ final class ImmersiveUi {
         return isLandscapeFeed(active.get());
     }
 
+    /*
+     * 双击只在 Feed 占屏时拦截（条目 5）：图片查看缩放、直播、个人页等
+     * 场景的双击一律放行宿主。Feed 占屏判据见
+     * FeedContentTracker.isFeedPanelVisible（panel pager 可见盖中心），
+     * 不构造快照，双击回调里调用也便宜。
+     */
+    private static boolean isFeedPageActive() {
+        Activity activity = activeActivity();
+        if (activity == null || isLandscapeFeed(activity)) {
+            return false;
+        }
+        View decor = activeDecor(activity);
+        return decor != null && FeedContentTracker.isFeedPanelVisible(decor);
+    }
+
     static boolean shouldBlockDoubleTap() {
-        return moduleEnabled && blockDoubleTap && !isLandscapeFeedActive();
+        return moduleEnabled && blockDoubleTap && isFeedPageActive();
     }
 
     static boolean shouldOpenCommentsOnDoubleTap() {
-        return moduleEnabled && openCommentsOnDoubleTap && !isLandscapeFeedActive();
+        return moduleEnabled && openCommentsOnDoubleTap && isFeedPageActive();
     }
 
     /**
@@ -200,7 +226,7 @@ final class ImmersiveUi {
      * gesture is still consumed so the like/heart animation never runs.
      */
     static void onDoubleTapForComments() {
-        if (!moduleEnabled || !openCommentsOnDoubleTap) {
+        if (!moduleEnabled || !openCommentsOnDoubleTap || !isFeedPageActive()) {
             return;
         }
         long now = SystemClock.uptimeMillis();
@@ -336,6 +362,10 @@ final class ImmersiveUi {
         showDanmaku = com.zz.douyin.FilterPreferences.readShowDanmaku(preferences);
         openCommentsOnDoubleTap =
                 com.zz.douyin.FilterPreferences.readDoubleTapComments(preferences);
+        autoNextOnComplete =
+                com.zz.douyin.FilterPreferences.readAutoNextOnComplete(preferences);
+        autoSkipOnError =
+                com.zz.douyin.FilterPreferences.readAutoSkipOnError(preferences);
         MAIN.post(() -> {
             if (changed) {
                 touchGestureToken++;
@@ -451,8 +481,8 @@ final class ImmersiveUi {
             touchDownY = event.getRawY();
             touchDownAt = event.getEventTime();
             View decor = activeDecor(activity);
-            FeedContentTracker.Snapshot model = FeedContentTracker.current(decor);
-            touchDownObservedAid = model == null ? null : model.aid;
+            // DOWN 只读 aid（条目 37），不构造完整快照压触摸热路径。
+            touchDownObservedAid = FeedContentTracker.currentAid(decor);
             touchDownAid = touchDownObservedAid == null
                     ? lastAcceptedAid
                     : touchDownObservedAid;
@@ -701,7 +731,21 @@ final class ImmersiveUi {
     }
 
     static void onPlaybackCompleted(String reason) {
-        MAIN.post(() -> advanceToNext(reason, 0, lastAcceptedAid));
+        onPlaybackCompleted(reason, false);
+    }
+
+    /**
+     * 播完/出错自动翻页总门（条目 4）：两个独立开关，默认开保持既有
+     * 行为；关掉后播完循环/停在片尾、出错停在错误帧并恢复界面，
+     * 不再无处可关。重试时也会复查开关，中途关掉立即停。
+     */
+    static void onPlaybackCompleted(String reason, boolean playbackError) {
+        MAIN.post(() -> advanceToNext(reason, playbackError, 0, lastAcceptedAid));
+    }
+
+    private static boolean autoAdvanceAllowed(boolean playbackError) {
+        return moduleEnabled
+                && (playbackError ? autoSkipOnError : autoNextOnComplete);
     }
 
     /**
@@ -714,11 +758,30 @@ final class ImmersiveUi {
      * 重试前若内容 aid 已经变了（用户自己滑走了），放弃重试，避免多翻一页。
      * 不能用 isPlaying 判断：片尾绕回时同一视频还在播，那正是要重试的场景。
      */
-    private static void advanceToNext(String reason, int attempt, String originAid) {
-        if (!moduleEnabled) return;
+    private static void advanceToNext(
+            String reason,
+            boolean playbackError,
+            int attempt,
+            String originAid
+    ) {
+        if (!autoAdvanceAllowed(playbackError)) {
+            if (playbackError && attempt == 0) {
+                // 出错又不自动跳：把界面恢复出来，用户能自己处理/滑动。
+                Activity activity = activeActivity();
+                restoreAll(activity, activeDecor(activity));
+                scheduleScan(0L);
+            }
+            return;
+        }
         Activity activity = activeActivity();
         if (isLandscapeFeed(activity)) return;
         View decor = activeDecor(activity);
+        if (decor != null && !FeedContentTracker.isFeedPanelVisible(decor)) {
+            // 不在 Feed 占屏页面不自动翻（条目 6 同口径）。
+            Log.i(DouyinModule.TAG,
+                    "auto advance skipped: feed panel not visible (" + reason + ")");
+            return;
+        }
         if (decor != null && swipeToNext(decor, reason)) {
             return;
         }
@@ -737,7 +800,7 @@ final class ImmersiveUi {
                 // 内容已经换了：用户或宿主已经翻过去了，不再补翻。
                 return;
             }
-            advanceToNext(reason, attempt + 1, originAid);
+            advanceToNext(reason, playbackError, attempt + 1, originAid);
         }, 600L * (attempt + 1));
     }
 
@@ -807,13 +870,15 @@ final class ImmersiveUi {
         }
 
         if (PlaybackState.consumePlaybackError()) {
-            onPlaybackCompleted("playback error");
+            // 先消费再按开关决定：关掉自动跳时不能把错误状态留着，
+            // 否则重新打开开关会把旧错误当新事件补翻一页。
+            onPlaybackCompleted("playback error", true);
             scheduleNextScan();
             return;
         }
 
         if (PlaybackState.consumeLoopBoundary()) {
-            onPlaybackCompleted("completed loop boundary");
+            onPlaybackCompleted("completed loop boundary", false);
             scheduleNextScan();
             return;
         }
@@ -823,11 +888,14 @@ final class ImmersiveUi {
             return;
         }
 
-        boolean keepUiHidden = immersiveEnabled && PlaybackState.shouldKeepUiHidden();
-        RenderViews realVideos =
-                keepUiHidden
-                        ? findVisibleRealVideoViews(decor)
-                        : RenderViews.EMPTY;
+        /*
+         * 沉浸只限 Feed 占屏页面（条目 6）：搜索/详情/个人页等有居中
+         * 视频但 Feed panel 不占屏的页面一律不隐藏宿主 UI。
+         */
+        boolean keepUiHidden = immersiveEnabled
+                && PlaybackState.shouldKeepUiHidden()
+                && FeedContentTracker.isFeedPanelVisible(decor);
+        ScanViews scanViews = keepUiHidden ? findScanViews(decor) : null;
 
         if (!keepUiHidden) {
             restoreAll(activity, decor);
@@ -847,7 +915,7 @@ final class ImmersiveUi {
          * 用户暂停时用原生按钮打开的评论区（commentsOpenedAt 为 0）
          * 同样认领，避免恢复播放后把面板藏掉。
          */
-        boolean commentPanelVisible = isCommentPanelVisible(decor);
+        boolean commentPanelVisible = scanViews.commentPanelVisible;
         boolean commentOpening = commentsOpenedAt > 0L
                 && SystemClock.uptimeMillis() - commentsOpenedAt < 1_200L;
         if (commentPanelVisible || commentOpening) {
@@ -866,8 +934,19 @@ final class ImmersiveUi {
         }
         List<View> videos = findVisibleVideoViews(
                 decor,
-                realVideos.visibleVideos
+                scanViews.visibleVideos
         );
+        // videos 为空（过渡期）不判浮层：主容器此时不包含已确认的
+        // 视频层，结构判据会把主容器误认成浮层。过渡期走原有 hold 逻辑。
+        if (!videos.isEmpty()
+                && isHostOverlayVisible(decor, videos, scanViews.overlayCandidates)) {
+            // 宿主浮层（分享/倍速/画质/作者卡等）打开期间暂停隐藏，
+            // 浮层关掉后扫描自动恢复沉浸（条目 6）。浮层关闭无事件
+            // 可挂，500ms 低频复查（同评论面板口径），不占过渡期高频扫描。
+            restoreAll(activity, decor);
+            scheduleScan(COMMENT_POLL_INTERVAL_MS);
+            return;
+        }
         if (!videos.isEmpty()) {
             videoMissingLogged = false;
             expandVideoViewport(decor, videos);
@@ -887,7 +966,7 @@ final class ImmersiveUi {
             }
             restorePreservedPaths(preservedViews);
             hideOutsidePreservedPaths(decor, preservedViews);
-            updateGesturePaths(decor, videos);
+            updateGesturePaths(decor, videos, scanViews.gestureCandidates);
             hideSystemBars(activity, decor);
         } else {
             long now = SystemClock.uptimeMillis();
@@ -1196,26 +1275,211 @@ final class ImmersiveUi {
         }
     }
 
-    private static RenderViews findVisibleRealVideoViews(View root) {
-        List<View> candidates = new ArrayList<>();
-        List<View> photoCandidates = new ArrayList<>();
-        collectRenderViews(root, candidates, photoCandidates);
-        List<View> visible = centeredVisibleVideoViews(root, candidates);
+    /*
+     * 一趟全树遍历同时收集：视频/图文渲染层、评论面板是否可见、
+     * 手势候选、宿主浮层候选（条目 37）。原来评论面板、渲染层、
+     * 手势路径各扫一遍全树，过渡期 100ms 一拍就是多趟叠加。
+     * 弹幕层只在 showDanmaku 打开时单独扫（默认关，不进热路径）。
+     */
+    private static ScanViews findScanViews(View root) {
+        List<View> surfaces = new ArrayList<>();
+        List<View> photos = new ArrayList<>();
+        List<View> gestureCandidates = new ArrayList<>();
+        List<View> overlayCandidates = new ArrayList<>();
+        boolean[] commentVisible = {false};
+        collectScanViews(
+                root, root, surfaces, photos,
+                gestureCandidates, overlayCandidates, commentVisible
+        );
+        List<View> visible = centeredVisibleVideoViews(root, surfaces);
         visible.removeIf(ImmersiveUi::isRenderSurfaceUnavailable);
         List<View> preserved = new ArrayList<>(visible);
         // 图文/图集 posts draw the photo in a large image or Skity view while the "video"
         // surface stays black. Merging those layers unconditionally (instead of waiting for
         // the content model) removes the black frame when a video turns into a 图文 post.
-        for (View photo : centeredVisibleVideoViews(root, photoCandidates)) {
+        for (View photo : centeredVisibleVideoViews(root, photos)) {
             if (!preserved.contains(photo)) {
                 preserved.add(photo);
             }
         }
-        return preserved.isEmpty()
-                ? RenderViews.EMPTY
-                : new RenderViews(preserved);
+        return new ScanViews(
+                preserved,
+                commentVisible[0],
+                gestureCandidates,
+                overlayCandidates
+        );
     }
 
+    private static void collectScanViews(
+            View node,
+            View root,
+            List<View> surfaces,
+            List<View> photos,
+            List<View> gestureCandidates,
+            List<View> overlayCandidates,
+            boolean[] commentVisible
+    ) {
+        String className = node.getClass().getName();
+        String lowerName = className.toLowerCase(java.util.Locale.ROOT);
+        if (node instanceof SurfaceView || node instanceof TextureView) {
+            surfaces.add(node);
+        } else if (node instanceof ImageView) {
+            if (lowerName.endsWith("imageview")
+                    || lowerName.contains("drawee")
+                    || lowerName.contains("photoview")
+                    || lowerName.contains("slides")) {
+                photos.add(node);
+            }
+        } else if (lowerName.contains("functorview")
+                || lowerName.contains("horizon")
+                || lowerName.contains("slidesview")
+                || lowerName.contains("slideview")
+                || lowerName.contains("slidepager")) {
+            photos.add(node);
+        }
+
+        if (!commentVisible[0]
+                && (lowerName.contains(".comment.")
+                || lowerName.contains("commentlist")
+                || lowerName.contains("commentpanel")
+                || lowerName.contains("commentinput"))
+                && node.isShown()) {
+            Rect rect = new Rect();
+            int minHeight = Math.max(1, root.getHeight() / 4);
+            if (node.getGlobalVisibleRect(rect) && rect.height() >= minHeight) {
+                commentVisible[0] = true;
+            }
+        }
+
+        if (node.isAttachedToWindow()
+                && node.getVisibility() == View.VISIBLE) {
+            if (ImmersiveTouchPolicy.isGestureView(className)
+                    && node.getWidth() >= root.getWidth() * 0.8f
+                    && node.getHeight() >= root.getHeight() * 0.5f) {
+                gestureCandidates.add(node);
+            }
+            // 宿主浮层候选先按几何粗筛，精确判定在 isHostOverlayVisible
+            //（需要先知道视频层在哪、pager 在哪）。
+            if (node != root
+                    && node instanceof ViewGroup
+                    && node.getWidth() >= root.getWidth() * 0.7f
+                    && node.getHeight() >= root.getHeight() * 0.15f) {
+                overlayCandidates.add(node);
+            }
+        }
+
+        if (node instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                collectScanViews(
+                        group.getChildAt(i), root, surfaces, photos,
+                        gestureCandidates, overlayCandidates, commentVisible
+                );
+            }
+        }
+    }
+
+    /*
+     * 宿主浮层判定（条目 6）：分享/倍速/画质/作者卡等面板打开时暂停
+     * 沉浸隐藏。两条判据任一命中：
+     *   a) 类名带浮层特征（sheet/dialog/popup/share/speed/quality 等）
+     *      且实际可见面积够大；
+     *   b) 结构判据：不在 Feed pager 内、不包含/不属于视频层、宽高
+     *      占屏足够（>=80% 宽、>=35% 高）且内部有实际可见的可点控件。
+     * 预加载的相邻 Feed 页在 pager 内，(b) 天然排除；右侧操作栏宽度
+     * 不够、底部标题区高度不够，都不会误触发。被我们 alpha=0 的浮层
+     * isShown 仍为真、可见矩形仍在，所以隐藏后也能检出并恢复。
+     */
+    private static boolean isHostOverlayVisible(
+            View decor,
+            List<View> videos,
+            List<View> candidates
+    ) {
+        View pager = FeedContentTracker.currentPager(decor);
+        Rect rect = new Rect();
+        for (View candidate : candidates) {
+            if (!candidate.isShown()
+                    || !candidate.getGlobalVisibleRect(rect)
+                    || rect.width() < decor.getWidth() * 0.7f
+                    || rect.height() < decor.getHeight() * 0.15f
+                    || containsAny(candidate, videos)
+                    || isDescendantOfAnyVideo(candidate, videos)
+                    || DanmakuViewClassifier.isContainer(candidate.getClass().getName())
+                    || ImmersiveTouchPolicy.isGestureView(candidate.getClass().getName())) {
+                continue;
+            }
+            String lowerName = candidate.getClass().getName()
+                    .toLowerCase(java.util.Locale.ROOT);
+            // 命名判据额外要求高度不满屏且内部有可见可点控件：常驻的
+            // 全屏 BottomSheet 宿主容器类名也带 sheet，不能误判为浮层打开。
+            boolean namedOverlay = rect.height() < decor.getHeight() * 0.92f
+                    && hasShownClickableDescendant(candidate, 0)
+                    && (lowerName.contains("bottomsheet")
+                    || lowerName.contains("sheet")
+                    || lowerName.contains("dialog")
+                    || lowerName.contains("popup")
+                    || lowerName.contains("sharepanel")
+                    || lowerName.contains("speed")
+                    || lowerName.contains("quality")
+                    || lowerName.contains("definition")
+                    || lowerName.contains("authorcard")
+                    || lowerName.contains("floatpanel")
+                    || lowerName.contains("bottompanel"));
+            boolean structuralOverlay = rect.width() >= decor.getWidth() * 0.8f
+                    && rect.height() >= decor.getHeight() * 0.35f
+                    && (pager == null || !isDescendantOf(candidate, pager))
+                    && hasShownClickableDescendant(candidate, 0);
+            if (namedOverlay || structuralOverlay) {
+                String overlayClass = candidate.getClass().getName();
+                if (!overlayClass.equals(lastOverlayClass)) {
+                    lastOverlayClass = overlayClass;
+                    Log.i(DouyinModule.TAG,
+                            "host overlay visible, immersive paused: " + overlayClass);
+                }
+                return true;
+            }
+        }
+        lastOverlayClass = null;
+        return false;
+    }
+
+    private static boolean isDescendantOf(View node, View ancestor) {
+        View current = node;
+        while (current != null) {
+            if (current == ancestor) {
+                return true;
+            }
+            current = current.getParent() instanceof View parent ? parent : null;
+        }
+        return false;
+    }
+
+    private static boolean isDescendantOfAnyVideo(View node, List<View> videos) {
+        for (View video : videos) {
+            if (isDescendantOf(node, video)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 浮层内部要有实际可见的可点控件，空的浮层宿主容器不算浮层打开。 */
+    private static boolean hasShownClickableDescendant(View node, int depth) {
+        if (depth > 6) {
+            return false;
+        }
+        if (node.isShown() && node.isClickable() && node.hasOnClickListeners()
+                && node.getWidth() > 0 && node.getHeight() > 0) {
+            return true;
+        }
+        if (node instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (hasShownClickableDescendant(group.getChildAt(i), depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     /** True while a comment sheet covers the lower part of the feed. */
     private static boolean isCommentPanelVisible(View decor) {
@@ -1346,38 +1610,6 @@ final class ImmersiveUi {
         if (view instanceof ViewGroup group) {
             for (int i = 0; i < group.getChildCount(); i++) {
                 collectRealVideoViews(group.getChildAt(i), out);
-            }
-        }
-    }
-
-    /** Single tree walk filling both the surface and the 图文 content candidates. */
-    private static void collectRenderViews(
-            View view,
-            List<View> surfaces,
-            List<View> photos
-    ) {
-        if (view instanceof SurfaceView || view instanceof TextureView) {
-            surfaces.add(view);
-        } else {
-            String className = view.getClass().getName().toLowerCase(java.util.Locale.ROOT);
-            if (view instanceof ImageView) {
-                if (className.endsWith("imageview")
-                        || className.contains("drawee")
-                        || className.contains("photoview")
-                        || className.contains("slides")) {
-                    photos.add(view);
-                }
-            } else if (className.contains("functorview")
-                    || className.contains("horizon")
-                    || className.contains("slidesview")
-                    || className.contains("slideview")
-                    || className.contains("slidepager")) {
-                photos.add(view);
-            }
-        }
-        if (view instanceof ViewGroup group) {
-            for (int i = 0; i < group.getChildCount(); i++) {
-                collectRenderViews(group.getChildAt(i), surfaces, photos);
             }
         }
     }
@@ -1560,11 +1792,10 @@ final class ImmersiveUi {
                         && !containsAny(view, preservedViews))) {
                     continue;
                 }
-                view.setAlpha(saved.alpha);
-                view.setVisibility(saved.visibility);
-                view.setImportantForAccessibility(saved.accessibility);
+                restoreSavedView(view, saved);
                 HIDDEN.remove(view);
             }
+            hiddenViewsActive = !HIDDEN.isEmpty();
         }
     }
 
@@ -1572,23 +1803,60 @@ final class ImmersiveUi {
         if (!HIDDEN.containsKey(view)) {
             HIDDEN.put(view, new SavedView(
                     view.getAlpha(),
-                    view.getImportantForAccessibility(),
-                    view.getVisibility()
+                    view.getImportantForAccessibility()
             ));
         }
         view.setAlpha(0f);
         view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        hiddenViewsActive = true;
+    }
+
+    /**
+     * 恢复一个被隐藏的视图：只写回我们改过的 alpha/无障碍标记，且仅当
+     * 当前值仍是我们设的值（alpha=0 / NO_HIDE_DESCENDANTS）时才写 ——
+     * 宿主在隐藏期间自己改过的值保留宿主的。visibility 从不写回。
+     */
+    private static void restoreSavedView(View view, SavedView saved) {
+        if (view.getAlpha() == 0f) {
+            view.setAlpha(saved.alpha);
+        }
+        if (view.getImportantForAccessibility()
+                == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
+            view.setImportantForAccessibility(saved.accessibility);
+        }
     }
 
     private static boolean hasHiddenViews() {
-        synchronized (HIDDEN) {
-            return !HIDDEN.isEmpty();
-        }
+        return hiddenViewsActive;
+    }
+
+    /** 触摸守卫的廉价前置判断（条目 37）：全是 volatile 读，不拿锁不走树。 */
+    static boolean isHiddenTouchGuardActive() {
+        return moduleEnabled && immersiveEnabled && hiddenViewsActive;
     }
 
     private static void updateGesturePaths(View root, List<View> videos) {
         GESTURE_PATHS.clear();
         collectGesturePaths(root, root, videos);
+    }
+
+    /** 用合并扫描已收集的手势候选更新路径，不再单独扫一遍全树（条目 37）。 */
+    private static void updateGesturePaths(
+            View root,
+            List<View> videos,
+            List<View> gestureCandidates
+    ) {
+        GESTURE_PATHS.clear();
+        for (View candidate : gestureCandidates) {
+            if (!overlapsAnyVideo(candidate, videos)) {
+                continue;
+            }
+            View path = candidate;
+            while (path != null) {
+                GESTURE_PATHS.add(path);
+                path = path.getParent() instanceof View parent ? parent : null;
+            }
+        }
     }
 
     private static void collectGesturePaths(View node, View root, List<View> videos) {
@@ -1639,14 +1907,16 @@ final class ImmersiveUi {
     }
 
     static boolean shouldBlockHiddenTouch(View view, boolean cancel) {
+        // 廉价判断在前（条目 37）：cancel/开关/快速标志都是字段读，
+        // 横屏判定要拿 Activity 类名，合成点击要读时钟，都排后面。
+        if (cancel || !isHiddenTouchGuardActive()) {
+            return false;
+        }
         if (isLandscapeFeedActive()) {
             return false;
         }
         if (isSyntheticTapActive()) {
             // Our own comment tap has to reach the hidden right bar.
-            return false;
-        }
-        if (!moduleEnabled || !immersiveEnabled || cancel || !hasHiddenViews()) {
             return false;
         }
         boolean hidden = false;
@@ -1667,10 +1937,10 @@ final class ImmersiveUi {
         // HIDDEN 为空时（绝大多数字段、以及模块关闭后）必须立刻返回：
         // 原来无论有没有要隐藏的视图，都要拿一次锁 + new 一个 ArrayList
         // 拷全表 + 逐项 isAttachedToWindow/getAlpha，纯属每帧白烧。
-        if (HIDDEN.isEmpty()) return;
+        if (!hiddenViewsActive) return;
         synchronized (HIDDEN) {
-            for (Map.Entry<View, SavedView> entry :
-                    new ArrayList<>(HIDDEN.entrySet())) {
+            // 循环内不改表，不必每帧拷贝全表（条目 37）。
+            for (Map.Entry<View, SavedView> entry : HIDDEN.entrySet()) {
                 View view = entry.getKey();
                 if (view != null && view.isAttachedToWindow()
                         && view.getAlpha() != 0f) {
@@ -1739,9 +2009,7 @@ final class ImmersiveUi {
                 View view = entry.getKey();
                 SavedView saved = entry.getValue();
                 if (view != null && saved != null) {
-                    view.setAlpha(saved.alpha);
-                    view.setVisibility(saved.visibility);
-                    view.setImportantForAccessibility(saved.accessibility);
+                    restoreSavedView(view, saved);
                     if (restored < 5) {
                         if (samples.length() > 0) {
                             samples.append(',');
@@ -1755,6 +2023,7 @@ final class ImmersiveUi {
             }
             HIDDEN.clear();
             GESTURE_PATHS.clear();
+            hiddenViewsActive = false;
         }
         if (restored > 0) {
             Log.d(DouyinModule.TAG,
@@ -2243,6 +2512,17 @@ final class ImmersiveUi {
                     "filter suspended for 60s after " + filterBurstCount
                             + " consecutive skips");
             filterBurstCount = 0;
+            // 熔断必须让用户知道（条目 33）：原来只打 logcat，广告停在
+            // 屏上 60 秒用户只会以为过滤坏了。只在熔断触发这一刻弹一次。
+            try {
+                Toast.makeText(
+                        decor.getContext(),
+                        "内容过滤已暂停 1 分钟（连续跳过过多）",
+                        Toast.LENGTH_SHORT
+                ).show();
+            } catch (Throwable error) {
+                Log.w(DouyinModule.TAG, "filter suspension toast failed", error);
+            }
             return false;
         }
         if (!swipeToNext(decor, reason)) {
@@ -2254,26 +2534,38 @@ final class ImmersiveUi {
         return true;
     }
 
+    /*
+     * 只保存我们改过的 alpha 与无障碍标记（条目 6）：visibility 我们
+     * 从未改过，恢复时绝不写回 —— 宿主在隐藏期间自己 GONE 掉的控件
+     * 不能被我们复活，自己改过的 alpha 也不能被旧值覆盖（恢复时只在
+     * 当前值仍是我们设的值时才写回，见 restoreSavedView）。
+     */
     private static final class SavedView {
         final float alpha;
         final int accessibility;
-        final int visibility;
 
-        SavedView(float alpha, int accessibility, int visibility) {
+        SavedView(float alpha, int accessibility) {
             this.alpha = alpha;
             this.accessibility = accessibility;
-            this.visibility = visibility;
         }
     }
 
-    private static final class RenderViews {
-        static final RenderViews EMPTY =
-                new RenderViews(Collections.emptyList());
-
+    private static final class ScanViews {
         final List<View> visibleVideos;
+        final boolean commentPanelVisible;
+        final List<View> gestureCandidates;
+        final List<View> overlayCandidates;
 
-        RenderViews(List<View> visibleVideos) {
+        ScanViews(
+                List<View> visibleVideos,
+                boolean commentPanelVisible,
+                List<View> gestureCandidates,
+                List<View> overlayCandidates
+        ) {
             this.visibleVideos = visibleVideos;
+            this.commentPanelVisible = commentPanelVisible;
+            this.gestureCandidates = gestureCandidates;
+            this.overlayCandidates = overlayCandidates;
         }
     }
 

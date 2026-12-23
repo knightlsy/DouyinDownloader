@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 抖音一打开就顺带续完，用户不需要任何额外操作 —— 这是这个功能最合理的形态，
  * 因为续火花本质上要求「今天打开过抖音」。
  *
- * **手动**：App 侧点「立即执行」时，通过 {@link #runNow} 直接触发（不受时段限制）。
+ * **手动**：App 侧点「立即执行」时，通过手动请求标记触发（不受时段限制）。
  *
  * ## 并发与安全
  *
@@ -521,19 +521,6 @@ public final class SparkRunner {
         }
     }
 
-    /**
-     * 手动立即执行。供 App 侧「立即续一次」按钮使用。
-     *
-     * @return 是否成功启动（正在跑或条件不满足时返回 false）
-     */
-    public static boolean runNow() {
-        SparkPreferences.Config config = SparkPreferences.read(sparkPrefs());
-        if (!config.enabled) {
-            HookLog.w(TAG, "runNow 被调用但总开关是关的");
-            return false;
-        }
-        return dispatch(config, false, 0L);
-    }
 
     /**
      * 起一个后台线程跑一轮；已有一轮在跑时把手动请求排队，绝不静默丢弃。
