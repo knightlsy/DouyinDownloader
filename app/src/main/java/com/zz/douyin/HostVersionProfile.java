@@ -204,17 +204,41 @@ public final class HostVersionProfile {
     }
 
     /** 读抖音版本（App 与 hook 进程通用）；读不到 versionCode=-1、versionName=null，不抛。 */
+    private static volatile String lastReadError = "";
+
+    /** 上次读版本失败原因（日志用）；成功为空串。 */
+    public static String lastReadError() {
+        return lastReadError;
+    }
+
     public static HostVersionInfo readHostVersion(Context context) {
-        if (context == null) {
+        Context ctx = context;
+        if (ctx == null) {
+            // hook 进程 onPackageReady 早于 Application 创建，调用方传的
+            // Context 常为 null；自己再从 ActivityThread 捞一次。
+            try {
+                Object app = Class.forName("android.app.ActivityThread")
+                        .getMethod("currentApplication").invoke(null);
+                if (app instanceof Context) {
+                    ctx = (Context) app;
+                }
+            } catch (Throwable ignored) {
+                // 下面统一报原因
+            }
+        }
+        if (ctx == null) {
+            lastReadError = "Context 为 null（Application 尚未创建）";
             return new HostVersionInfo(null, -1L);
         }
         try {
-            PackageInfo info = context.getPackageManager()
+            PackageInfo info = ctx.getPackageManager()
                     .getPackageInfo(HOST_PACKAGE, 0);
             long code = Build.VERSION.SDK_INT >= 28
                     ? info.getLongVersionCode() : info.versionCode;
+            lastReadError = "";
             return new HostVersionInfo(info.versionName, code);
         } catch (Throwable error) {
+            lastReadError = error.getClass().getSimpleName() + ": " + error.getMessage();
             return new HostVersionInfo(null, -1L);
         }
     }

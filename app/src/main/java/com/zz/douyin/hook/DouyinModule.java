@@ -106,7 +106,8 @@ public final class DouyinModule extends XposedModule {
                     + com.zz.douyin.HostVersionProfile.activeHostName()
                     + " (versionCode="
                     + com.zz.douyin.HostVersionProfile.activeHostCode()
-                    + ")，注入走最近一版档案+签名兜底，当前支持 "
+                    + ")，原因=" + com.zz.douyin.HostVersionProfile.lastReadError()
+                    + "，注入走最近一版档案+签名兜底，当前支持 "
                     + com.zz.douyin.HostVersionProfile.supportedVersionNames());
         }
 
@@ -384,6 +385,24 @@ public final class DouyinModule extends XposedModule {
                         // 宿主版本也读不到；这里拿到真 Context 后补发一次。
                         HookLog.i(TAG, "宿主抖音版本=" + hostVersion()
                                 + " 模块版本=" + moduleVersion());
+                        // onPackageReady 时 Context 为 null，版本档案没匹配上；
+                        // 这里拿到真 Context 后重读一次，注入代码读 active()
+                        // 是动态的，后续长按/分享即用正确档案。
+                        if (com.zz.douyin.HostVersionProfile.activeHostCode() <= 0) {
+                            isolate("host version profile retry", () -> {
+                                com.zz.douyin.HostVersionProfile p =
+                                        com.zz.douyin.HostVersionProfile.init(
+                                                activity.getApplicationContext());
+                                HookLog.i(TAG, "版本档案重读: "
+                                        + com.zz.douyin.HostVersionProfile.activeHostName()
+                                        + " (versionCode="
+                                        + com.zz.douyin.HostVersionProfile.activeHostCode()
+                                        + ") 受支持="
+                                        + com.zz.douyin.HostVersionProfile.activeSupported()
+                                        + " 档案=" + p.versionName
+                                        + " 原因=" + com.zz.douyin.HostVersionProfile.lastReadError());
+                            });
+                        }
                         isolate("hook health publish", () -> com.zz.douyin.HookHealth.publish(
                                 activity.getApplicationContext(), hostVersion(), moduleVersion()));
                     }
