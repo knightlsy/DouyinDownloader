@@ -664,20 +664,20 @@ final class CommentItemEntry {
         int bestScore = 0;
         String bestWord = null;
         for (Candidate candidate : candidates) {
-            String title = candidate.title;
-            if (title == null || title.isEmpty()) {
-                continue;
-            }
             if (!renders(candidate.item)) {
                 // 宿主自己都不渲染这一项（ChannelModel.g 是渲染开关），拿它当模板会连累我们
                 continue;
             }
-            int score = scoreOf(title);
-            // 类名是明文的保存/下载类模板图标语义最对，给最高分；
-            // 标题读不到时类名也能救（title 为空上面已 continue，这里只加分）。
+            String title = candidate.title;
             String className = candidate.item.getClass().getSimpleName();
+            // 类名分先算：标题读不到的 SaveImage 此前被 title 空跳过，
+            // 反而让「识别图片」(VisualSearch，标题含图片) 当了模板。
+            int score = title == null || title.isEmpty() ? 0 : scoreOf(title);
             if (className.contains("SaveImage") || className.contains("Download")) {
                 score = Math.max(score, 3);
+            }
+            if (className.contains("Search") || className.contains("Report")) {
+                score = 0;
             }
             if (score > bestScore) {
                 bestScore = score;

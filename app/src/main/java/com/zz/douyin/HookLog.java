@@ -280,7 +280,7 @@ public final class HookLog {
                     // 汇总拆分构成：只丢 I/D 是噪音被裁，丢过 W/E 是分诊
                     // 事故——后者汇总走 wMust 保底（不占窗口名额），
                     // 前者占一个名额即可。
-                    summary = new Entry('W', "hooklog",
+                    summary = new Entry(droppedHigh > 0 ? 'W' : 'I', "hooklog",
                             "限流丢弃 " + (droppedLow + droppedHigh) + " 条（I/D "
                                     + droppedLow + "，W/E " + droppedHigh
                                     + "；每秒上限 " + MAX_PER_WINDOW

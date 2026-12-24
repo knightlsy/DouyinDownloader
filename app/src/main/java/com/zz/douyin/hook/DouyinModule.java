@@ -101,6 +101,12 @@ public final class DouyinModule extends XposedModule {
         if (com.zz.douyin.HostVersionProfile.activeSupported()) {
             HookLog.i(TAG, "抖音版本受支持: " + profile.versionName
                     + " (" + profile.versionCode + ")，已加载对应注入档案");
+        } else if (com.zz.douyin.HostVersionProfile.activeHostCode() <= 0) {
+            // 首读拿不到 Context 是预期内（Application 未创建），首个
+            // Activity 恢复时会重读；这里只记 I 级，不吓人。
+            HookLog.i(TAG, "抖音版本首读待重读: 原因="
+                    + com.zz.douyin.HostVersionProfile.lastReadError()
+                    + "，暂走最近一版档案+签名兜底");
         } else {
             HookLog.wMust(TAG, "抖音版本未在支持档案内: "
                     + com.zz.douyin.HostVersionProfile.activeHostName()
@@ -201,7 +207,7 @@ public final class DouyinModule extends XposedModule {
                 ShareFunctionEntry.isInstalled(), ShareFunctionEntry.installFailure());
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
         // 安装汇总是一次性关键行：wMust 保底，不被启动期日志洪流限流丢掉。
-        HookLog.wMust(TAG, "全部 hook 装载流程结束");
+        HookLog.wMust(TAG, "全部 hook 装载流程结束，子系统成功 " + installedSubsystems.size() + " 个: " + installedSubsystems);
         com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
     }
 
@@ -243,6 +249,8 @@ public final class DouyinModule extends XposedModule {
         }
     }
 
+    private final java.util.List<String> installedSubsystems = new java.util.ArrayList<>();
+
     private void installSubsystem(String display, String name, HookInstaller installer) {
         try {
             installer.install();
@@ -255,7 +263,7 @@ public final class DouyinModule extends XposedModule {
                 return;
             }
             log(Log.INFO, TAG, "hook subsystem installed: " + name);
-            HookLog.i(TAG, "子系统装载成功: " + display);
+            installedSubsystems.add(display);
             com.zz.douyin.HookHealth.record(display, true, null);
         } catch (Throwable error) {
             com.zz.douyin.HookHealth.record(display, false, String.valueOf(error),
@@ -393,7 +401,7 @@ public final class DouyinModule extends XposedModule {
                                 com.zz.douyin.HostVersionProfile p =
                                         com.zz.douyin.HostVersionProfile.init(
                                                 activity.getApplicationContext());
-                                HookLog.i(TAG, "版本档案重读: "
+                                HookLog.wMust(TAG, "版本档案重读: "
                                         + com.zz.douyin.HostVersionProfile.activeHostName()
                                         + " (versionCode="
                                         + com.zz.douyin.HostVersionProfile.activeHostCode()

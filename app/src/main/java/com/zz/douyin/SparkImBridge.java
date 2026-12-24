@@ -55,6 +55,8 @@ import java.util.Map;
  * 规则层拿到的永远是真实状态，绝不改写。
  */
 public final class SparkImBridge {
+    private static final java.util.concurrent.atomic.AtomicBoolean loginHintLogged =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private static final String TAG = "DouyinSpark";
 
@@ -162,7 +164,10 @@ public final class SparkImBridge {
             // 第 0 环：登录状态。未登录时 IM 必然是空的，这不是 bug
             String uid = currentUserId(loader);
             if (uid == null || uid.isEmpty()) {
-                HookLog.w(TAG, "链路自检断在 login：抖音当前未登录，IM 必然读不到会话");
+                // 未登录是用户状态不是 bug：进程内只提示一次，I 级。
+                if (loginHintLogged.compareAndSet(false, true)) {
+                    HookLog.i(TAG, "续火花链路：抖音当前未登录，登录后自动恢复");
+                }
                 return;
             }
             HookLog.i(TAG, "链路自检 · 已登录 uid=" + uid);
