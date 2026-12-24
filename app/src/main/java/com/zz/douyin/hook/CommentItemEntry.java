@@ -550,37 +550,41 @@ final class CommentItemEntry {
             HostMenuInjector.log("评论面板跨实例重复注入已跳过：评论id=" + commentId);
             return;
         }
-        // 举报组不注入：这一批候选全是举报（或挑中的模板就是举报项）说明
-        // 这是举报分组，克隆它会得到红色警告样式的第二份入口。正常分组
-        // 那一批会注入，这里直接跳过，举报保持原生一个。
-        boolean onlyReport = true;
+        // 举报组整批不注入、不记账：正常分组（转发/复制/收藏/保存那组）
+        // 的候选里没有举报项，举报分组那一批必然含举报项。上一版只在
+        // 「全是举报」时跳过，举报批次里混着标题读不到的隐藏项时被当成
+        // 正常候选注入进举报组并占了全局去重名额，随后正常组被去重挡掉，
+        // 入口一个都不显示（2026-12-24 真机）。含举报即整批跳过，
+        // 正常组注入成功才记账，顺序无论谁先到都只剩正常组那一份。
+        boolean hasReport = false;
+        boolean hasNormal = false;
         for (Candidate c : candidates) {
             String t = c.title == null ? "" : c.title;
-            if (!t.contains("举报")) { onlyReport = false; break; }
+            if (t.contains("举报")
+                    || c.item.getClass().getSimpleName().contains("Report")) {
+                hasReport = true;
+            }
+            if (t.contains("保存") || t.contains("收藏") || t.contains("复制")
+                    || t.contains("转发")) {
+                hasNormal = true;
+            }
         }
-        String chosenTitle = titleOrUnknown(chosen);
-        if (chosenTitle.contains("举报")
-                || chosen.item.getClass().getSimpleName().contains("Report")) {
-            // 混合批次里误挑举报模板：换一个非举报候选；全是举报才跳过。
-            Candidate alt = null;
+        if (hasReport && !hasNormal) {
+            HostMenuInjector.log("评论面板举报分组整批不注入（不占去重名额）");
+            return;
+        }
+        if (hasReport && (titleOrUnknown(chosen).contains("举报")
+                || chosen.item.getClass().getSimpleName().contains("Report"))) {
+            // 合并批次（正常项与举报同批）：模板换非举报候选，照常注入一份。
             for (Candidate c : candidates) {
                 String t = c.title == null ? "" : c.title;
                 if (!t.contains("举报")
                         && !c.item.getClass().getSimpleName().contains("Report")) {
-                    alt = c; break;
+                    chosen = c;
+                    fallback = c;
+                    break;
                 }
             }
-            if (alt == null) {
-                HostMenuInjector.log("评论面板举报分组不注入（防红色第二入口）：模板="
-                        + chosen.item.getClass().getName());
-                return;
-            }
-            chosen = alt;
-            fallback = alt;
-        }
-        if (onlyReport) {
-            HostMenuInjector.log("评论面板举报分组不注入（防红色第二入口）");
-            return;
         }
 
         int added = 0;
