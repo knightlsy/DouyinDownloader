@@ -314,15 +314,8 @@ final class ShareFunctionEntry {
             logOnce("setData：列表里已经有我们的入口了，跳过");
             return;
         }
-        // 跨 adapter 去重：同一作品 800ms 内另一 adapter 已注入，跳过（多组面板）。
-        WeakReference<Object> lastAdapter = lastInjectAdapter;
-        if (boundAid.equals(lastInjectAid)
-                && SystemClock.uptimeMillis() - lastInjectAt < 800
-                && lastAdapter != null && lastAdapter.get() != null
-                && lastAdapter.get() != adapter) {
-            HostMenuInjector.log("分享面板跨 adapter 重复注入已跳过：aid=" + boundAid);
-            return;
-        }
+        // 跨 adapter 不再用时间窗记账（会误杀重开的面板）；
+        // 同面板重复靠上面列表内已有入口的清理/跳过。
 
         Object templateItem = pickTemplate(list);
         if (templateItem == null) {

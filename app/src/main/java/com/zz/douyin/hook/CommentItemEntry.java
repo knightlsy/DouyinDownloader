@@ -543,12 +543,14 @@ final class CommentItemEntry {
             HostMenuInjector.log("评论面板跨分组重复注入已跳过：评论id=" + commentId);
             return;
         }
-        // 跨 PanelModel 实例去重：分组各有自己的 PanelModel 时上面的记账查不到。
-        long nowMs = SystemClock.uptimeMillis();
-        if (!commentId.isEmpty() && commentId.equals(lastGlobalCommentKey)
-                && nowMs - lastGlobalInjectedAt < 5000) {
-            HostMenuInjector.log("评论面板跨实例重复注入已跳过：评论id=" + commentId);
-            return;
+        // 跨分组只靠标题存在性：候选里已有我们的下载项才跳过，
+        // 不再用全局时间窗记账（2026-12-25：时间窗会误杀重开/新面板）。
+        for (Candidate c : candidates) {
+            String t = c.title == null ? "" : c.title;
+            if (t.contains("无水印下载")) {
+                HostMenuInjector.log("评论面板已有下载入口，跳过重复注入");
+                return;
+            }
         }
         // 举报组整批不注入、不记账：正常分组（转发/复制/收藏/保存那组）
         // 的候选里没有举报项，举报分组那一批必然含举报项。上一版只在
@@ -605,8 +607,6 @@ final class CommentItemEntry {
             if (!commentId.isEmpty()) {
                 PROCESSED_IDS.put(panel, commentId);
             }
-            lastGlobalCommentKey = commentId;
-            lastGlobalInjectedAt = SystemClock.uptimeMillis();
             lastInjectedAt = SystemClock.uptimeMillis();
             lastInjectedCommentId = media.commentId == null ? "" : media.commentId;
         }
