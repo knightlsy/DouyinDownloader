@@ -205,7 +205,7 @@ final class ShareFunctionEntry {
                         return result;
                     });
             installed = true;
-            HostMenuInjector.log("分享面板数据注入已挂钩：ShareFunctionAdapter#setData(List)"
+            HostMenuInjector.info("分享面板数据注入已挂钩：ShareFunctionAdapter#setData(List)"
                     + "（往 adapter 自己的 List 里加一项，不碰 View 树）");
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板数据注入挂钩失败 ← " + error);
@@ -266,7 +266,7 @@ final class ShareFunctionEntry {
                         }
                         return chain.proceed();
                     });
-            HostMenuInjector.log("分享面板点击保护已挂钩：" + guard.getName()
+            HostMenuInjector.info("分享面板点击保护已挂钩：" + guard.getName()
                     + "（我们那一项永不被宿主吞掉）");
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板点击保护挂钩失败 ← " + error);
@@ -291,7 +291,7 @@ final class ShareFunctionEntry {
         }
         String listClass = list.getClass().getName();
         int before = list.size();
-        HostMenuInjector.log("setData 命中：list=" + listClass + " size=" + before
+        HostMenuInjector.info("setData 命中：list=" + listClass + " size=" + before
                 + " 参数=" + (args == null || args.isEmpty() ? "无"
                 : args.get(0) == null ? "null" : args.get(0).getClass().getName()));
 
@@ -358,7 +358,7 @@ final class ShareFunctionEntry {
         }
 
         Integer viewType = viewTypeOf(adapter, list.size() - 1);
-        HostMenuInjector.log("分享面板注入成功：模板=" + templateFunction.getClass().getName()
+        HostMenuInjector.info("分享面板注入成功：模板=" + templateFunction.getClass().getName()
                 + " list=" + listClass + " " + before + "→" + list.size()
                 + " getItemViewType(" + (list.size() - 1) + ")=" + viewType
                 + "（2=图标+文字的经典 ViewHolder，1=canvas）");
@@ -454,7 +454,7 @@ final class ShareFunctionEntry {
             if (!boundAid.equals(entry.boundAid) || kept) {
                 try {
                     list.remove(i);
-                    HostMenuInjector.log("分享面板旧入口已清理：boundAid=" + entry.boundAid);
+                    HostMenuInjector.info("分享面板旧入口已清理：boundAid=" + entry.boundAid);
                 } catch (Throwable ignored) {
                     // List 不可变就留着，点击侧 boundAid 校验兜底
                     kept = true;
@@ -514,7 +514,7 @@ final class ShareFunctionEntry {
         int copied = copyFields(template, ours);
         remember(ours, template, boundAid);
         installFunctionHooks(template);
-        HostMenuInjector.log("已克隆宿主项：" + template.getClass().getName()
+        HostMenuInjector.info("已克隆宿主项：" + template.getClass().getName()
                 + "，抄到字段 " + copied + " 个");
         return ours;
     }
@@ -896,7 +896,7 @@ final class ShareFunctionEntry {
                 return;
             }
         }
-        HostMenuInjector.log("分享面板入口：宿主调了 " + key);
+        HostMenuInjector.info("分享面板入口：宿主调了 " + key);
     }
 
     private static void logOnce(String message) {

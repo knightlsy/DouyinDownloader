@@ -252,7 +252,7 @@ final class FeedLongPressPanelEntry {
         }
 
         installedOk = installFailure == null;
-        HostMenuInjector.log("长按面板注入已装载");
+        HostMenuInjector.info("长按面板注入已装载");
     }
 
     // ------------------------------------------------------------------ 注入项
@@ -291,7 +291,7 @@ final class FeedLongPressPanelEntry {
          * 两项并存（宿主项在后续分组时我们已先注入），行为不一致。
          * 标题已区分（保存至相册 vs 无水印下载），并存可接受；跨分组去重记账不变。 */
         if (hostHasOwn) {
-            HostMenuInjector.log("长按面板：宿主已有下载项，仍注入无水印下载（标题区分）");
+            HostMenuInjector.info("长按面板：宿主已有下载项，仍注入无水印下载（标题区分）");
         }
         Object ours = buildItem(group, downloadClass, list);
         if (ours == null) {
@@ -303,7 +303,7 @@ final class FeedLongPressPanelEntry {
         removeOursFromPriorLists(panelKey, list);
         list.add(ours);   // ← 唯一一处对宿主 List 的写，已在 caller 的 try/catch 内
         rememberPanelList(panelKey, list);
-        HostMenuInjector.log("长按面板注入「下载」项成功");
+        HostMenuInjector.info("长按面板注入「下载」项成功");
     }
 
     /**

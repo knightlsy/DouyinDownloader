@@ -321,7 +321,7 @@ final class CommentItemEntry {
                         return result;
                     });
             installed = true;
-            HostMenuInjector.log("评论面板数据注入已挂钩：PanelModel#" + add.getName()
+            HostMenuInjector.info("评论面板数据注入已挂钩：PanelModel#" + add.getName()
                     + "(int,ChannelModel)（往宿主自己的 SparseArray 槽位里加一项，不碰 View 树）");
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板数据注入挂钩失败 ← " + error);
@@ -496,7 +496,7 @@ final class CommentItemEntry {
             chosen = fallback;
             reason = "挑模板失败，退回第一项 ← " + error;
         }
-        HostMenuInjector.log("评论面板选模板：标题=「" + titleOrUnknown(chosen)
+        HostMenuInjector.info("评论面板选模板：标题=「" + titleOrUnknown(chosen)
                 + "」 类=" + chosen.item.getClass().getName()
                 + " 槽位=" + chosen.key
                 + " 理由=" + reason
@@ -540,7 +540,7 @@ final class CommentItemEntry {
             }
         }
         if (!commentId.isEmpty() && commentId.equals(PROCESSED_IDS.get(panel))) {
-            HostMenuInjector.log("评论面板跨分组重复注入已跳过：评论id=" + commentId);
+            HostMenuInjector.info("评论面板跨分组重复注入已跳过：评论id=" + commentId);
             return;
         }
         // 跨分组只靠标题存在性：候选里已有我们的下载项才跳过，
@@ -548,7 +548,7 @@ final class CommentItemEntry {
         for (Candidate c : candidates) {
             String t = c.title == null ? "" : c.title;
             if (t.contains("无水印下载")) {
-                HostMenuInjector.log("评论面板已有下载入口，跳过重复注入");
+                HostMenuInjector.info("评论面板已有下载入口，跳过重复注入");
                 return;
             }
         }
@@ -572,7 +572,7 @@ final class CommentItemEntry {
             }
         }
         if (hasReport && !hasNormal) {
-            HostMenuInjector.log("评论面板举报分组整批不注入（不占去重名额）");
+            HostMenuInjector.info("评论面板举报分组整批不注入（不占去重名额）");
             return;
         }
         if (hasReport && (titleOrUnknown(chosen).contains("举报")
@@ -610,13 +610,18 @@ final class CommentItemEntry {
             lastInjectedAt = SystemClock.uptimeMillis();
             lastInjectedCommentId = media.commentId == null ? "" : media.commentId;
         }
-        HostMenuInjector.log("评论面板注入" + (added > 0 ? "成功" : "失败")
+        String summary = "评论面板注入" + (added > 0 ? "成功" : "失败")
                 + "：模板=" + chosen.item.getClass().getName()
                 + " 槽位=" + chosen.key
                 + " 加了 " + added + " 项"
                 + " 图片=" + media.imageCandidates.size()
                 + " 语音=" + media.audioCandidates.size()
-                + " 评论=" + comment.getClass().getName());
+                + " 评论=" + comment.getClass().getName();
+        if (added > 0) {
+            HostMenuInjector.info(summary);
+        } else {
+            HostMenuInjector.log(summary);
+        }
     }
 
     /** 先用挑中的模板；克隆/注册失败就退回第一项（保底，行为不比原来差）。 */
@@ -663,13 +668,14 @@ final class CommentItemEntry {
         Candidate best = null;
         int bestScore = 0;
         String bestWord = null;
+        StringBuilder roster = new StringBuilder();
         for (Candidate candidate : candidates) {
-            if (!renders(candidate.item)) {
-                // 宿主自己都不渲染这一项（ChannelModel.g 是渲染开关），拿它当模板会连累我们
-                continue;
-            }
-            String title = candidate.title;
             String className = candidate.item.getClass().getSimpleName();
+            if (roster.length() > 0) {
+                roster.append('/');
+            }
+            roster.append(className);
+            String title = candidate.title;
             // 类名分先算：标题读不到的 SaveImage 此前被 title 空跳过，
             // 反而让「识别图片」(VisualSearch，标题含图片) 当了模板。
             int score = title == null || title.isEmpty() ? 0 : scoreOf(title);
@@ -679,19 +685,33 @@ final class CommentItemEntry {
             if (className.contains("Search") || className.contains("Report")) {
                 score = 0;
             }
-            if (score > bestScore) {
-                bestScore = score;
+            // renders 只作加分、不作硬门槛：注册时 ChannelModel.g 可能还没
+            // 置位（渲染开关在 presenter 绑定阶段才定），硬跳过会把整批
+            // 候选全排除、退回第一项 VisualSearch（2026-12-25 真机日志：
+            // 选模板标题读不到、克隆 VisualSearch，而保存项明明在面板里）。
+            int weighted = score * 2 + (renders(candidate.item) ? 1 : 0);
+            if (score > 0 && weighted > bestScore) {
+                bestScore = weighted;
                 best = candidate;
                 bestWord = score >= 3 ? className : matchedWord(title, score);
-                if (score >= 3) {
-                    break;
-                }
             }
         }
         if (best != null) {
-            return new TemplateChoice(best, "标题含「" + bestWord + "」，图标最搭");
+            return new TemplateChoice(best,
+                    "命中「" + bestWord + "」，图标最搭；候选=" + roster);
         }
-        return new TemplateChoice(candidates.get(0), "候选里没有图标搭的项，退回第一项");
+        // 实在没有保存/下载类：退回第一个非 Search/Report 候选，
+        // 避免拿识别图片/举报的图标当下载入口；全是这类才退第一项，
+        // 并在日志注明批次构成，方便判断是批次缺项还是判定问题。
+        for (Candidate candidate : candidates) {
+            String className = candidate.item.getClass().getSimpleName();
+            if (!className.contains("Search") && !className.contains("Report")) {
+                return new TemplateChoice(candidate,
+                        "批次无保存/下载类候选，退回非识别/举报项；候选=" + roster);
+            }
+        }
+        return new TemplateChoice(candidates.get(0),
+                "批次只有识别/举报类候选，只能退回第一项；候选=" + roster);
     }
 
     private static int scoreOf(String title) {
@@ -800,7 +820,7 @@ final class CommentItemEntry {
             HostMenuInjector.log("评论面板注入失败：往宿主槽位里 add 失败 ← " + error);
             return false;
         }
-        HostMenuInjector.log("评论面板注入一项：" + titleFor(images, count)
+        HostMenuInjector.info("评论面板注入一项：" + titleFor(images, count)
                 + "（克隆自 " + template.getClass().getName() + "）");
         return true;
     }
@@ -840,7 +860,7 @@ final class CommentItemEntry {
                 constructor.setAccessible(true);
                 Object ours = constructor.newInstance(arguments);
                 int copied = copyFields(template, ours);
-                HostMenuInjector.log("已克隆评论面板项：" + itemClass.getName()
+                HostMenuInjector.info("已克隆评论面板项：" + itemClass.getName()
                         + "，抄到字段 " + copied + " 个");
                 return ours;
             } catch (Throwable error) {
@@ -893,7 +913,7 @@ final class CommentItemEntry {
                     if (value instanceof String && isHostTitle((String) value)
                             && !oursTitle.equals(value)) {
                         field.set(ours, oursTitle);
-                        HostMenuInjector.log("评论面板标题字段已改：「" + value
+                        HostMenuInjector.info("评论面板标题字段已改：「" + value
                                 + "」→「" + oursTitle + "」字段=" + field.getName());
                     }
                 } catch (Throwable ignored) {
@@ -1420,7 +1440,7 @@ final class CommentItemEntry {
                 return;
             }
         }
-        HostMenuInjector.log("评论面板入口：宿主调了 " + key);
+        HostMenuInjector.info("评论面板入口：宿主调了 " + key);
     }
 
     private static void logOnce(String message) {

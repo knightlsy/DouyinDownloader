@@ -24,6 +24,9 @@ public final class DouyinModule extends XposedModule {
     /** 回调失败的「只报一次」存档，避免高频路径刷屏。 */
     private static final Set<String> LOGGED_FAILURES =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
+    /** 远程偏好成功只记一次（按组名），防启动期 I 日志刷屏吃预算。 */
+    private static final Set<String> LOGGED_PREFS_OK =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     /**
      * 拦截器里的回调隔离。
@@ -292,7 +295,11 @@ public final class DouyinModule extends XposedModule {
     private SharedPreferences safeRemotePrefs(String name) {
         try {
             SharedPreferences prefs = getRemotePreferences(name);
-            HookLog.i(TAG, "远程偏好[" + name + "] = " + (prefs == null ? "null" : "ok"));
+            // 成功只记一次：启动期多子系统重复取同一组偏好，逐条打 I
+            // 会把启动窗口的 I/D 预算吃光、触发限流丢弃汇总。
+            if (prefs == null || LOGGED_PREFS_OK.add(name)) {
+                HookLog.i(TAG, "远程偏好[" + name + "] = " + (prefs == null ? "null" : "ok"));
+            }
             return prefs;
         } catch (Throwable error) {
             HookLog.w(TAG, "远程偏好[" + name + "] 读取抛异常: " + error);
@@ -312,10 +319,11 @@ public final class DouyinModule extends XposedModule {
             process = android.app.Application.getProcessName();
         } catch (Throwable ignored) {
         }
-        HookLog.i(TAG, "onPackageReady pid=" + android.os.Process.myPid() + " 进程=" + process);
         try {
             long props = getFrameworkProperties();
-            HookLog.i(TAG, "框架=" + getFrameworkName() + " " + getFrameworkVersion()
+            HookLog.i(TAG, "onPackageReady pid=" + android.os.Process.myPid()
+                    + " 进程=" + process
+                    + " 框架=" + getFrameworkName() + " " + getFrameworkVersion()
                     + " api=" + getApiVersion()
                     + " props=" + props
                     + " capRemote=" + ((props & io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE) != 0L));
@@ -387,12 +395,14 @@ public final class DouyinModule extends XposedModule {
                     isolate("hook log init", () -> HookLog.init(activity.getApplicationContext()));
                     if (!resumedLogged) {
                         resumedLogged = true;
-                        HookLog.i(TAG, "首个 Activity 恢复: "
-                                + activity.getClass().getName() + "（此前暂存的启动日志已补发）");
                         // onPackageReady 时多半没有 Context，健康状态广播发不出去、
                         // 宿主版本也读不到；这里拿到真 Context 后补发一次。
-                        HookLog.i(TAG, "宿主抖音版本=" + hostVersion()
-                                + " 模块版本=" + moduleVersion());
+                        // 两条启动 I 合并成一条，省启动窗口预算。
+                        HookLog.i(TAG, "首个 Activity 恢复: "
+                                + activity.getClass().getName()
+                                + " 宿主抖音版本=" + hostVersion()
+                                + " 模块版本=" + moduleVersion()
+                                + "（此前暂存的启动日志已补发）");
                         // onPackageReady 时 Context 为 null，版本档案没匹配上；
                         // 这里拿到真 Context 后重读一次，注入代码读 active()
                         // 是动态的，后续长按/分享即用正确档案。

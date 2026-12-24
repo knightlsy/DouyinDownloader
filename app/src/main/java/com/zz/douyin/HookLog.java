@@ -276,17 +276,22 @@ public final class HookLog {
                 windowStart = now;
                 forwarded = 0;
                 lowForwarded = 0;
-                if (droppedLow + droppedHigh > 0) {
+                if (droppedHigh == 0) {
+                    // 只丢 I/D 是噪音被裁，不发汇总行（源头收敛优先，
+                    // 汇总本身也是刷屏）；计数清零不带进下一窗口。
+                    droppedLow = 0;
+                }
+                if (droppedHigh > 0) {
                     // 汇总拆分构成：只丢 I/D 是噪音被裁，丢过 W/E 是分诊
                     // 事故——后者汇总走 wMust 保底（不占窗口名额），
                     // 前者占一个名额即可。
-                    summary = new Entry(droppedHigh > 0 ? 'W' : 'I', "hooklog",
+                    summary = new Entry('W', "hooklog",
                             "限流丢弃 " + (droppedLow + droppedHigh) + " 条（I/D "
                                     + droppedLow + "，W/E " + droppedHigh
                                     + "；每秒上限 " + MAX_PER_WINDOW
                                     + " 条，I/D 最多 " + LOW_PRIORITY_BUDGET + " 条）",
                             now);
-                    forwarded = droppedHigh > 0 ? 0 : 1;
+                    forwarded = 0;
                     droppedLow = 0;
                     droppedHigh = 0;
                 }
