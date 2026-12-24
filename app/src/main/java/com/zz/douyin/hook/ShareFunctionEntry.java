@@ -1,6 +1,7 @@
 package com.zz.douyin.hook;
 
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
@@ -132,6 +133,10 @@ final class ShareFunctionEntry {
      * 失败、走宿主模板动作。活条目数量受宿主面板本身约束，弱引用不憋住实例。
      */
     private static final List<Entry> OURS = new ArrayList<>();
+    /** 跨 adapter 去重记账：同一面板多组 adapter 各构建列表时只注入一份。 */
+    private static volatile String lastInjectAid = "";
+    private static volatile long lastInjectAt;
+    private static volatile WeakReference<Object> lastInjectAdapter;
 
     /** 我们自己的一个项：克隆自哪个模板实例、注入时绑定的是哪个作品。 */
     private static final class Entry {
@@ -294,11 +299,6 @@ final class ShareFunctionEntry {
             logOnce("setData：列表是空的，没有模板可用，本次不注入");
             return;
         }
-        if (containsOurs(list)) {
-            logOnce("setData：列表里已经有我们的入口了，跳过");
-            return;
-        }
-
         /* 场景判断（审查条目 2）：这个 Adapter 被所有分享面板共用，旧实现无条件
          * 注入，点击按「当前占屏作品」下载 —— 个人页/搜索页/直播间打开分享面板
          * 也会出现入口，点下去下的是后台 Feed 的视频。现在注入前必须确认当前
@@ -307,6 +307,20 @@ final class ShareFunctionEntry {
         String boundAid = SharePanelInjector.currentWorkAid();
         if (boundAid == null) {
             logOnce("setData：当前没有可确认的占屏作品（非 Feed/详情场景），本次不注入");
+            return;
+        }
+        // 旧克隆清理：boundAid 过期的移除、多份只留一份；留有有效一份就跳过。
+        if (pruneOurs(list, boundAid)) {
+            logOnce("setData：列表里已经有我们的入口了，跳过");
+            return;
+        }
+        // 跨 adapter 去重：同一作品 800ms 内另一 adapter 已注入，跳过（多组面板）。
+        WeakReference<Object> lastAdapter = lastInjectAdapter;
+        if (boundAid.equals(lastInjectAid)
+                && SystemClock.uptimeMillis() - lastInjectAt < 800
+                && lastAdapter != null && lastAdapter.get() != null
+                && lastAdapter.get() != adapter) {
+            HostMenuInjector.log("分享面板跨 adapter 重复注入已跳过：aid=" + boundAid);
             return;
         }
 
@@ -356,6 +370,9 @@ final class ShareFunctionEntry {
                 + " getItemViewType(" + (list.size() - 1) + ")=" + viewType
                 + "（2=图标+文字的经典 ViewHolder，1=canvas）");
 
+        lastInjectAid = boundAid;
+        lastInjectAt = SystemClock.uptimeMillis();
+        lastInjectAdapter = new WeakReference<>(adapter);
         notifyChanged(adapter);
     }
 
@@ -430,14 +447,30 @@ final class ShareFunctionEntry {
         return null;
     }
 
-    /** 列表里是不是已经有我们塞进去的项。 */
-    private static boolean containsOurs(List<Object> list) {
-        for (Object item : list) {
-            if (isOurs(itemFunction(item))) {
-                return true;
+    /**
+     * 清理列表里的旧克隆：boundAid 与当前作品不一致的移除（死入口），
+     * 有效的多份只留第一份。返回是否留有有效一份。
+     */
+    private static boolean pruneOurs(List<Object> list, String boundAid) {
+        boolean kept = false;
+        for (int i = list.size() - 1; i >= 0; i--) {
+            Entry entry = entryOf(itemFunction(list.get(i)));
+            if (entry == null) {
+                continue;
+            }
+            if (!boundAid.equals(entry.boundAid) || kept) {
+                try {
+                    list.remove(i);
+                    HostMenuInjector.log("分享面板旧入口已清理：boundAid=" + entry.boundAid);
+                } catch (Throwable ignored) {
+                    // List 不可变就留着，点击侧 boundAid 校验兜底
+                    kept = true;
+                }
+            } else {
+                kept = true;
             }
         }
-        return false;
+        return kept;
     }
 
     /**

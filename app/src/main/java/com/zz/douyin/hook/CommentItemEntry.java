@@ -187,6 +187,14 @@ final class CommentItemEntry {
      */
     private static final Map<Object, WeakReference<Object>> PROCESSED =
             Collections.synchronizedMap(new WeakHashMap<>());
+    /**
+     * 已注入记账（跨分组）：key 是 PanelModel，value 是评论 id 字符串。
+     * 面板多分组各构建列表、每组注册是独立一批，评论对象身份在组间
+     * 可能不是同一个实例，只认对象身份会漏判 → 第二组（举报组）再
+     * 注入一份，出现两个下载入口。评论 id 跨组稳定，以它为准。
+     */
+    private static final Map<Object, String> PROCESSED_IDS =
+            Collections.synchronizedMap(new WeakHashMap<>());
     /** 正在收集候选、还没注入的 panel：key 是 PanelModel 实例（弱引用，不泄漏）。 */
     private static final Map<Object, Pending> PENDING =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -516,6 +524,21 @@ final class CommentItemEntry {
             logOnce("评论面板未注入：这条评论没有图片也没有语音");
             return;
         }
+        // 跨分组去重：同一 panel 已为同一评论 id 注入过就跳过，
+        // 不管这一组解析出的评论对象是不是同一个实例。
+        String commentId = media.commentId == null ? "" : media.commentId;
+        if (commentId.isEmpty()) {
+            // cid 采不到时用首个媒体 URL 作稳定特征兜底，仍跨组一致。
+            if (media.hasImages() && !media.imageCandidates.get(0).isEmpty()) {
+                commentId = "url:" + media.imageCandidates.get(0).get(0);
+            } else if (media.hasAudio()) {
+                commentId = "url:" + media.audioCandidates.get(0);
+            }
+        }
+        if (!commentId.isEmpty() && commentId.equals(PROCESSED_IDS.get(panel))) {
+            HostMenuInjector.log("评论面板跨分组重复注入已跳过：评论id=" + commentId);
+            return;
+        }
 
         int added = 0;
         if (media.hasImages() && injectWithFallback(
@@ -532,6 +555,9 @@ final class CommentItemEntry {
             // 语音没进）照样标记 —— 重试会把已进的那项再注入一份成双入口，
             // 比少一个语音入口更糟，失败原因已在日志里。
             PROCESSED.put(panel, new WeakReference<>(comment));
+            if (!commentId.isEmpty()) {
+                PROCESSED_IDS.put(panel, commentId);
+            }
             lastInjectedAt = SystemClock.uptimeMillis();
             lastInjectedCommentId = media.commentId == null ? "" : media.commentId;
         }
