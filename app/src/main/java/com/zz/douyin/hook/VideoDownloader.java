@@ -547,11 +547,81 @@ final class VideoDownloader {
             // 直接引用虽然靠 SDK_INT 守卫不会执行到，但反射能彻底避免
             // 任何编译期/类加载期依赖，低版本设备零风险。
             if (Build.VERSION.SDK_INT >= 34 && sendWithIdentity(context, intent)) {
+                reportDirect(context, record);
                 return;
             }
             context.sendBroadcast(intent);
+            reportDirect(context, record);
         } catch (Throwable error) {
             Log.w(DouyinModule.TAG, "sendHistoryBroadcast failed", error);
+        }
+    }
+
+
+    /**
+     * hook 进程直连上报（与广播并行，服务端按 device+content_id 去重，
+     * 两条都到也只记一条）。此前只靠广播唤醒 App 再由 ModuleReporter
+     * 上报：App 被系统/厂商限制后台启动时广播静默丢失，后台 xposed
+     * 记录恒为零。抖音进程本身有网络，这里直接 POST 同一份记录，
+     * 来源/入口不再依赖 App 是否活着。device_id 用本进程的
+     * ANDROID_ID 加 xposed- 前缀（与 App 的 ID 不同命名空间）。
+     */
+    private static void reportDirect(Context context, org.json.JSONObject record) {
+        try {
+            String apiUrl = com.knightlsy.douyin.BuildConfig.SYNC_API_URL;
+            String apiKey = com.knightlsy.douyin.BuildConfig.SYNC_API_KEY;
+            if (apiUrl == null || apiUrl.isEmpty() || apiKey == null || apiKey.isEmpty()) return;
+            String entry = record.optString("entry", "unknown");
+            String contentId = record.optString("contentId", "");
+            if (("feed_longpress".equals(entry) || "share_panel".equals(entry))
+                    && !contentId.isEmpty() && !"unknown".equals(contentId)) {
+                contentId = contentId + "#" + entry;
+            }
+            if ("unknown".equals(contentId)) contentId = "";
+            String androidId = android.provider.Settings.Secure.getString(
+                    context.getContentResolver(),
+                    android.provider.Settings.Secure.ANDROID_ID);
+            org.json.JSONObject body = new org.json.JSONObject();
+            body.put("device_id", "xposed-" + (androidId == null ? "unknown" : androidId));
+            body.put("device_model", Build.MODEL == null ? "" : Build.MODEL);
+            body.put("original_url", record.optString("originalUrl", ""));
+            body.put("content_id", contentId);
+            body.put("content_type", record.optString("contentType", "VIDEO"));
+            body.put("title", record.optString("title", ""));
+            body.put("author", record.optString("author", ""));
+            body.put("cover_url", record.optString("coverUrl", ""));
+            body.put("app_version", com.knightlsy.douyin.BuildConfig.VERSION_NAME);
+            body.put("app_version_code", com.knightlsy.douyin.BuildConfig.VERSION_CODE);
+            body.put("android_version", Build.VERSION.RELEASE == null ? "" : Build.VERSION.RELEASE);
+            body.put("source", "xposed");
+            body.put("entry", entry);
+            body.put("result", record.optString("result", "success"));
+            body.put("douyin_version", record.optString("douyinVersion", ""));
+            body.put("douyin_version_code", record.optLong("douyinVersionCode", 0L));
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+            Thread t = new Thread(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection) new URL(apiUrl + "/api/records").openConnection();
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(15000);
+                    conn.setRequestMethod("POST");
+                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    conn.setDoOutput(true);
+                    try (OutputStream out = conn.getOutputStream()) { out.write(payload); }
+                    int code = conn.getResponseCode();
+                    Log.i(DouyinModule.TAG, "direct report entry=" + entry + " http=" + code);
+                } catch (Throwable error) {
+                    Log.w(DouyinModule.TAG, "direct report failed entry=" + entry, error);
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }, "direct-report");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "reportDirect failed", error);
         }
     }
 
