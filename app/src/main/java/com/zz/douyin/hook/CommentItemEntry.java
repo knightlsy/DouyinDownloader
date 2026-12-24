@@ -195,6 +195,10 @@ final class CommentItemEntry {
      */
     private static final Map<Object, String> PROCESSED_IDS =
             Collections.synchronizedMap(new WeakHashMap<>());
+    /** 全局最近注入（跨 PanelModel 实例）：各分组可能是不同 PanelModel，
+     *  只按 panel 记账会漏判。同一评论 5 秒内只注入一次，关掉重开不受影响。 */
+    private static volatile String lastGlobalCommentKey = "";
+    private static volatile long lastGlobalInjectedAt;
     /** 正在收集候选、还没注入的 panel：key 是 PanelModel 实例（弱引用，不泄漏）。 */
     private static final Map<Object, Pending> PENDING =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -539,6 +543,45 @@ final class CommentItemEntry {
             HostMenuInjector.log("评论面板跨分组重复注入已跳过：评论id=" + commentId);
             return;
         }
+        // 跨 PanelModel 实例去重：分组各有自己的 PanelModel 时上面的记账查不到。
+        long nowMs = SystemClock.uptimeMillis();
+        if (!commentId.isEmpty() && commentId.equals(lastGlobalCommentKey)
+                && nowMs - lastGlobalInjectedAt < 5000) {
+            HostMenuInjector.log("评论面板跨实例重复注入已跳过：评论id=" + commentId);
+            return;
+        }
+        // 举报组不注入：这一批候选全是举报（或挑中的模板就是举报项）说明
+        // 这是举报分组，克隆它会得到红色警告样式的第二份入口。正常分组
+        // 那一批会注入，这里直接跳过，举报保持原生一个。
+        boolean onlyReport = true;
+        for (Candidate c : candidates) {
+            String t = c.title == null ? "" : c.title;
+            if (!t.contains("举报")) { onlyReport = false; break; }
+        }
+        String chosenTitle = titleOrUnknown(chosen);
+        if (chosenTitle.contains("举报")
+                || chosen.item.getClass().getSimpleName().contains("Report")) {
+            // 混合批次里误挑举报模板：换一个非举报候选；全是举报才跳过。
+            Candidate alt = null;
+            for (Candidate c : candidates) {
+                String t = c.title == null ? "" : c.title;
+                if (!t.contains("举报")
+                        && !c.item.getClass().getSimpleName().contains("Report")) {
+                    alt = c; break;
+                }
+            }
+            if (alt == null) {
+                HostMenuInjector.log("评论面板举报分组不注入（防红色第二入口）：模板="
+                        + chosen.item.getClass().getName());
+                return;
+            }
+            chosen = alt;
+            fallback = alt;
+        }
+        if (onlyReport) {
+            HostMenuInjector.log("评论面板举报分组不注入（防红色第二入口）");
+            return;
+        }
 
         int added = 0;
         if (media.hasImages() && injectWithFallback(
@@ -558,6 +601,8 @@ final class CommentItemEntry {
             if (!commentId.isEmpty()) {
                 PROCESSED_IDS.put(panel, commentId);
             }
+            lastGlobalCommentKey = commentId;
+            lastGlobalInjectedAt = SystemClock.uptimeMillis();
             lastInjectedAt = SystemClock.uptimeMillis();
             lastInjectedCommentId = media.commentId == null ? "" : media.commentId;
         }
