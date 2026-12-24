@@ -94,6 +94,22 @@ public final class DouyinModule extends XposedModule {
             return;
         }
 
+        // 版本档案：按抖音 versionCode 选注入方法名；未命中走最近一版
+        // 档案 + 签名兜底，并把 versionCode 记进日志方便补档案。
+        com.zz.douyin.HostVersionProfile profile =
+                com.zz.douyin.HostVersionProfile.init(currentContext());
+        if (com.zz.douyin.HostVersionProfile.activeSupported()) {
+            HookLog.i(TAG, "抖音版本受支持: " + profile.versionName
+                    + " (" + profile.versionCode + ")，已加载对应注入档案");
+        } else {
+            HookLog.wMust(TAG, "抖音版本未在支持档案内: "
+                    + com.zz.douyin.HostVersionProfile.activeHostName()
+                    + " (versionCode="
+                    + com.zz.douyin.HostVersionProfile.activeHostCode()
+                    + ")，注入走最近一版档案+签名兜底，当前支持 "
+                    + com.zz.douyin.HostVersionProfile.supportedVersionNames());
+        }
+
         installSubsystem("页面生命周期", "activity lifecycle", this::hookActivityLifecycle);
         installSubsystem("触摸处理", "activity touch", this::hookActivityTouch);
         installSubsystem("双击防误触", "feed double tap guard",

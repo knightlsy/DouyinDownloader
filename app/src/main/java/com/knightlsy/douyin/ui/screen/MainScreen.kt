@@ -1,5 +1,6 @@
 package com.knightlsy.douyin.ui.screen
 
+import com.knightlsy.douyin.data.HostVersionSupport
 import com.knightlsy.douyin.ui.components.AppToast
 import com.knightlsy.douyin.ui.components.BgConfirmSheet
 
@@ -391,7 +392,7 @@ fun MainScreen(
                     BgDisclosure(visible = moduleEnabled) {
                         Column {
                             Spacer(Modifier.height(16.dp))
-                            ModuleStrip(onClick = { onSelectTab("spark") })
+                            ModuleStrip(showVersionSupport = moduleEnabled, onClick = { onSelectTab("spark") })
                         }
                     }
 
@@ -868,8 +869,10 @@ private fun BrandRow() {
 
 /** 模块状态条：绿点 + 模块已连接，整条进续火花。 */
 @Composable
-private fun ModuleStrip(onClick: () -> Unit) {
+private fun ModuleStrip(showVersionSupport: Boolean, onClick: () -> Unit) {
     val c = LocalBgColors.current
+    val context = LocalContext.current
+    val hostVersionSupport = remember { HostVersionSupport.read(context) }
     Row(
         Modifier
             .fillMaxWidth()
@@ -887,7 +890,11 @@ private fun ModuleStrip(onClick: () -> Unit) {
         )
         Spacer(Modifier.width(9.dp))
         Text(
-            text = "模块已连接",
+            text = if (showVersionSupport) {
+                "模块已连接 · ${hostVersionSupport.displayLine}"
+            } else {
+                "模块已连接"
+            },
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             color = c.ink,
