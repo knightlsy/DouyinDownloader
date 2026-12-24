@@ -25,6 +25,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -86,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.data.BackupTransfer
 import com.knightlsy.douyin.data.DownloadSettings
+import com.knightlsy.douyin.data.HostVersionSupport
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.MobilePolicy
 import com.knightlsy.douyin.data.NamingTemplate
@@ -156,6 +158,9 @@ fun SettingsScreen(
      * 那一份，写本地 XML 开关能拨但 hook 永远读不到且不报错。
      * 未连接时 prefs() 为 null，相关行置灰，不让用户拨空开关。 */
     var bridgeConnected by remember { mutableStateOf(XposedServiceBridge.isConnected()) }
+    // 当前抖音版本是否受支持（与注入档案同源）；不支持时点行弹窗列支持版本
+    val hostVersionSupport = remember { HostVersionSupport.read(context) }
+    var showSupportedVersions by remember { mutableStateOf(false) }
     var moduleEnabled by remember { mutableStateOf(false) }
     var moduleKnown by remember { mutableStateOf(false) }
     var immersiveEnabled by remember { mutableStateOf(true) }
@@ -675,6 +680,51 @@ fun SettingsScreen(
                     )
                 },
             )
+            // 启用模块功能打开后第一行：当前抖音版本是否受支持；
+            // 显示不支持时可点，弹窗列当前支持版本。开关关闭不显示。
+            ExpandGroup(visible = moduleEnabled) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (hostVersionSupport.known && !hostVersionSupport.supported) {
+                                Modifier.clickable { showSupportedVersions = true }
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(top = 10.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    !hostVersionSupport.known ->
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    hostVersionSupport.supported -> StatusGreen
+                                    else -> MaterialTheme.colorScheme.error
+                                }
+                            )
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        hostVersionSupport.displayLine,
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (hostVersionSupport.known && !hostVersionSupport.supported) {
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "›",
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             ExpandGroup(visible = moduleExpanded) {
                 StaggerItem(0, moduleExpanded) {
                     Column {
@@ -1207,6 +1257,19 @@ fun SettingsScreen(
         }
 
         // ── 弹窗 ──
+        if (showSupportedVersions) {
+            BgConfirmSheet(
+                title = "当前支持的抖音版本",
+                message = "当前抖音 ${hostVersionSupport.versionName ?: hostVersionSupport.versionCode} " +
+                    "不在支持档案内，入口注入走兜底方式，可能不稳定。\n" +
+                    "当前支持：${HostVersionSupport.supportedVersionNames}",
+                confirmText = "知道了",
+                cancelText = "关闭",
+                onConfirm = { showSupportedVersions = false },
+                onDismiss = { showSupportedVersions = false },
+            )
+        }
+
         pendingImportSettingsUri?.let { uri ->
             BgConfirmSheet(
                 title = "导入设置",

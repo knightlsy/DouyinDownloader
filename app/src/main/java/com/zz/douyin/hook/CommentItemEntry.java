@@ -20,6 +20,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 
+import com.zz.douyin.HostVersionProfile;
+
 /**
  * 评论长按面板那一排操作项（转发评论到日常 / 复制该评论 / 收藏 / 举报 / 识别图片 / 搜索）
  * 里的「下载评论图片 / 下载评论语音」入口 —— 走**宿主自己的数据链路**。
@@ -258,12 +260,15 @@ final class CommentItemEntry {
             commentClass = null;
         }
 
-        // 41.6.0 将注册入口改名为 LIZIZ；新名优先，旧版仍回退 LIZ。
+        // 注册入口名从版本档案读（41.6.0 起 LIZIZ，旧版 LIZ）；档案名优先，备选名兜底。
+        HostVersionProfile profile = HostVersionProfile.active();
         Method add = HostMenuInjector.methodInHierarchy(
-                panelModelClass, "LIZIZ", new Class<?>[]{int.class, channelModelClass});
+                panelModelClass, profile.commentPanelAdd,
+                new Class<?>[]{int.class, channelModelClass});
         if (add == null) {
             add = HostMenuInjector.methodInHierarchy(
-                    panelModelClass, "LIZ", new Class<?>[]{int.class, channelModelClass});
+                    panelModelClass, profile.commentPanelAddAlt,
+                    new Class<?>[]{int.class, channelModelClass});
         }
         String problem = HostMenuInjector.shapeProblem(add, panelModelClass);
         if (problem != null) {
@@ -678,7 +683,7 @@ final class CommentItemEntry {
     private static String hostTitle(Object item) {
         try {
             Method getter = HostMenuInjector.methodInHierarchy(
-                    item.getClass(), "getTitle", new Class<?>[0]);
+                    item.getClass(), HostVersionProfile.active().commentTitle, new Class<?>[0]);
             if (getter == null || Modifier.isStatic(getter.getModifiers())
                     || !CharSequence.class.isAssignableFrom(getter.getReturnType())) {
                 return null;
@@ -943,11 +948,12 @@ final class CommentItemEntry {
                             HostMenuInjector.log("评论面板入口代理异常 " + method.getName()
                                     + " ← " + error);
                             // 点击方法异常时吃掉，绝不 proceed 走模板的举报/收藏动作
+                            HostVersionProfile p = HostVersionProfile.active();
                             if (method.getReturnType() == void.class
                                     && method.getParameterCount() == 1
                                     && method.getParameterTypes()[0] == int.class
-                                    && ("LJJ".equals(method.getName())
-                                            || "LJJI".equals(method.getName()))) {
+                                    && (p.commentClick.equals(method.getName())
+                                            || p.commentClickLegacy.equals(method.getName()))) {
                                 return null;
                             }
                             try {
@@ -973,7 +979,9 @@ final class CommentItemEntry {
         // 旧版名为 LJJI(I)V。绝不能再按「任意 void(int)」认——同层级还有
         // 曝光回调 LIZIZ(I)（presenter 显示面板时就调）和 setPos/LIZLLL
         // 两个 setter，一刀切会让面板一打开就自动触发下载。
-        if (voidInt && ("LJJ".equals(name) || "LJJI".equals(name))) {
+        HostVersionProfile profile = HostVersionProfile.active();
+        if (voidInt && (profile.commentClick.equals(name)
+                || profile.commentClickLegacy.equals(name))) {
             onClick(self);
             return null;
         }
@@ -983,7 +991,20 @@ final class CommentItemEntry {
                 || "LIZLLL".equals(name) || "LJJIII".equals(name))) {
             return PROCEED;
         }
-        switch (name) {
+        // 档案名 → 规范名，未命中档案的方法名原样进 switch（签名兜底不变）
+        String canonical = name;
+        if (profile.commentTitle.equals(name)) {
+            canonical = "getTitle";
+        } else if (profile.commentTag.equals(name)) {
+            canonical = "getTag";
+        } else if (profile.commentVisibility.equals(name)) {
+            canonical = "LJJI";
+        } else if (profile.commentCustomView.equals(name)) {
+            canonical = "LJJII";
+        } else if (profile.commentLayoutStyle.equals(name)) {
+            canonical = "LJIJJ";
+        }
+        switch (canonical) {
             case "getTitle":
                 // 标题只认 getTitle()CharSequence（41.6.0 实测名字未变）。
                 // 不再按「无参返回文字且值等于宿主标题」放宽认：同层级还有

@@ -12,6 +12,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import com.zz.douyin.HostVersionProfile;
+
 /**
  * 分享面板底部那排操作图标的「下载」入口 —— 走**宿主自己的数据**。
  *
@@ -666,7 +668,8 @@ final class ShareFunctionEntry {
                             HostMenuInjector.log("分享面板入口代理异常 " + method.getName()
                                     + " ← " + error);
                             // 点击方法异常时吃掉，绝不 proceed 走宿主模板的下载动作
-                            if ("LJIILIIL".equals(method.getName())
+                            if (HostVersionProfile.active().shareClick
+                                            .equals(method.getName())
                                     && method.getParameterCount() == 0
                                     && booleanOrBoolean(method.getReturnType())) {
                                 return Boolean.TRUE;
@@ -688,7 +691,29 @@ final class ShareFunctionEntry {
     private static Object ourValue(Method method, List<Object> args, Entry entry) {
         Class<?> returnType = method.getReturnType();
         boolean noArg = method.getParameterCount() == 0;
-        switch (method.getName()) {
+        // 档案名 → 规范名；未命中档案的方法名原样进 switch
+        HostVersionProfile profile = HostVersionProfile.active();
+        String name = method.getName();
+        String canonical = name;
+        if (profile.shareTitle.equals(name) || profile.shareTitleAlt.equals(name)) {
+            canonical = "LJIIJ";
+        } else if (profile.shareKey.equals(name) || profile.shareKeyAlt.equals(name)) {
+            canonical = "LJIIIIZZ";
+        } else if (profile.shareClick.equals(name)) {
+            canonical = "LJIILIIL";
+        } else if (profile.shareClickLegacy.equals(name)) {
+            canonical = "LJIILJJIL";
+        } else if (profile.shareGreyed.equals(name)) {
+            canonical = "LIZJ";
+        } else if (profile.shareDismiss.equals(name)) {
+            canonical = "LIZIZ";
+        } else if (profile.shareClassicRender.equals(name)) {
+            canonical = "LJIJ";
+        } else if (profile.sharePanelCallback.equals(name)
+                || profile.sharePanelCallbackAlt.equals(name)) {
+            canonical = "LJIIZILJ";
+        }
+        switch (canonical) {
             case "LJIIJ":
             case "LJII":
                 // 标题：bind 里 name.setText(LJIIJ())
