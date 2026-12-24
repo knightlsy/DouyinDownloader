@@ -81,10 +81,10 @@ object EntryFailureReporter {
         val app = context.applicationContext ?: return
         val events = try {
             val root = JSONObject(healthJson)
-            val entries = root.optJSONArray("entries") ?: return
+            val entries = root.optJSONArray("entries") ?: JSONArray()
             val hostName = root.optString("hostName")
             val hostCode = root.optLong("hostCode", -1L)
-            buildList {
+            buildList<JSONObject> {
                 for (i in 0 until entries.length()) {
                     val item = entries.optJSONObject(i) ?: continue
                     if (item.optBoolean("ok", false)) continue
@@ -124,7 +124,7 @@ object EntryFailureReporter {
         val app = context.applicationContext ?: return
         val events = try {
             val array = JSONArray(eventsJson)
-            buildList {
+            buildList<JSONObject> {
                 for (i in 0 until array.length()) {
                     array.optJSONObject(i)?.let { add(it) }
                 }
