@@ -58,7 +58,48 @@ public final class HookLogReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         if (intent != null && HookHealth.ACTION.equals(intent.getAction())) {
             if (isTrustedSender(context, intent)) {
-                HookHealth.store(context, intent.getStringExtra(HookHealth.EXTRA_JSON));
+                final String json = intent.getStringExtra(HookHealth.EXTRA_JSON);
+                final Context app = context.getApplicationContext();
+                // goAsync 延长存活窗口：落盘+失效上报入队不能随
+                // onReceive 返回被进程回收吞掉
+                final PendingResult pending = goAsync();
+                try {
+                    WRITER.execute(() -> {
+                        try {
+                            HookHealth.store(app, json);
+                            com.knightlsy.douyin.data.EntryFailureReporter
+                                    .ingestHealth(app, json);
+                        } finally {
+                            pending.finish();
+                        }
+                    });
+                } catch (Throwable error) {
+                    pending.finish();
+                    Log.w(TAG, "健康状态处理排队失败", error);
+                }
+            }
+            return;
+        }
+        if (intent != null && EntryFailureEvents.ACTION.equals(intent.getAction())) {
+            if (isTrustedSender(context, intent)) {
+                final String json = intent.getStringExtra(EntryFailureEvents.EXTRA_JSON);
+                if (json != null && json.length() <= MAX_BATCH_CHARS) {
+                    final Context app = context.getApplicationContext();
+                    final PendingResult pending = goAsync();
+                    try {
+                        WRITER.execute(() -> {
+                            try {
+                                com.knightlsy.douyin.data.EntryFailureReporter
+                                        .ingestEvents(app, json);
+                            } finally {
+                                pending.finish();
+                            }
+                        });
+                    } catch (Throwable error) {
+                        pending.finish();
+                        Log.w(TAG, "失效事件处理排队失败", error);
+                    }
+                }
             }
             return;
         }

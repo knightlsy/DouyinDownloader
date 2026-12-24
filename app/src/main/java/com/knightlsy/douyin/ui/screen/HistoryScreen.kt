@@ -105,6 +105,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.SubcomposeAsyncImage
+import com.knightlsy.douyin.data.AuthorFilter
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.data.HistoryFiles
@@ -161,6 +162,8 @@ fun HistoryScreen(
     val isSelectingAll by viewModel.isSelectingAll.collectAsStateWithLifecycle()
     val vmQuery by viewModel.query.collectAsStateWithLifecycle()
     val vmTypeFilter by viewModel.typeFilter.collectAsStateWithLifecycle()
+    val authorFilter by viewModel.authorFilter.collectAsStateWithLifecycle()
+    val authorSummary by viewModel.authorSummary.collectAsStateWithLifecycle()
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val hasAny by viewModel.hasAny.collectAsStateWithLifecycle()
     val hasMore by viewModel.hasMore.collectAsStateWithLifecycle()
@@ -240,6 +243,10 @@ fun HistoryScreen(
     // 多选时返回键先退多选，不直接离开历史页（本 handler 在导航层
     // BackHandler 之后注册，dispatcher 后注册先响应）
     BackHandler(enabled = isSelectMode) { viewModel.exitSelectMode() }
+    // 作者聚合时返回先退聚合回全部历史，不直接离开历史页
+    BackHandler(enabled = !isSelectMode && authorFilter != null) {
+        viewModel.setAuthorFilter(null)
+    }
 
     /* 搜索 + 类型过滤下推数据层（分页后 UI 只有已加载页，本地过滤会漏）。
        输入框本地文本 rememberSaveable，敲字防抖 300ms 才查。
@@ -566,6 +573,77 @@ fun HistoryScreen(
                     }
                 }
 
+                /* ── 作者聚合头部：点作者后显示其全部作品摘要 ── */
+                AnimatedVisibility(
+                    visible = authorFilter != null,
+                    enter = enterSpec,
+                    exit = exitSpec,
+                ) {
+                    val author = authorFilter
+                    if (author != null) {
+                        Column {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = BgSpace.gutter)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(scheme.onSurface.copy(alpha = 0.05f))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = "@${author.name.ifBlank { "未知作者" }} 的全部作品",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = scheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = buildString {
+                                            val summary = authorSummary
+                                            if (summary != null) {
+                                                append("共 ${summary.total} 条")
+                                                val parts = listOfNotNull(
+                                                    if (summary.video > 0) "视频 ${summary.video}" else null,
+                                                    if (summary.image > 0) "图集 ${summary.image}" else null,
+                                                    if (summary.live > 0) "实况 ${summary.live}" else null,
+                                                    if (summary.audio > 0) "音频 ${summary.audio}" else null,
+                                                )
+                                                if (parts.isNotEmpty()) {
+                                                    append(" · ")
+                                                    append(parts.joinToString(" · "))
+                                                }
+                                            } else {
+                                                append("正在统计…")
+                                            }
+                                            if (vmTypeFilter != null) {
+                                                append(" · 当前只看${typeLabelOf(vmTypeFilter)}")
+                                            }
+                                        },
+                                        fontSize = 11.5.sp,
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (author.secUid.isNotBlank()) {
+                                    HistoryPillButton(text = "作者主页") {
+                                        openAuthorHome(context, author.secUid)
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                HistoryPillButton(text = "查看全部") {
+                                    viewModel.setAuthorFilter(null)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 /* ── 多选操作条（平滑展开）── */
                 AnimatedVisibility(
                     visible = isSelectMode,
@@ -601,11 +679,13 @@ fun HistoryScreen(
                             ) { showDeleteDialog = true }
                         }
                         // 过滤生效时点明全选范围只是子集
-                        if (vmQuery.isNotBlank() || vmTypeFilter != null) {
+                        if (vmQuery.isNotBlank() || vmTypeFilter != null ||
+                            authorFilter != null) {
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = buildString {
                                     append("当前过滤：")
+                                    authorFilter?.let { append("@${it.name} · ") }
                                     append(typeLabelOf(vmTypeFilter))
                                     if (vmQuery.isNotBlank()) append(" · 「$vmQuery」")
                                     totalFiltered?.let { append(" · 共 $it 条") }
@@ -701,7 +781,7 @@ fun HistoryScreen(
                         actionText = "清除搜索和过滤",
                         onAction = {
                             searchQuery = ""
-                            viewModel.setFilter("", null)
+                            viewModel.clearFilters()
                         },
                     )
                 }
@@ -736,6 +816,14 @@ fun HistoryScreen(
                                         viewModel.toggleSelect(item.id)
                                     } else {
                                         viewModel.toggleSelect(item.id)
+                                    }
+                                },
+                                onAuthorClick = {
+                                    if (!isSelectMode && item.author.isNotBlank()) {
+                                        searchQuery = ""
+                                        viewModel.setAuthorFilter(
+                                            AuthorFilter(item.author, item.authorSecUid)
+                                        )
                                     }
                                 },
                                 onCoverClick = {
@@ -865,13 +953,18 @@ fun HistoryScreen(
                                 onView = { viewHistoryItem(shown) },
                                 onShare = { shareHistoryItem(shown) },
                                 onAuthorClick = {
-                                    if (shown.authorSecUid.isNotBlank()) {
-                                        openAuthorHome(context, shown.authorSecUid)
-                                    } else {
-                                        // 无 sec_uid：作者名填入搜索框，复用防抖过滤；关详情
-                                        searchQuery = shown.author
-                                        detailItem = null
-                                    }
+                                    // 点作者看其在历史里的全部作品（聚合视图）；
+                                    // 跳抖音主页走面板里的「作者主页」按钮
+                                    searchQuery = ""
+                                    detailItem = null
+                                    viewModel.setAuthorFilter(
+                                        AuthorFilter(shown.author, shown.authorSecUid)
+                                    )
+                                },
+                                onAuthorHomeClick = if (shown.authorSecUid.isNotBlank()) {
+                                    { openAuthorHome(context, shown.authorSecUid) }
+                                } else {
+                                    null
                                 },
                                 onDelete = { deleteFiles ->
                                     detailItem = null
@@ -1276,6 +1369,8 @@ private fun HistoryItemRow(
     onLongClick: () -> Unit,
     /** 封面单击：非多选直达查看内容，多选仍勾选（调用方分流）。 */
     onCoverClick: () -> Unit,
+    /** 作者名单击：进作者聚合视图看其全部作品（多选时调用方忽略）。 */
+    onAuthorClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1368,20 +1463,43 @@ private fun HistoryItemRow(
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    text = highlightedText(
-                        buildString {
-                            append("@${item.author.ifBlank { "未知作者" }} · $typeLabel · ")
-                            append(timeFormat.format(Date(item.downloadTime)))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // 作者名单独可点进聚合视图；其余元信息不可点，
+                    // 点击不穿透到整行开详情
+                    Text(
+                        text = highlightedText(
+                            "@${item.author.ifBlank { "未知作者" }}", query, c.accent,
+                        ),
+                        fontSize = 11.5.sp,
+                        fontWeight = if (item.author.isNotBlank()) {
+                            FontWeight.SemiBold
+                        } else {
+                            FontWeight.Normal
                         },
-                        query,
-                        c.accent,
-                    ),
-                    fontSize = 11.5.sp,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clip(RoundedCornerShape(6.dp))
+                            .then(
+                                if (item.author.isNotBlank() && !isSelectMode) {
+                                    Modifier.pressable(onClick = onAuthorClick)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                    )
+                    Text(
+                        text = " · $typeLabel · " +
+                            timeFormat.format(Date(item.downloadTime)),
+                        fontSize = 11.5.sp,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (missingCount > 0) {
                     Spacer(Modifier.height(3.dp))
                     Text(
@@ -1515,8 +1633,10 @@ private fun HistoryDetailSheet(
     onResave: () -> Unit,
     onView: () -> Unit,
     onShare: () -> Unit,
-    /** 作者名点击：以作者名搜索（作者为空时不触发）。 */
+    /** 作者名点击：进作者聚合视图（作者为空时不触发）。 */
     onAuthorClick: () -> Unit,
+    /** 作者主页跳转（有 sec_uid 才传，非空时面板多一行按钮）。 */
+    onAuthorHomeClick: (() -> Unit)? = null,
     onDelete: (deleteFiles: Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1590,7 +1710,7 @@ private fun HistoryDetailSheet(
                     }
                     Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        // 作者名可点 → 有 sec_uid 进主页，否则以作者名搜索
+                        // 作者名可点 → 进聚合视图看其全部作品
                         if (item.author.isNotBlank()) {
                             Text(
                                 text = "@${item.author}",
@@ -1662,6 +1782,23 @@ private fun HistoryDetailSheet(
                 }
             }
 
+            if (item.author.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HistoryPillButton(
+                        text = "该作者全部作品",
+                        modifier = Modifier.weight(1f),
+                        onClick = onAuthorClick,
+                    )
+                    if (onAuthorHomeClick != null) {
+                        HistoryPillButton(
+                            text = "作者主页",
+                            modifier = Modifier.weight(1f),
+                            onClick = onAuthorHomeClick,
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 HistoryPillButton(

@@ -2,7 +2,9 @@ package com.knightlsy.douyin.ui.dialog
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -101,7 +103,8 @@ data class UpdateLineUi(
  * 全屏更新页（不是小弹窗）。
  *
  * 有更新即全屏强制提示，不可跳过：无稍后再说 / 跳过此版本 / 稍后提醒，
- * 返回键与点外部都不关闭；只留立即更新、测速选线、重新检查与失败重试。
+ * 返回键与点外部都不关闭；只留立即更新、重新检查与失败重试。
+ * 下载线路默认自动选最快（测速结果直接显示），手动选线收进「高级」。
  *
  * 内容区可滚、操作区固定底部：更新日志再长，按钮始终可见。
  */
@@ -296,12 +299,21 @@ fun ForceUpdateDialog(
                         }
 
                         Spacer(Modifier.height(14.dp))
-                        // 下载线路
+                        // 下载线路：自动竞速选最快为主，手动选线收进高级。
+                        // 主区只留自动行 + 测速结果（哪条最快、约多快），
+                        // 四条线路的逐条测速与手动选择点「高级」才展开，
+                        // 不让选线细节抢更新本身的注意力。
                         BgGlassCard(
                             modifier = Modifier.fillMaxWidth(),
                             radius = 26.dp,
                             padding = 20.dp,
                         ) {
+                            var advancedLines by remember { mutableStateOf(false) }
+                            val fastest = lines.filter { it.available }
+                                .maxByOrNull { it.speedKbps ?: 0L }
+                            val manualLine = lines.firstOrNull {
+                                it.url == selectedLineUrl
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     text = "下载线路",
@@ -311,68 +323,113 @@ fun ForceUpdateDialog(
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
-                                    text = if (probingLines) "测速中…" else "测速选线路",
+                                    text = if (advancedLines) "收起高级" else "高级",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
-                                    color = if (probingLines || busy) {
-                                        cs.onSurfaceVariant
-                                    } else {
-                                        cs.onSurface
-                                    },
+                                    color = cs.onSurfaceVariant,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
                                         .pressable(
-                                            onClick = onProbeLines,
-                                            enabled = !probingLines && !busy,
+                                            onClick = { advancedLines = !advancedLines },
                                         )
                                         .padding(horizontal = 8.dp, vertical = 6.dp),
                                 )
                             }
                             Spacer(Modifier.height(6.dp))
-                            val fastest = lines.filter { it.available }
-                                .maxByOrNull { it.speedKbps ?: 0L }
                             LineRow(
-                                name = "自动",
-                                detail = when {
-                                    probingLines && lines.isEmpty() -> "测速中…"
-                                    fastest != null -> "${fastest.name}最快"
-                                    lines.isNotEmpty() -> "暂不可用"
-                                    else -> "最快线路"
+                                name = if (manualLine != null) {
+                                    "手动 · ${manualLine.name}"
+                                } else {
+                                    "自动"
                                 },
-                                speedKbps = fastest?.speedKbps,
+                                detail = when {
+                                    probingLines && lines.isEmpty() -> "正在测速选最快线路…"
+                                    manualLine != null ->
+                                        "已手动选择，点高级可改回自动"
+                                    fastest != null -> "${fastest.name}最快，已自动选用"
+                                    lines.isNotEmpty() -> "暂不可用，下载时自动重试选线"
+                                    else -> "自动选用最快线路"
+                                },
+                                speedKbps = manualLine?.speedKbps ?: fastest?.speedKbps,
                                 isFastest = false,
-                                selected = selectedLineUrl == null,
+                                selected = true,
                                 enabled = !busy,
-                                onClick = { onSelectLine(null) },
+                                onClick = { advancedLines = !advancedLines },
                             )
-                            if (lines.isEmpty()) {
-                                listOf("线路一", "线路二", "线路三", "线路四").forEach { name ->
+                            AnimatedVisibility(
+                                visible = advancedLines,
+                                enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+                                exit = shrinkVertically(tween(200)),
+                            ) {
+                                Column {
                                     BgHair()
                                     LineRow(
-                                        name = name,
-                                        detail = if (probingLines) "测速中…" else "未测速",
-                                        speedKbps = null,
-                                        isFastest = false,
-                                        selected = false,
-                                        enabled = false,
-                                        onClick = {},
-                                    )
-                                }
-                            } else {
-                                lines.forEach { line ->
-                                    BgHair()
-                                    LineRow(
-                                        name = line.name,
-                                        detail = if (line.available) {
-                                            line.detail
-                                        } else {
-                                            "${line.detail} · 不可用"
+                                        name = "自动",
+                                        detail = when {
+                                            probingLines && lines.isEmpty() -> "测速中…"
+                                            fastest != null -> "${fastest.name}最快"
+                                            lines.isNotEmpty() -> "暂不可用"
+                                            else -> "最快线路"
                                         },
-                                        speedKbps = line.speedKbps,
-                                        isFastest = fastest?.url == line.url,
-                                        selected = selectedLineUrl == line.url,
-                                        enabled = !busy && line.available,
-                                        onClick = { onSelectLine(line.url) },
+                                        speedKbps = fastest?.speedKbps,
+                                        isFastest = false,
+                                        selected = selectedLineUrl == null,
+                                        enabled = !busy,
+                                        onClick = { onSelectLine(null) },
+                                    )
+                                    if (lines.isEmpty()) {
+                                        listOf("线路一", "线路二", "线路三", "线路四")
+                                            .forEach { name ->
+                                                BgHair()
+                                                LineRow(
+                                                    name = name,
+                                                    detail = if (probingLines) {
+                                                        "测速中…"
+                                                    } else {
+                                                        "未测速"
+                                                    },
+                                                    speedKbps = null,
+                                                    isFastest = false,
+                                                    selected = false,
+                                                    enabled = false,
+                                                    onClick = {},
+                                                )
+                                            }
+                                    } else {
+                                        lines.forEach { line ->
+                                            BgHair()
+                                            LineRow(
+                                                name = line.name,
+                                                detail = if (line.available) {
+                                                    line.detail
+                                                } else {
+                                                    "${line.detail} · 不可用"
+                                                },
+                                                speedKbps = line.speedKbps,
+                                                isFastest = fastest?.url == line.url,
+                                                selected = selectedLineUrl == line.url,
+                                                enabled = !busy && line.available,
+                                                onClick = { onSelectLine(line.url) },
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = if (probingLines) "测速中…" else "重新测速",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (probingLines || busy) {
+                                            cs.onSurfaceVariant
+                                        } else {
+                                            cs.onSurface
+                                        },
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .pressable(
+                                                onClick = onProbeLines,
+                                                enabled = !probingLines && !busy,
+                                            )
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
                                     )
                                 }
                             }

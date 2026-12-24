@@ -43,10 +43,17 @@ class HistoryRepository(context: Context) {
     @Volatile
     private var mergedCache: Pair<String, List<DownloadHistoryItem>>? = null
 
-    private fun merged(query: String, type: ContentType?): List<DownloadHistoryItem> {
-        val key = query + "\u0000" + (type?.name ?: "")
+    private fun merged(
+        query: String,
+        type: ContentType?,
+        author: AuthorFilter? = null,
+    ): List<DownloadHistoryItem> {
+        val key = query + "\u0000" + (type?.name ?: "") + "\u0000" +
+            (author?.let { it.secUid + "\u0000" + it.name } ?: "")
         mergedCache?.let { if (it.first == key) return it.second }
         val likeQuery = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        // 作者聚合在合并后精确过滤：Room 侧先按搜索词/类型取，
+        // 模块 JSONL 记录的 sec_uid 可能缺失，SQL 里写死会漏掉它们。
         val local = dao.getPage(likeQuery, type?.name, Int.MAX_VALUE, 0)
             .map { enrichStoredItem(it.toDownloadHistoryItem()) }
         val remote = remoteCached().filter { item ->
@@ -58,6 +65,7 @@ class HistoryRepository(context: Context) {
                     item.contentId.contains(query, ignoreCase = true))
         }
         val result = mergeHistory(local, remote)
+            .filter { author == null || matchesAuthor(it, author) }
         mergedCache = key to result
         return result
     }
@@ -76,8 +84,9 @@ class HistoryRepository(context: Context) {
         type: ContentType?,
         limit: Int,
         offset: Int,
+        author: AuthorFilter? = null,
     ): HistoryPage {
-        val all = merged(query.trim(), type)
+        val all = merged(query.trim(), type, author)
         val page = all.drop(offset).take(limit)
         return HistoryPage(page, all.size > offset + limit)
     }
@@ -90,6 +99,22 @@ class HistoryRepository(context: Context) {
      * 当作「外部数据源合并进来」比「复制一份进数据库」更容易保持一致。
      */
     fun getAll(): List<DownloadHistoryItem> = merged("", null)
+
+    /**
+     * 某作者在历史里的聚合摘要（全部作品，不受当前搜索/类型过滤影响）：
+     * 总数 + 各类型计数 + 最近下载时间，给作者聚合视图头部用。
+     */
+    fun authorSummary(author: AuthorFilter): AuthorSummary {
+        val all = merged("", null, author)
+        return AuthorSummary(
+            total = all.size,
+            video = all.count { it.contentType == ContentType.VIDEO },
+            image = all.count { it.contentType == ContentType.IMAGE_COLLECTION },
+            live = all.count { it.contentType == ContentType.LIVE },
+            audio = all.count { it.contentType == ContentType.AUDIO },
+            latestDownloadTime = all.maxOfOrNull { it.downloadTime } ?: 0L,
+        )
+    }
 
     /**
      * 写一条历史（同 id REPLACE）。
@@ -207,6 +232,35 @@ data class HistoryPage(
     val items: List<DownloadHistoryItem>,
     val hasMore: Boolean,
 )
+
+/**
+ * 作者聚合过滤：点作者看其全部作品。
+ * 有 sec_uid 时以 sec_uid 为准（同名不同人不会混进来），
+ * 但模块记录常采不到 sec_uid——这类记录按作者名精确匹配补进来，
+ * 否则同一作者在抖音内下的作品会在聚合视图里消失。
+ * 无 sec_uid 时只按作者名精确匹配（不是搜索的子串匹配，
+ * 标题里带作者名的别人的作品不会混进来）。
+ */
+data class AuthorFilter(val name: String, val secUid: String = "")
+
+/** 作者聚合摘要，见 [HistoryRepository.authorSummary]。 */
+data class AuthorSummary(
+    val total: Int,
+    val video: Int,
+    val image: Int,
+    val live: Int,
+    val audio: Int,
+    val latestDownloadTime: Long,
+)
+
+/** 条目是否属于该作者（纯函数，单测覆盖）。 */
+internal fun matchesAuthor(item: DownloadHistoryItem, author: AuthorFilter): Boolean =
+    if (author.secUid.isNotBlank()) {
+        item.authorSecUid == author.secUid ||
+            (item.authorSecUid.isBlank() && item.author == author.name)
+    } else {
+        author.name.isNotBlank() && item.author == author.name
+    }
 
 /**
  * 两源合并去重（纯函数，单测覆盖）：按 (contentId, source, kind) 去重，

@@ -21,6 +21,7 @@ import com.knightlsy.douyin.data.DownloadKeepAliveService
 import com.knightlsy.douyin.data.DownloadNotificationHelper
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadKind
+import com.knightlsy.douyin.data.classifyDownloadFailure
 import com.knightlsy.douyin.data.DownloadActionReceiver
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.data.HistoryFiles
@@ -1643,6 +1644,7 @@ class MainViewModel @JvmOverloads constructor(
         if (activeJobs.containsKey(taskId)) return false
         var accepted: DownloadTask? = null
         var previousStatus: DownloadStatus? = null
+        var previousError: String? = null
         _downloadTasks.update { tasks ->
             val task = tasks.firstOrNull { it.id == taskId }
             val retryable = task != null && (
@@ -1654,9 +1656,11 @@ class MainViewModel @JvmOverloads constructor(
             if (!retryable) {
                 accepted = null
                 previousStatus = null
+                previousError = null
                 tasks
             } else {
                 previousStatus = task!!.status
+                previousError = task.errorMessage
                 val retried = task!!.copy(
                     status = DownloadStatus.PENDING,
                     progress = 0f,
@@ -1691,8 +1695,105 @@ class MainViewModel @JvmOverloads constructor(
             }
             else -> Unit
         }
-        performDownload(taskId, task.contentInfo, task.originalUrl, task.kind)
+        // 链接过期/画质不可用：旧下载地址再下必然再失败，先按原分享
+        // 链接重新解析拿新地址再下。子集下载（选了几张）不重解析——
+        // 新解析是全集，会把用户选的子集换掉；无原链接/非 http 同理直下。
+        val failure = classifyDownloadFailure(previousError)
+        val canReparse = previousStatus == DownloadStatus.FAILED &&
+            failure.shouldReparse &&
+            task.originalUrl.contains("http") &&
+            !mergeHistoryTaskIds.containsKey(taskId)
+        if (canReparse) {
+            reparseThenDownload(task)
+        } else {
+            performDownload(taskId, task.contentInfo, task.originalUrl, task.kind)
+        }
         return true
+    }
+
+    /**
+     * 重试前重新解析：任务保持 PENDING，解析拿到新 ContentInfo 后
+     * 换进任务再走 performDownload；解析失败/超时/拿不到信息则回退
+     * 旧地址直下（用户点了重试，总要给一次真实尝试），日志留痕。
+     * job 登记进 activeJobs：重解析期间点取消/删除与下载中同语义，
+     * 不会出现「已取消后解析完成又自己开始下」。
+     */
+    private fun reparseThenDownload(task: DownloadTask) {
+        val taskId = task.id
+        LogStore.i("dl", "重试前重新解析: ${task.contentInfo.title}（${task.originalUrl.take(80)}）")
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            val fresh = try {
+                withTimeout(PARSE_TIMEOUT_MS) {
+                    val id = repository.extractVideoId(task.originalUrl)
+                    if (id != null) {
+                        repository.getContentInfo(getApplication<Application>(), id)
+                    } else null
+                }
+            } catch (e: TimeoutCancellationException) {
+                // 必须排在 CancellationException 之前（子类）：超时是
+                // 解析失败回退旧地址，不是用户取消，吞成取消任务会
+                // 永远停在 PENDING
+                LogStore.w("dl", "重试重新解析超时，回退旧地址")
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LogStore.w("dl", "重试重新解析失败，回退旧地址: ${e.message}")
+                null
+            }
+            // 取消/删除后任务已不在 PENDING，不许再起下载
+            val current = _downloadTasks.value.firstOrNull { it.id == taskId }
+            if (current == null || current.status != DownloadStatus.PENDING) return@launch
+            val info = fresh?.takeIf { it.id == task.contentInfo.id }
+            if (info != null) {
+                updateTask(taskId) {
+                    it.copy(
+                        contentInfo = info,
+                        totalFiles = when (info) {
+                            is ContentInfo.ImageCollection ->
+                                if (task.kind == DownloadKind.CONTENT) {
+                                    info.imageUrls.size.coerceAtLeast(1)
+                                } else 1
+                            is ContentInfo.Video -> 1
+                        },
+                    )
+                }
+                performDownload(taskId, info, task.originalUrl, task.kind)
+            } else {
+                if (fresh != null) {
+                    LogStore.w("dl", "重试重新解析作品 id 不一致，回退旧地址")
+                }
+                performDownload(taskId, task.contentInfo, task.originalUrl, task.kind)
+            }
+        }
+        activeJobs[taskId] = job
+        job.invokeOnCompletion { cause ->
+            // performDownload 已登记新 job 时句柄已被替换，只摘自己的
+            activeJobs.remove(taskId, job)
+            if (cause is CancellationException) {
+                updateTask(taskId) {
+                    if (it.status == DownloadStatus.CANCELLING) {
+                        it.copy(status = DownloadStatus.CANCELLED)
+                    } else it
+                }
+            }
+        }
+    }
+
+    /**
+     * 一键重试全部失败任务（含部分完成）。逐条走 [retryDownload]
+     * 同一守卫与分类策略（过期先重解析），并发由下载门控制，
+     * 不会一口气全挤上线。返回实际受理条数。
+     */
+    fun retryAllFailed(): Int {
+        val ids = _downloadTasks.value
+            .filter {
+                it.status == DownloadStatus.FAILED ||
+                    (it.status == DownloadStatus.COMPLETED &&
+                        !it.errorMessage.isNullOrBlank())
+            }
+            .map { it.id }
+        return ids.count { retryDownload(it) }
     }
 
     /** 返回是否受理（通知取消动作据此给反馈）。 */

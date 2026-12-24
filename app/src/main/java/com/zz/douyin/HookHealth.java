@@ -38,7 +38,10 @@ public final class HookHealth {
     private static final String KEY_JSON = "health_json";
     private static final int MAX_REASON_CHARS = 200;
 
-    /** name(展示名) -> [ok, reason]。LinkedHashMap 保持装载顺序展示。 */
+    /**
+     * name(展示名) -> [ok, reason, stage, category, expected, actual, exception]。
+     * 后五项是入口失效上报的结构化字段（可为空串），LinkedHashMap 保持装载顺序。
+     */
     private static final Map<String, String[]> ENTRIES = new LinkedHashMap<>();
 
     private HookHealth() {
@@ -46,8 +49,24 @@ public final class HookHealth {
 
     /** 记一个子系统的装载结果。同名覆盖（重装时以最新为准）。 */
     public static synchronized void record(String displayName, boolean ok, String reason) {
+        record(displayName, ok, reason, "install", "", "", "", "");
+    }
+
+    /**
+     * 带结构化失效字段的装载结果：stage/category/期望方法/实际方法/
+     * 异常类型随健康广播回 App，供入口失效自动上报（只传技术字段）。
+     */
+    public static synchronized void record(
+            String displayName, boolean ok, String reason,
+            String stage, String category,
+            String expectedMethod, String actualMethod, String exceptionType) {
         ENTRIES.put(displayName, new String[]{
-                ok ? "1" : "0", reason == null ? "" : clip(reason)});
+                ok ? "1" : "0", reason == null ? "" : clip(reason),
+                stage == null ? "" : clip(stage),
+                category == null ? "" : clip(category),
+                expectedMethod == null ? "" : clip(expectedMethod),
+                actualMethod == null ? "" : clip(actualMethod),
+                exceptionType == null ? "" : clip(exceptionType)});
         if (!ok) {
             // W 级默认转发到 App 日志页：入口失效必须用户可见，不能等他开详细日志
             HookLog.w(TAG, "入口失效: " + displayName
@@ -68,6 +87,10 @@ public final class HookHealth {
                 root.put("at", System.currentTimeMillis());
                 root.put("host", hostVersion == null ? "" : hostVersion);
                 root.put("module", moduleVersion == null ? "" : moduleVersion);
+                // 结构化宿主版本（失效上报用）：展示串 host 保留兼容旧 App
+                String hostName = HostVersionProfile.activeHostName();
+                root.put("hostName", hostName == null ? "" : hostName);
+                root.put("hostCode", HostVersionProfile.activeHostCode());
                 JSONArray array = new JSONArray();
                 for (Map.Entry<String, String[]> e : ENTRIES.entrySet()) {
                     boolean ok = "1".equals(e.getValue()[0]);
@@ -76,6 +99,14 @@ public final class HookHealth {
                     item.put("name", e.getKey());
                     item.put("ok", ok);
                     item.put("reason", e.getValue()[1]);
+                    String[] v = e.getValue();
+                    if (v.length > 6) {
+                        item.put("stage", v[2]);
+                        item.put("category", v[3]);
+                        item.put("expectedMethod", v[4]);
+                        item.put("actualMethod", v[5]);
+                        item.put("exceptionType", v[6]);
+                    }
                     array.put(item);
                 }
                 root.put("entries", array);

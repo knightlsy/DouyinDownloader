@@ -354,6 +354,8 @@ object ModuleReporter {
                 // 其余入口空 URL 发出去必 400，同样是 outbox 毒丸，丢弃
                 return true
             }
+            // 抖音版本：模块记录自带（发生时钉住）优先，缺失现读已装抖音
+            val (installedDouyinVersion, installedDouyinCode) = repo.getDouyinVersion()
             val record = ParseRecord(
                 deviceId = repo.getDeviceId(),
                 deviceModel = repo.getDeviceModel(),
@@ -380,6 +382,10 @@ object ModuleReporter {
                 source = json.optString("source").takeIf { it in SOURCES }
                     ?: "xposed",
                 entry = entry,
+                douyinVersion = json.optString("douyinVersion").take(50)
+                    .ifBlank { installedDouyinVersion },
+                douyinVersionCode = json.optLong("douyinVersionCode", 0L)
+                    .takeIf { it > 0 } ?: installedDouyinCode,
             )
             val ok = runBlocking { repo.saveRecord(record) }
             LogStore.log("module", "模块下载记录上报${if (ok) "成功" else "失败待补发"}：$contentId")

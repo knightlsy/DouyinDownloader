@@ -513,6 +513,24 @@ final class VideoDownloader {
      */
     static void sendHistoryBroadcast(Context context, org.json.JSONObject record) {
         try {
+            // 抖音版本随记录走（新版预警靠它）：发生时钉住，App 侧
+            // 上报时抖音可能已升级。作品/评论两条入口共用此通道。
+            if (!record.has("douyinVersionCode")) {
+                long hostCode = com.zz.douyin.HostVersionProfile.activeHostCode();
+                String hostName = com.zz.douyin.HostVersionProfile.activeHostName();
+                if (hostCode <= 0) {
+                    com.zz.douyin.HostVersionProfile.HostVersionInfo info =
+                            com.zz.douyin.HostVersionProfile.readHostVersion(context);
+                    hostCode = info.versionCode;
+                    hostName = info.versionName;
+                }
+                if (hostCode > 0) {
+                    record.put("douyinVersionCode", hostCode);
+                }
+                if (hostName != null && !hostName.isEmpty()) {
+                    record.put("douyinVersion", hostName);
+                }
+            }
             Intent intent = new Intent("com.knightlsy.douyin.SHARED_HISTORY");
             // 用实际 applicationId 而不是写死 "com.zz.douyin"：
             // debug 变体的包名是 com.zz.douyin.debug，写死的话广播发到一个

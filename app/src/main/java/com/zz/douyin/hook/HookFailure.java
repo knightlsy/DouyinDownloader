@@ -59,6 +59,13 @@ final class HookFailure {
                     + (error == null ? "" : " ← " + brief(error));
             // HookLog.w 本身已写 logcat，这里再 Log.w 一遍是同一条打两遍。
             HookLog.w(DouyinModule.TAG, message);
+            // 失效即自动上报（结构化字段，App 侧指纹去重）：只带
+            // 类别/键/异常类名，不带 message（可能含用户数据）。
+            // key 形如「类.方法」即期望方法；实际方法名只有签名兜底
+            // 命中时调用方才知道，这里没有就不编。
+            com.zz.douyin.EntryFailureEvents.record(
+                    key, "runtime", category, key, "",
+                    error == null ? "" : error.getClass().getName());
         }
     }
 

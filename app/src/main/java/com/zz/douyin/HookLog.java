@@ -178,6 +178,8 @@ public final class HookLog {
             app = context;
         }
         appContext = app;
+        // 入口失效事件队列借同一 Context 补发（无 Context 时攒着）
+        EntryFailureEvents.attach(app);
         refreshSwitch(false);
         startWorker();
         List<Entry> stash;

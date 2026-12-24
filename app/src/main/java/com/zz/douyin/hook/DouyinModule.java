@@ -257,7 +257,8 @@ public final class DouyinModule extends XposedModule {
             HookLog.i(TAG, "子系统装载成功: " + display);
             com.zz.douyin.HookHealth.record(display, true, null);
         } catch (Throwable error) {
-            com.zz.douyin.HookHealth.record(display, false, String.valueOf(error));
+            com.zz.douyin.HookHealth.record(display, false, String.valueOf(error),
+                    "install", "", name, "", error.getClass().getName());
             log(Log.ERROR, TAG, "hook subsystem failed: " + name, error);
             /* 失败原因必须进统一日志，不能只进 logcat。
              *

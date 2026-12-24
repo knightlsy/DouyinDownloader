@@ -204,13 +204,15 @@ class DownloadNotificationHelper(private val context: Context) {
         // BigText 展开看全。带「重试」Action，经接收器回 ViewModel，
         // 进程被杀时接收器回退打开 App。标题带作品名，多条失败
         // 通知并存时能分清是哪条。
-        val message = humanizeError(error)
+        val failure = classifyDownloadFailure(error)
+        val message = failure.message
         val workTitle = title?.takeIf { it.isNotBlank() }
         val contentText = if (workTitle != null) "$workTitle\n$message" else message
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
             .setContentTitle(
-                if (workTitle != null) "下载失败 · $workTitle" else "下载失败"
+                if (workTitle != null) "下载失败 · ${failure.kind.label} · $workTitle"
+                else "下载失败 · ${failure.kind.label}"
             )
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
@@ -255,28 +257,8 @@ class DownloadNotificationHelper(private val context: Context) {
 }
 
 /**
- * 把常见错误码翻译成一句处置建议。任务卡与失败通知共用这一份，
- * 避免两处文案漂移（原在 TaskCard 私有，现提为 data 包 internal）。
- *
- * 不编造原因 —— 只在能确定的情形下给建议，其余情况让原文说话。
+ * 失败文案入口：分类与处置建议统一走 [classifyDownloadFailure]，
+ * 任务卡与失败通知共用，避免两处文案漂移。
  */
-internal fun humanizeError(raw: String?): String {
-    if (raw.isNullOrBlank()) return "下载失败"
-    // 已是中文处置文案（仅 WiFi/权限/空间等上游写好的人话）直接透传，
-    // 不再被吞成「下载失败，可重试一次」——处置办法就在原文里。
-    if (raw.any { it in '\u4e00'..'\u9fff' }) return raw
-    val m = raw.lowercase()
-    return when {
-        // 403/404 也可能是限流/地址过期，文案留余地；图集也走这里，说「作品」
-        "403" in raw -> "下载地址可能已失效（HTTP 403），可重试一次；仍失败可能是作品已删除、设为私密或访问受限"
-        "404" in raw -> "内容可能不存在（HTTP 404），也可能是地址已失效，可重试一次"
-        "timeout" in m || "timed out" in m -> "请求超时，检查网络后重试"
-        "space" in m || "enospc" in m -> "存储空间不足，清理后重试"
-        "permission" in m || "eacces" in m ->
-            "没有存储权限，文件无法保存到相册。请在系统设置里允许「存储」权限后重试"
-        "unable to resolve host" in m || "unknownhost" in m || "network" in m ||
-            "connect" in m || "socket" in m ->
-            "网络连接失败，检查 WiFi 或流量后重试"
-        else -> "下载失败，可重试一次"
-    }
-}
+internal fun humanizeError(raw: String?): String =
+    classifyDownloadFailure(raw).message

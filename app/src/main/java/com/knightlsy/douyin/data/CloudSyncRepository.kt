@@ -66,6 +66,12 @@ class CloudSyncRepository(private val context: Context) {
     /** 系统版本，如 "14" */
     fun getAndroidVersion(): String = Build.VERSION.RELEASE ?: ""
 
+    /** 已装抖音版本（读不到 versionName 为空、code 为 0）。 */
+    fun getDouyinVersion(): Pair<String, Long> {
+        val info = com.zz.douyin.HostVersionProfile.readHostVersion(context)
+        return (info.versionName ?: "") to info.versionCode.coerceAtLeast(0L)
+    }
+
     suspend fun saveRecord(record: ParseRecord): Boolean = withContext(Dispatchers.IO) {
         if (!isConfigured()) return@withContext false
         try {
@@ -121,5 +127,12 @@ data class ParseRecord(
      */
     val entry: String = "unknown",
     /** 作者 sec_uid，后台拼作者主页链接用；采不到（模块路径等）为空串。 */
-    @SerializedName("author_sec_uid") val authorSecUid: String = ""
+    @SerializedName("author_sec_uid") val authorSecUid: String = "",
+    /**
+     * 抖音版本名/code（新版预警：某抖音版本起入口失效/成功率掉，
+     * 靠这个字段定位）。模块记录在发生时钉住，App 解析记录现读已装
+     * 抖音；读不到为空串/0，老服务端忽略未知字段。
+     */
+    @SerializedName("douyin_version") val douyinVersion: String = "",
+    @SerializedName("douyin_version_code") val douyinVersionCode: Long = 0
 )
