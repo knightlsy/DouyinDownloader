@@ -64,6 +64,9 @@ object ModuleReporter {
         "app_parse", "unknown"
     )
     private val RESULTS = setOf("success", "failed", "cancelled")
+
+    /** 模块入口（与 app_parse 分开记账，见 sendOne contentId 注释）。 */
+    private val MODULE_ENTRIES = setOf("feed_longpress", "share_panel")
     private val CONTENT_TYPES = setOf(
         "VIDEO", "IMAGE_COLLECTION", "AUDIO", "LIVE",
         "COMMENT_IMAGE", "COMMENT_AUDIO"
@@ -366,7 +369,16 @@ object ModuleReporter {
                 originalUrl = originalUrl,
                 // 评论 id 采不到时留空入库（服务端去重索引不覆盖空值），
                 // 不能用 "unknown" 占位：一片评论会撞成同一条
-                contentId = if (contentId == "unknown") "" else contentId.take(200),
+                // 服务端按 (device_id, content_id) 去重 DO NOTHING：同一作品
+                // 先被 App 解析上报（share/app_parse）后，模块下载记录会撞
+                // 去重被吞，后台来源永远停在「分享」。模块入口的 content_id
+                // 带入口后缀与 app_parse 分开记账，各入口来源准确；评论 id
+                // 本就与作品 id 不同命名空间，不加后缀。
+                contentId = when {
+                    contentId == "unknown" -> ""
+                    entry in MODULE_ENTRIES -> (contentId + "#" + entry).take(200)
+                    else -> contentId.take(200)
+                },
                 contentType = json.optString("contentType")
                     .takeIf { it in CONTENT_TYPES } ?: "VIDEO",
                 // 长度截断：超长字段被服务端拒收同样是毒丸，截断后至少能入库
@@ -388,7 +400,8 @@ object ModuleReporter {
                     .takeIf { it > 0 } ?: installedDouyinCode,
             )
             val ok = runBlocking { repo.saveRecord(record) }
-            LogStore.log("module", "模块下载记录上报${if (ok) "成功" else "失败待补发"}：$contentId")
+            LogStore.log("module", "模块下载记录上报${if (ok) "成功" else "失败待补发"}：" +
+                "$contentId source=${record.source} entry=${record.entry}")
             ok
         } catch (error: Throwable) {
             Log.w(TAG, "模块下载记录上报异常", error)
