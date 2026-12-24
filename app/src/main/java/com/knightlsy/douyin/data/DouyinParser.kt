@@ -24,18 +24,17 @@ internal object DouyinParser {
                 try { gson.fromJson(it, Array<ItemObj?>::class.java)?.filterNotNull()?.toTypedArray() } catch (_: Exception) { null }
             }
             if (!items.isNullOrEmpty()) {
-                // 优先取 aweme_id 等于目标 contentId 的 item（推荐流会混入其他视频）
+                // 只接受 aweme_id 等于目标 contentId 的 item：推荐流会混入
+                // 其他作品，精确 id 找不到时取第一个有效 item 会下错作品，
+                // 宁可报解析失败。短链在 extractVideoId 已解跳到最终地址
+                // 再抽 id，contentId 本就是最终作品 id，不存在「重定向后
+                // id 变了」需要放宽的正常路径。
                 val target = items.firstOrNull { it.aweme_id == contentId }
-                val firstValid = items.firstOrNull { obj ->
-                    (!obj.video?.play_addr?.url_list.isNullOrEmpty()) ||
-                        (!obj.images.isNullOrEmpty() && obj.images!!.any { it.url_list.isNotEmpty() })
-                }
-                val chosen = target ?: firstValid ?: items[0]
-                Log.d(TAG, "Router item: chosen=${chosen.aweme_id} target=${target != null} total=${items.size}")
-                val info = chosen.toContentInfo()
+                Log.d(TAG, "Router item: target=${target != null} total=${items.size}")
+                val info = target?.toContentInfo()
                 if (info != null) return info
-                // 继续落树兜底
-                ParseDiag.log("正则分支item无效(${chosen.aweme_id == contentId}), 走树解析")
+                // 继续落树兜底（树解析同样只认精确 id）
+                ParseDiag.log("正则分支无精确id或item无效, 走树解析")
             }
         }
         // 正则没命中 item_list（结构变化/嵌套转义），退化为 gson 整体解析后递归找数据块。
@@ -44,7 +43,7 @@ internal object DouyinParser {
         return parseJsonTree(json, contentId)
     }
 
-    /** 深度优先: 找 aweme_id 匹配 contentId 的 item；找不到再退回第一个有效 item */
+    /** 深度优先: 只找 aweme_id 精确匹配 contentId 的 item，找不到返回 null */
     internal fun findItemInTree(el: com.google.gson.JsonElement?, contentId: String): com.google.gson.JsonObject? {
         if (el == null || !el.isJsonObject) {
             if (el != null && el.isJsonArray) {
@@ -68,36 +67,37 @@ internal object DouyinParser {
     }
 
     /**
-     * 两轮查找: 先精确匹配 contentId，失败再放宽到第一个带 url 的 item。
-     * 防止推荐流 item（url 被风控剥空）误匹配导致 toContentInfo 返回 null。
+     * 只精确匹配 contentId：找不到或目标 item 无 url 都返回 null 报解析
+     * 失败，不放宽到任一有效 item —— 推荐流里第一个有效 item 是别的
+     * 作品，取了就是下错。短链已在抽 id 前解跳，contentId 是最终 id。
      */
     internal fun parseJsonTree(json: String, contentId: String): ContentInfo? = try {
         val root = gson.fromJson(json, com.google.gson.JsonElement::class.java)
-        // 第一轮: 精确 id
-        findItemInTree(root, contentId)?.let { obj ->
-            val item = gson.fromJson(obj, ItemObj::class.java)
-            item.toContentInfo()?.let {
-                Log.d(TAG, "Tree item (exact): id=${item.aweme_id}")
-                return it
-            }
-            // url 被剥空的精确节点: 记录诊断
-            ParseDiag.log("目标item存在但无url(风控剥空?)")
+        val obj = findItemInTree(root, contentId)
+        if (obj == null) {
+            ParseDiag.log("树解析: 无精确id的item")
             null
-        }
-            // 第二轮: 任一有效 item
-            ?: run {
-                findAnyValidItem(root)?.let { obj ->
-                    val item = gson.fromJson(obj, ItemObj::class.java)
-                    Log.d(TAG, "Tree item (fallback): id=${item.aweme_id}")
-                    item.toContentInfo()
-                } ?: run { ParseDiag.log("树解析: 无任何有效url的item"); null }
+        } else {
+            val item = gson.fromJson(obj, ItemObj::class.java)
+            val info = item.toContentInfo()
+            if (info != null) {
+                Log.d(TAG, "Tree item (exact): id=${item.aweme_id}")
+            } else {
+                // url 被剥空的精确节点: 记录诊断
+                ParseDiag.log("目标item存在但无url(风控剥空?)")
             }
+            info
+        }
     } catch (e: Exception) {
         ParseDiag.log("树解析异常: ${e.message?.take(50)}")
         null
     }
 
-    /** 找第一个能转出有效内容的 item（url_list 非空） */
+    /**
+     * 找第一个能转出有效内容的 item（url_list 非空）。
+     * 不再用作解析兜底（精确 id 找不到必须失败，见 parseJsonTree），
+     * 仅保留给单测与诊断；新代码不要拿它选作品。
+     */
     internal fun findAnyValidItem(el: com.google.gson.JsonElement?): com.google.gson.JsonObject? {
         if (el == null) return null
         if (el.isJsonArray) {
@@ -123,18 +123,12 @@ internal object DouyinParser {
     }
 
     /**
-     * 三级选择：精确匹配 contentId 的 → 第一个带有效 url 的 → 第 0 个兜底。
-     * 裸数组分支与包裹（item_list/aweme_details/aweme_list）分支共用，
-     * 推荐流混入多条 item 时保证优先取到用户请求的内容。
+     * 只选精确匹配 contentId 的 item，没有返回 null（调用方继续走其它
+     * 分支，最终报解析失败）。裸数组与包裹分支共用；推荐流混入多条时
+     * 绝不退回第一个有效 item，那是别的作品。
      */
-    private fun chooseItem(items: List<ItemObj>, contentId: String): ItemObj {
-        val target = items.firstOrNull { it.aweme_id == contentId }
-        val firstValid = items.firstOrNull { obj ->
-            (!obj.video?.play_addr?.url_list.isNullOrEmpty()) ||
-                (!obj.images.isNullOrEmpty() && obj.images!!.any { it.url_list.isNotEmpty() })
-        }
-        return target ?: firstValid ?: items[0]
-    }
+    private fun chooseItem(items: List<ItemObj>, contentId: String): ItemObj? =
+        items.firstOrNull { it.aweme_id == contentId }
 
     internal fun parseItemList(json: String, contentId: String): ContentInfo? {
         try {
@@ -142,15 +136,16 @@ internal object DouyinParser {
             val arr = gson.fromJson(json, Array<ItemObj?>::class.java)
                 ?.filterNotNull()?.toTypedArray()
             if (!arr.isNullOrEmpty()) {
-                // 优先目标 id，其次第一个带有效 url 的 item（与包裹分支共用 chooseItem）
+                // 只认目标 id（与包裹分支共用 chooseItem），无精确匹配不取别的作品
                 val chosen = chooseItem(arr.toList(), contentId)
-                Log.d(TAG, "Array item: chosen=${chosen.aweme_id} target=${chosen.aweme_id == contentId} total=${arr.size}")
-                chosen.toContentInfo()?.let { return it }
+                Log.d(TAG, "Array item: target=${chosen != null} total=${arr.size}")
+                chosen?.toContentInfo()?.let { return it }
             }
         } catch (_: Exception) {}
         try {
             val obj = gson.fromJson(json, ItemObj::class.java)
-            if (obj.aweme_id.isNotEmpty()) return obj.toContentInfo()
+            // 单对象也必须 id 精确匹配，否则是别的作品的数据
+            if (obj.aweme_id == contentId) return obj.toContentInfo()
         } catch (_: Exception) {}
         try {
             val root = gson.fromJson(json, com.google.gson.JsonObject::class.java)
@@ -162,18 +157,20 @@ internal object DouyinParser {
                     try { gson.fromJson(el, ItemObj::class.java) } catch (_: Exception) { null }
                 }
                 if (items.isEmpty()) continue
-                // 与裸数组分支同一套三级选择：推荐流混入多条时优先匹配请求的 contentId，
-                // 而不是盲取第 0 个（否则会解出错误的视频/图集）
+                // 与裸数组分支同一规则：只认精确匹配 contentId 的 item，
+                // 无匹配继续看下一个容器，最终报解析失败，不取别的作品
                 val chosen = chooseItem(items, contentId)
-                if (chosen.aweme_id.isNotEmpty()) {
-                    Log.d(TAG, "Wrapped item ($key): id=${chosen.aweme_id} target=${chosen.aweme_id == contentId} total=${items.size}")
+                if (chosen != null) {
+                    Log.d(TAG, "Wrapped item ($key): id=${chosen.aweme_id} total=${items.size}")
                     chosen.toContentInfo()?.let { return it }
-                    // 选中的 item 无有效 url（风控剥空）：继续走后面的兜底
+                    // 目标 item 无有效 url（风控剥空）：继续走后面的分支
                 }
             }
             val detail = root.getAsJsonObject("aweme_detail") ?: return parseJsonTree(json, contentId)
             val obj = gson.fromJson(detail, ItemObj::class.java)
-            return obj.toContentInfo()
+            // aweme_detail 也必须 id 精确匹配，不匹配落树解析（同样只认精确 id）
+            if (obj.aweme_id == contentId) return obj.toContentInfo()
+            return parseJsonTree(json, contentId)
         } catch (_: Exception) {}
         return parseJsonTree(json, contentId)
     }

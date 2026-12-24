@@ -23,6 +23,8 @@ internal fun ItemObj.toContentInfo(
     // Gson 显式 null 会绕过 DTO 的非空声明（见 DouyinModels 注释）：
     // 这里所有 String/List 都按可空消费，字段被风控剥空时降级不整单失败。
     val authorName = this.author?.nickname?.takeIf { it.isNotEmpty() } ?: "未知"
+    // sec_uid 同样可能被 Gson 塞 null / 风控剥空，按可空消费，拿不到留空
+    val authorSecUid = this.author?.sec_uid.orEmpty()
     val title = this.desc.orEmpty().ifEmpty { "未命名" }
     val awemeId = this.aweme_id.orEmpty()
 
@@ -71,7 +73,8 @@ internal fun ItemObj.toContentInfo(
             // download_addr 仅作兜底：play_addr 为空时才用，用前尽量去掉 watermark 参数。
             val liveCount = animatedUrls.count { it != null }
             if (liveCount > 0) Log.d(TAG, "ImageCollection: ${imageUrls.size} images, live=$liveCount (play_addr/无水印优先)")
-            return ContentInfo.ImageCollection(awemeId, title, authorName, imageUrls.first(), imageUrls, this.create_time, animatedUrls)
+            return ContentInfo.ImageCollection(awemeId, title, authorName, imageUrls.first(), imageUrls, this.create_time, animatedUrls,
+                authorSecUid = authorSecUid)
         }
     }
 
@@ -90,7 +93,8 @@ internal fun ItemObj.toContentInfo(
             shareCount = this.statistics?.share_count ?: 0,
             width = this.video?.width ?: 0,
             height = this.video?.height ?: 0,
-            candidateUrls = candidates
+            candidateUrls = candidates,
+            authorSecUid = authorSecUid
         )
     }
 

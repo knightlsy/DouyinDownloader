@@ -3,6 +3,7 @@ package com.knightlsy.douyin.data
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -58,19 +59,21 @@ class DownloadNotificationHelper(private val context: Context) {
         taskId: String, title: String, progress: Int, total: Int,
         speedText: String? = null,
     ) {
+        // 进度一律 clamp 到 0..100：上层比例算错也不能在通知栏报 105%
+        val percent = progress.coerceIn(0, 100)
         val now = System.currentTimeMillis()
         val last = lastUpdateTime[taskId] ?: 0
-        if (now - last < MIN_UPDATE_INTERVAL && progress < 100) return
+        if (now - last < MIN_UPDATE_INTERVAL && percent < 100) return
         lastUpdateTime[taskId] = now
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
             .setContentTitle(title)
             .setContentText(
-                if (speedText.isNullOrBlank()) "下载中 $progress%"
-                else "下载中 $progress% · $speedText"
+                if (speedText.isNullOrBlank()) "下载中 $percent%"
+                else "下载中 $percent% · $speedText"
             )
-            .setProgress(total, progress, false)
+            .setProgress(100, percent, false)
             .setOngoing(true)
             .setSilent(true)
             .setOnlyAlertOnce(true)
@@ -100,37 +103,68 @@ class DownloadNotificationHelper(private val context: Context) {
     fun showCompleted(
         taskId: String, title: String, count: Int,
         firstFile: String? = null, mimeType: String? = null,
+        allFiles: List<String> = emptyList(),
+        // 部分完成说明（如「成功 8 张，失败 2 张」）：非空时标题与文案
+        // 明示部分完成，不报「下载完成」误导用户以为全下好了
+        partialNote: String? = null,
     ) {
         lastUpdateTime.remove(taskId)
+        // 点通知本体直接打开文件（视频进播放器、图片进相册）：
+        // 经 DownloadActionReceiver 中转，无可用应用时回退本应用，
+        // 不会出现点了没反应。图集打开第一张，文案带数量。
+        // 拿不到文件 URI 时才回退点开 App。
+        val uri = firstFile?.let { fileUri(it) }
+        val openPending = if (uri != null && mimeType != null) {
+            openFilePendingIntent(taskId, uri, mimeType)
+        } else {
+            contentIntent
+        }
+        val partial = !partialNote.isNullOrBlank()
+        val contentText = when {
+            partial -> "$title · 已保存 $count 个文件，$partialNote，点按打开"
+            count > 1 -> "$title · $count 个文件，点按打开"
+            else -> "$title，点按打开"
+        }
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
-            .setContentTitle("下载完成")
-            .setContentText("$title ($count 个文件)")
+            .setContentTitle(if (partial) "部分完成" else "下载完成")
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setContentIntent(contentIntent)
+            .setContentIntent(openPending)
             .apply {
-                // 完成通知带打开/分享（审查 27）：下完发给朋友不用去相册翻。
-                val uri = firstFile?.let { fileUri(it) }
+                // 完成通知带打开/分享：下完发给朋友不用去相册翻。
+                // 图集分享带全部文件（SEND_MULTIPLE），单文件保持 SEND；
+                // allFiles 为空（旧调用点）回退只分享第一张。
                 if (uri != null && mimeType != null) {
-                    val open = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, mimeType)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    addAction(
-                        0, "打开",
-                        PendingIntent.getActivity(
-                            context, taskId.hashCode() + 1,
-                            Intent.createChooser(open, "打开"),
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                        )
-                    )
-                    val share = Intent(Intent.ACTION_SEND).apply {
-                        type = mimeType
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addAction(0, "打开", openPending)
+                    val shareUris = allFiles.mapNotNull { fileUri(it) }
+                        .ifEmpty { listOf(uri) }
+                    val share = if (shareUris.size > 1) {
+                        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                            type = mimeType
+                            putParcelableArrayListExtra(
+                                Intent.EXTRA_STREAM, ArrayList(shareUris)
+                            )
+                            // 多 Uri 的读权限靠 ClipData 逐个授权，
+                            // 只挂 FLAG 只会放行第一个。
+                            clipData = ClipData(
+                                "分享", arrayOf(mimeType),
+                                ClipData.Item(shareUris.first()),
+                            ).apply {
+                                shareUris.drop(1).forEach { addItem(ClipData.Item(it)) }
+                            }
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    } else {
+                        Intent(Intent.ACTION_SEND).apply {
+                            type = mimeType
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
                     }
                     addAction(
                         0, "分享",
@@ -148,20 +182,59 @@ class DownloadNotificationHelper(private val context: Context) {
         }
     }
 
-    fun showError(taskId: String, error: String) {
+    /** 打开已下载文件：广播中转到接收器再 ACTION_VIEW，失败可回退。 */
+    private fun openFilePendingIntent(
+        taskId: String, uri: Uri, mimeType: String,
+    ): PendingIntent {
+        val intent = Intent(context, DownloadActionReceiver::class.java).apply {
+            action = DownloadActionReceiver.ACTION_OPEN_FILE
+            putExtra(DownloadActionReceiver.EXTRA_FILE_URI, uri.toString())
+            putExtra(DownloadActionReceiver.EXTRA_MIME_TYPE, mimeType)
+        }
+        return PendingIntent.getBroadcast(
+            context, taskId.hashCode() + 1, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    fun showError(taskId: String, error: String, title: String? = null) {
         lastUpdateTime.remove(taskId)
+        // 失败文案与任务卡同一套人话分类（humanizeError），
+        // 不再把 HTTP 码/英文异常原文直接甩到通知栏；长文案用
+        // BigText 展开看全。带「重试」Action，经接收器回 ViewModel，
+        // 进程被杀时接收器回退打开 App。标题带作品名，多条失败
+        // 通知并存时能分清是哪条。
+        val message = humanizeError(error)
+        val workTitle = title?.takeIf { it.isNotBlank() }
+        val contentText = if (workTitle != null) "$workTitle\n$message" else message
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
-            .setContentTitle("下载失败")
-            .setContentText(error)
+            .setContentTitle(
+                if (workTitle != null) "下载失败 · $workTitle" else "下载失败"
+            )
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
+            .addAction(0, "重试", retryPendingIntent(taskId))
             .build()
         mainHandler.post {
             notificationManager.notify(taskId.hashCode(), notification)
         }
+    }
+
+    /** 重试 Action 的 PendingIntent：显式广播到本应用接收器，taskId 随 extra 走。 */
+    private fun retryPendingIntent(taskId: String): PendingIntent {
+        val intent = Intent(context, DownloadActionReceiver::class.java).apply {
+            action = DownloadActionReceiver.ACTION_RETRY
+            putExtra(DownloadActionReceiver.EXTRA_TASK_ID, taskId)
+        }
+        return PendingIntent.getBroadcast(
+            context, taskId.hashCode() + 3, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     /** downloadedFiles 里的 content:// 或旧式文件路径 → 可分享 Uri。 */
@@ -178,5 +251,32 @@ class DownloadNotificationHelper(private val context: Context) {
     fun cancel(taskId: String) {
         lastUpdateTime.remove(taskId)
         mainHandler.post { notificationManager.cancel(taskId.hashCode()) }
+    }
+}
+
+/**
+ * 把常见错误码翻译成一句处置建议。任务卡与失败通知共用这一份，
+ * 避免两处文案漂移（原在 TaskCard 私有，现提为 data 包 internal）。
+ *
+ * 不编造原因 —— 只在能确定的情形下给建议，其余情况让原文说话。
+ */
+internal fun humanizeError(raw: String?): String {
+    if (raw.isNullOrBlank()) return "下载失败"
+    // 已是中文处置文案（仅 WiFi/权限/空间等上游写好的人话）直接透传，
+    // 不再被吞成「下载失败，可重试一次」——处置办法就在原文里。
+    if (raw.any { it in '\u4e00'..'\u9fff' }) return raw
+    val m = raw.lowercase()
+    return when {
+        // 403/404 也可能是限流/地址过期，文案留余地；图集也走这里，说「作品」
+        "403" in raw -> "下载地址可能已失效（HTTP 403），可重试一次；仍失败可能是作品已删除、设为私密或访问受限"
+        "404" in raw -> "内容可能不存在（HTTP 404），也可能是地址已失效，可重试一次"
+        "timeout" in m || "timed out" in m -> "请求超时，检查网络后重试"
+        "space" in m || "enospc" in m -> "存储空间不足，清理后重试"
+        "permission" in m || "eacces" in m ->
+            "没有存储权限，文件无法保存到相册。请在系统设置里允许「存储」权限后重试"
+        "unable to resolve host" in m || "unknownhost" in m || "network" in m ||
+            "connect" in m || "socket" in m ->
+            "网络连接失败，检查 WiFi 或流量后重试"
+        else -> "下载失败，可重试一次"
     }
 }

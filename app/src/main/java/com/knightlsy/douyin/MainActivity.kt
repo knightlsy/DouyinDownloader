@@ -1,11 +1,13 @@
 package com.knightlsy.douyin
 
-import com.knightlsy.douyin.ui.components.AppToast
 import com.knightlsy.douyin.ui.components.AppToastHost
+import com.knightlsy.douyin.ui.components.BgConfirmSheet
 
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -24,17 +26,20 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knightlsy.douyin.data.ThemeMode
 import com.knightlsy.douyin.navigation.AppNavigation
+import com.knightlsy.douyin.ui.theme.BackgroundDark
+import com.knightlsy.douyin.ui.theme.BackgroundLight
 import com.knightlsy.douyin.ui.theme.DouyinDownloaderTheme
 import com.knightlsy.douyin.ui.theme.LocalThemeReveal
 import com.knightlsy.douyin.ui.theme.ThemeRevealState
@@ -54,13 +59,10 @@ class MainActivity : ComponentActivity() {
     private val mainViewModel: MainViewModel by viewModels()
 
     /**
-     * 壁纸刷新信号。
-     *
-     * 用户可能在别处换了壁纸再切回来，此时 Compose 没有任何状态变化、不会重组，
-     * Theme 里的壁纸缓存就一直是旧的。每次 onResume 递增这个值，
-     * Theme 收到新 key 后重新比对壁纸 ID，变了才真正重算。
+     * 通知权限的应用内说明 sheet 是否显示。第一次下载时先弹说明、
+     * 用户点确认才拉系统权限框，不再 toast 与系统框同弹。
      */
-    private val wallpaperTick = mutableIntStateOf(0)
+    private val showNotificationRationale = mutableStateOf(false)
 
     // 权限 launcher 必须在 STARTED 之前注册，所以放字段初始化；
     // 第一次下载时（已 RESUMED）再 registerForActivityResult 会抛异常。
@@ -76,8 +78,6 @@ class MainActivity : ComponentActivity() {
         // 每次回到前台都看一眼剪贴板。autoPasteFromClipboard 内部只在
         // 输入框为空时才填，不会覆盖用户正在编辑的内容。
         mainViewModel.autoPasteFromClipboard()
-        // 壁纸可能变了，让 Theme 重算一次（内部比对 ID，没变就直接命中缓存）
-        wallpaperTick.intValue++
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -121,6 +121,22 @@ class MainActivity : ComponentActivity() {
         // 只在冷启动处理分享：重建（savedInstanceState != null）时 intent 还是
         // 旧的那条，重复处理会把用户正在看的解析结果冲掉再解析一遍。
         if (savedInstanceState == null) handleShareIntent(intent)
+        // 冷启动首帧 window 背景按主题偏好设：res 的 windowBackground
+        // 只按系统明暗选，用户强制浅/深与系统相反时首帧会先闪系统档
+        // 底色。颜色取 Theme 的 paper 同源值（BackgroundLight/Dark），
+        // Compose 首帧后 Theme 的 SideEffect 会接管跟随。
+        val systemDark = (resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val darkFirstFrame = when (mainViewModel.themeMode.value) {
+            ThemeMode.SYSTEM -> systemDark
+            ThemeMode.LIGHT -> false
+            ThemeMode.DARK -> true
+        }
+        window.setBackgroundDrawable(
+            ColorDrawable(
+                (if (darkFirstFrame) BackgroundDark else BackgroundLight).toArgb(),
+            ),
+        )
         setContent {
             val mainViewModel: MainViewModel = viewModel()
             val themeMode by mainViewModel.themeMode.collectAsState()
@@ -134,13 +150,6 @@ class MainActivity : ComponentActivity() {
             }
             val context = this@MainActivity
 
-            // 背景只有一个来源：用户手动选的图。有图就画，没有就是纯纸色底。
-            val hasCustomBackdrop by mainViewModel.hasCustomBackdrop.collectAsState()
-            val accentFromWallpaper by mainViewModel.accentFromWallpaper.collectAsState()
-            // 选/清除自定义背景图时由 ViewModel 递增；与 onResume 的 tick 相加，
-            // 两者任一变化都会让 Theme 里的 remember 重算。
-            val vmWallpaperTick by mainViewModel.wallpaperTick.collectAsState()
-
             // 主题切换的圆形揭示协调器。浅色↔深色时不再整屏「啪」地换色，
             // 而是从触发它的那个按钮位置扩散一个圆，把旧画面擦掉。
             val revealScope = rememberCoroutineScope()
@@ -150,12 +159,7 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(LocalThemeReveal provides themeReveal) {
                 Box(Modifier.fillMaxSize()) {
-                    DouyinDownloaderTheme(
-                        darkTheme = isDarkMode,
-                        wallpaperMood = hasCustomBackdrop,
-                        accentFromWallpaper = accentFromWallpaper,
-                        wallpaperRefreshKey = wallpaperTick.intValue + vmWallpaperTick,
-                    ) {
+                    DouyinDownloaderTheme(darkTheme = isDarkMode) {
                         // color 必须透明：Theme 在 content() 之前已经画好了纸色底 + 壁纸层，
                         // Surface 再铺一层不透明 background 就会把壁纸整个盖掉。
                         // 这是「背景功能无效」的第二层遮挡（第一层是各 Screen 的 background(c.paper)）。
@@ -173,6 +177,31 @@ class MainActivity : ComponentActivity() {
                         // 顶部胶囊 toast 宿主（样机 .toast）：Theme 内读
                         // LocalBgColors，压在页面与更新页之上、不挡触摸。
                         AppToastHost()
+
+                        // 通知权限说明（第一次下载时）：先说清用途，
+                        // 点「开启通知」才拉系统框；点暂不/划掉都算问过，
+                        // 不再反复弹（拒绝后保持静默，下载不受影响）。
+                        if (showNotificationRationale.value) {
+                            BgConfirmSheet(
+                                title = "开启通知提醒",
+                                message = "下载进度和完成提醒会通过通知告诉你，" +
+                                    "切到后台也能看到。不开启也能正常下载，" +
+                                    "只是没有通知栏提醒。",
+                                confirmText = "开启通知",
+                                cancelText = "暂不开启",
+                                onConfirm = {
+                                    showNotificationRationale.value = false
+                                    markNotificationAsked()
+                                    notificationPermissionLauncher.launch(
+                                        Manifest.permission.POST_NOTIFICATIONS
+                                    )
+                                },
+                                onDismiss = {
+                                    showNotificationRationale.value = false
+                                    markNotificationAsked()
+                                },
+                            )
+                        }
                     }
 
                     // 旧主题快照覆盖层：圆内挖空，让下面的新主题透出来。
@@ -212,8 +241,10 @@ class MainActivity : ComponentActivity() {
     /**
      * 第一次下载时申请通知权限（只申请一次）。
      *
-     * 用途先说清再弹系统框：下载进度和完成提醒走通知。拒绝后不再反复弹，
-     * 下载本身不受影响（任务卡仍有进度），只是没有通知栏提醒。
+     * 先弹应用内说明 sheet，用户点确认才拉系统权限框（此前 toast 与
+     * 系统框同弹，说明一闪就被系统框盖住）。说明里点暂不、划掉或在
+     * 系统框拒绝，都记为已问过、不再反复弹；下载本身不受影响
+     * （任务卡仍有进度），只是没有通知栏提醒。
      */
     fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -223,9 +254,12 @@ class MainActivity : ComponentActivity() {
         ) return
         val settings = com.knightlsy.douyin.data.DownloadSettings(this)
         if (settings.notificationAsked()) return
-        settings.setNotificationAsked()
-        AppToast.show("下载进度和完成提醒需要通知权限")
-        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        showNotificationRationale.value = true
+    }
+
+    /** 记为已问过通知权限（说明确认/暂不都算），之后不再弹。 */
+    private fun markNotificationAsked() {
+        com.knightlsy.douyin.data.DownloadSettings(this).setNotificationAsked()
     }
 
     /**

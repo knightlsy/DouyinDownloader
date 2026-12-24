@@ -19,7 +19,11 @@ data class PendingTaskEntity(
     /** ContentType.name（VIDEO / IMAGE_COLLECTION）。 */
     val contentType: String,
     val originalUrl: String,
-    /** `PENDING:<runToken>`：建任务即落盘（排队中被杀也能恢复提示），token 区分重试轮次。 */
+    /**
+     * `PENDING:<runToken>`：建任务即落盘（排队中被杀也能恢复提示），
+     * token 区分重试轮次。暂停时改写为 `PAUSED:<runToken>` 并保留，
+     * 进程被杀后重启按已暂停提示恢复；继续/取消/删除时清除。
+     */
     val statusName: String,
     val createdAt: Long,
 )

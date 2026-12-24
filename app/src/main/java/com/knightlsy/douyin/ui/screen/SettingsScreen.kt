@@ -5,6 +5,7 @@ import com.knightlsy.douyin.ui.components.BgSheetButton
 import com.knightlsy.douyin.ui.components.BgConfirmSheet
 import com.knightlsy.douyin.ui.components.BgBottomSheet
 
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
@@ -24,6 +25,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -47,6 +49,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -54,10 +58,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,20 +84,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.knightlsy.douyin.BuildConfig
 import com.knightlsy.douyin.data.BackupTransfer
-import com.knightlsy.douyin.data.DailyUpdateGate
 import com.knightlsy.douyin.data.DownloadSettings
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.MobilePolicy
 import com.knightlsy.douyin.data.NamingTemplate
 import com.knightlsy.douyin.data.SaveQuality
 import com.knightlsy.douyin.data.ThemeMode
-import com.knightlsy.douyin.data.UpdateChecker
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.BgSegmented
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.pressable
+import com.knightlsy.douyin.ui.theme.AuroraConfig
+import com.knightlsy.douyin.ui.theme.AuroraStore
 import com.knightlsy.douyin.ui.theme.BgMotion
 import com.knightlsy.douyin.ui.theme.BgSpace
 import com.knightlsy.douyin.ui.theme.LocalThemeReveal
@@ -119,7 +124,7 @@ import kotlinx.coroutines.withContext
  * - 下载组「保存画质」= 应用内下载档位，与首页同值：
  *   DownloadSettings.saveQuality()，键 download_settings/save_quality，
  *   值 auto / max / 1080 / 720 / 480，默认 max。
- * - 模块组「指定画质」= 抖音内播放+下载：远程偏好
+ * - 模块组「抖音内画质」= 抖音内播放+下载：远程偏好
  *   content_filter / [FilterPreferences.KEY_VIDEO_QUALITY]，
  *   值 auto / max / 1080 / 720 / 540。
  */
@@ -130,16 +135,7 @@ fun SettingsScreen(
     themeMode: ThemeMode,
     onCycleTheme: () -> Unit,
     onNavigateToLogs: () -> Unit,
-    onNavigateToAbout: () -> Unit,
     onNavigateToSpark: () -> Unit = {},
-    wallpaperMood: Boolean = false,
-    onWallpaperMoodChange: (Boolean) -> Unit = {},
-    accentFromWallpaper: Boolean = false,
-    wallpaperDiag: String = "",
-    hasCustomBackdrop: Boolean = false,
-    onPickBackdrop: (Uri) -> Unit = {},
-    onClearBackdrop: () -> Unit = {},
-    onAccentFromWallpaperChange: (Boolean) -> Unit = {},
     onSelectTheme: (ThemeMode) -> Unit = { target ->
         var cursor = themeMode
         while (cursor != target) {
@@ -186,17 +182,12 @@ fun SettingsScreen(
     var videoQuality by remember { mutableStateOf(FilterPreferences.DEFAULT_VIDEO_QUALITY) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
     var sparkEnabled by remember { mutableStateOf(false) }
-    var clearBackdropDialogOpen by remember { mutableStateOf(false) }
     var cacheDialogOpen by remember { mutableStateOf(false) }
     var cacheSizeBytes by remember { mutableStateOf<Long?>(null) }
 
     var downloadMoreOpen by remember { mutableStateOf(false) }
     var playbackOpen by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
-
-    var checkingUpdate by remember { mutableStateOf(false) }
-    var updateStatus by remember { mutableStateOf<String?>(null) }
-    var updateAvailable by remember { mutableStateOf(false) }
 
     fun refreshCacheSize() {
         scope.launch(Dispatchers.IO) {
@@ -296,6 +287,11 @@ fun SettingsScreen(
         lifecycleOwner?.lifecycle?.addObserver(observer)
         onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
+    // 通知状态回前台刷新（去系统设置改完回来即更新）
+    val notificationsEnabled = remember(resumeTick) {
+        context.getSystemService(NotificationManager::class.java)
+            ?.areNotificationsEnabled() == true
+    }
 
     /* 远程偏好写入统一 commit + 失败回滚 + Toast。 */
     fun commitRemotePref(
@@ -372,8 +368,11 @@ fun SettingsScreen(
         saveQuality = downloadSettings.saveQuality()
     }
 
-    var pendingExportKind by remember { mutableStateOf("history") }
-    var pendingImportKind by remember { mutableStateOf("history") }
+    // 文件选择器期间转屏/进程重建不能丢 kind，否则设置导出会写成历史内容
+    var pendingExportKind by rememberSaveable { mutableStateOf("history") }
+    var pendingImportKind by rememberSaveable { mutableStateOf("history") }
+    // 导入设置先确认再覆盖：选完文件先存 uri，确认 sheet 点了才真正导入
+    var pendingImportSettingsUri by remember { mutableStateOf<Uri?>(null) }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -399,15 +398,24 @@ fun SettingsScreen(
             }
         }
     }
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val kind = pendingImportKind
+
+    fun doImport(uri: Uri, kind: String) {
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
+                // 限读 32MB：误选大文件不能整包读进内存把应用撑爆。
+                // 历史上限 5000 条，正常导出远小于此。
                 val json = context.contentResolver.openInputStream(uri)?.use { input ->
-                    input.readBytes().toString(Charsets.UTF_8)
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > 32 * 1024 * 1024) error("文件过大，不是导出文件")
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray().toString(Charsets.UTF_8)
                 } ?: error("打不开所选文件")
                 if (kind == "history") {
                     BackupTransfer.importHistory(context, json)
@@ -426,8 +434,12 @@ fun SettingsScreen(
                         val base = if (kind == "history") {
                             "已导入 ${r.imported} 条历史" +
                                 if (r.skipped > 0) "，跳过 ${r.skipped} 条无效记录" else ""
+                        } else if (r.imported == 0) {
+                            "没有可导入的设置" +
+                                if (r.skipped > 0) "，跳过 ${r.skipped} 项无效内容" else ""
                         } else {
                             "设置已导入" +
+                                (if (r.skipped > 0) "，跳过 ${r.skipped} 项无效内容" else "") +
                                 if (r.remoteApplied) "" else "（模块未连接，抖音内设置未应用）"
                         }
                         AppToast.show(base, long = true)
@@ -437,6 +449,17 @@ fun SettingsScreen(
                     },
                 )
             }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (pendingImportKind == "settings") {
+            pendingImportSettingsUri = uri
+        } else {
+            doImport(uri, pendingImportKind)
         }
     }
 
@@ -458,7 +481,7 @@ fun SettingsScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = BgSpace.gutter)
-            .padding(top = 10.dp, bottom = 40.dp)
+            .padding(top = 10.dp, bottom = 112.dp)
     ) {
         // ── 大标题 + 副标题（样机 scr-settings）──
         Text(
@@ -496,9 +519,9 @@ fun SettingsScreen(
             RowDivider()
             // 无后端开关：下载始终落相册目录，这里只如实显示状态，不做假开关
             NavRow(
-                title = "保存到相册",
+                title = "相册名",
                 value = albumName,
-                description = "始终保存",
+                description = "始终保存到相册",
                 onClick = {
                     albumDraft = albumName
                     albumDialogOpen = true
@@ -517,7 +540,7 @@ fun SettingsScreen(
             RowDivider()
             ExpandHeaderRow(
                 title = "更多下载设置",
-                description = "并发、网络、命名、相册名",
+                description = "并发、网络、命名",
                 expanded = downloadMoreOpen,
                 onToggle = { downloadMoreOpen = !downloadMoreOpen },
             )
@@ -542,7 +565,9 @@ fun SettingsScreen(
                 StaggerItem(1, downloadMoreOpen) {
                     SegmentedRow(
                         title = "移动网络下载",
-                        options = listOf("允许", "询问", "仅 WiFi"),
+                        // WARN 档行为是 toast 提醒后照常下载（不拦截确认），
+                        // 叫「提醒」才名实相符，原「询问」会误导以为要等确认。
+                        options = listOf("允许", "提醒", "仅 WiFi"),
                         selectedIndex = when (mobilePolicy) {
                             MobilePolicy.ALLOW -> 0
                             MobilePolicy.WARN -> 1
@@ -572,16 +597,6 @@ fun SettingsScreen(
                         onClick = { namingDialogOpen = true },
                     )
                 }
-                StaggerItem(3, downloadMoreOpen) {
-                    NavRow(
-                        title = "相册名",
-                        value = albumName,
-                        onClick = {
-                            albumDraft = albumName
-                            albumDialogOpen = true
-                        },
-                    )
-                }
             }
         }
 
@@ -594,81 +609,7 @@ fun SettingsScreen(
                 ThemeSegmented(selected = themeMode, onSelect = onSelectTheme)
             }
             RowDivider()
-            val picker = rememberLauncherForActivityResult(
-                ActivityResultContracts.PickVisualMedia()
-            ) { uri -> if (uri != null) onPickBackdrop(uri) }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .pressable(onClick = {
-                        picker.launch(
-                            androidx.activity.result.PickVisualMediaRequest(
-                                ActivityResultContracts.PickVisualMedia.ImageOnly
-                            )
-                        )
-                    })
-                    .padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    RowTitle("自定义背景")
-                    Spacer(Modifier.height(3.dp))
-                    RowSub(if (hasCustomBackdrop) "已设置" else "从相册选择")
-                }
-                if (hasCustomBackdrop) {
-                    Box(
-                        Modifier
-                            .heightIn(min = 44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .pressable(onClick = { clearBackdropDialogOpen = true })
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "清除",
-                            fontSize = 12.5.sp,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-                Text(
-                    "选择",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.width(2.dp))
-                Chevron()
-            }
-            // 诊断行：成功不显示，失败只给人话（原始异常不进 UI）；
-            // 容器常驻，出现/消失走 animateContentSize 不跳变。
-            Box(Modifier.animateContentSize()) {
-                wallpaperDiagDisplay(wallpaperDiag)?.let { diagText ->
-                    Text(
-                        diagText,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(bottom = 10.dp),
-                    )
-                }
-            }
-            RowDivider()
-            SwitchRow(
-                title = "壁纸氛围",
-                description = null,
-                checked = wallpaperMood,
-                onChange = onWallpaperMoodChange,
-            )
-            RowDivider()
-            SwitchRow(
-                title = "强调色跟随背景",
-                description = null,
-                checked = accentFromWallpaper,
-                onChange = onAccentFromWallpaperChange,
-            )
+            AuroraSettingsRows(themeMode)
         }
 
         // ── 模块 ──
@@ -694,6 +635,13 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            Text(
+                "多数开关即时生效；精简组件、入口增减需重启抖音",
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+            )
             ExpandGroup(visible = !bridgeConnected || !moduleEnabled) {
                 Text(
                     if (!bridgeConnected) {
@@ -733,7 +681,7 @@ fun SettingsScreen(
                         RowDivider()
                         NavRow(
                             title = "续火花",
-                            value = if (sparkEnabled) "已开启" else "未开启",
+                            value = "",
                             description = null,
                             onClick = onNavigateToSpark,
                         )
@@ -763,34 +711,45 @@ fun SettingsScreen(
                         )
                         ExpandGroup(visible = playbackOpen) {
                             StaggerItem(0, playbackOpen) {
-                                SegmentedRow(
-                                    title = "模式",
-                                    options = listOf("关", "精简组件", "沉浸式"),
-                                    selectedIndex = when {
-                                        immersiveEnabled -> 2
-                                        hideFluxComponents -> 1
-                                        else -> 0
-                                    },
-                                    enabled = moduleEditable,
-                                    onSelect = { index ->
-                                        val prevImmersive = immersiveEnabled
-                                        val prevHide = hideFluxComponents
-                                        immersiveEnabled = index == 2
-                                        hideFluxComponents = index == 1
-                                        writeModulePrefs(
-                                            listOf(
-                                                FilterPreferences.KEY_IMMERSIVE_ENABLED to
-                                                    immersiveEnabled,
-                                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS to
-                                                    hideFluxComponents,
-                                            ),
-                                            onRollback = {
-                                                immersiveEnabled = prevImmersive
-                                                hideFluxComponents = prevHide
-                                            },
+                                Column {
+                                    SegmentedRow(
+                                        title = "模式",
+                                        options = listOf("关", "精简组件", "沉浸式"),
+                                        selectedIndex = when {
+                                            immersiveEnabled -> 2
+                                            hideFluxComponents -> 1
+                                            else -> 0
+                                        },
+                                        enabled = moduleEditable,
+                                        onSelect = { index ->
+                                            val prevImmersive = immersiveEnabled
+                                            val prevHide = hideFluxComponents
+                                            immersiveEnabled = index == 2
+                                            hideFluxComponents = index == 1
+                                            writeModulePrefs(
+                                                listOf(
+                                                    FilterPreferences.KEY_IMMERSIVE_ENABLED to
+                                                        immersiveEnabled,
+                                                    FilterPreferences.KEY_HIDE_FLUX_COMPONENTS to
+                                                        hideFluxComponents,
+                                                ),
+                                                onRollback = {
+                                                    immersiveEnabled = prevImmersive
+                                                    hideFluxComponents = prevHide
+                                                },
+                                            )
+                                        },
+                                    )
+                                    if (hideFluxComponents) {
+                                        Text(
+                                            "隐藏点赞、标题、音乐封面 · 需重启抖音",
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(bottom = 12.dp),
                                         )
-                                    },
-                                )
+                                    }
+                                    }
                             }
                             StaggerItem(1, playbackOpen) {
                                 SwitchRow(
@@ -806,33 +765,6 @@ fun SettingsScreen(
                                             FilterPreferences.KEY_SHOW_DANMAKU,
                                             enabled,
                                             onRollback = { showDanmaku = previous },
-                                        )
-                                    },
-                                )
-                            }
-                            StaggerItem(2, playbackOpen) {
-                                SwitchRow(
-                                    title = "精简组件",
-                                    description = "隐藏点赞、标题、音乐封面 · 需重启抖音",
-                                    nested = true,
-                                    checked = hideFluxComponents,
-                                    enabled = moduleEditable,
-                                    onChange = { enabled ->
-                                        val prevImmersive = immersiveEnabled
-                                        val prevHide = hideFluxComponents
-                                        hideFluxComponents = enabled
-                                        if (enabled) immersiveEnabled = false
-                                        writeModulePrefs(
-                                            listOf(
-                                                FilterPreferences.KEY_IMMERSIVE_ENABLED to
-                                                    immersiveEnabled,
-                                                FilterPreferences.KEY_HIDE_FLUX_COMPONENTS to
-                                                    hideFluxComponents,
-                                            ),
-                                            onRollback = {
-                                                immersiveEnabled = prevImmersive
-                                                hideFluxComponents = prevHide
-                                            },
                                         )
                                     },
                                 )
@@ -1097,11 +1029,15 @@ fun SettingsScreen(
                                                     enabled = moduleEditable &&
                                                         keywordDraft.isNotBlank(),
                                                     onClick = {
-                                                        val word = keywordDraft.trim()
-                                                            .trim(',')
-                                                        if (word.isEmpty()) return@pressable
+                                                        // 一次粘贴多个词按分隔符拆开，
+                                                        // 不能存成一行「a,b」删一个全没
+                                                        val words = keywordDraft
+                                                            .split(",")
+                                                            .map { it.trim() }
+                                                            .filter { it.isNotEmpty() }
+                                                        if (words.isEmpty()) return@pressable
                                                         val previousText = videoKeywordText
-                                                        val next = (keywords + word)
+                                                        val next = (keywords + words)
                                                             .distinct()
                                                             .joinToString(",")
                                                         videoKeywordText = next
@@ -1135,7 +1071,7 @@ fun SettingsScreen(
                     Column {
                         RowDivider()
                         NavRow(
-                            title = "指定画质",
+                            title = "抖音内画质",
                             value = qualityLabel(videoQuality),
                             description = "播放 + 抖音内下载",
                             enabled = moduleEditable,
@@ -1255,82 +1191,32 @@ fun SettingsScreen(
             RowDivider()
             NavRow(
                 title = "权限管理",
-                value = "",
-                description = "相册、通知",
+                value = if (notificationsEnabled) "通知已开" else "通知未开",
+                description = "通知",
                 onClick = {
                     runCatching {
                         context.startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:${context.packageName}"),
-                            )
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
                         )
                     }.onFailure {
                         AppToast.show("打不开系统设置")
                     }
                 },
             )
-            RowDivider()
-            NavRow(
-                title = "检查更新",
-                value = when {
-                    checkingUpdate -> "检查中…"
-                    updateAvailable -> "有新版本"
-                    else -> "v${BuildConfig.VERSION_NAME}"
-                },
-                description = updateStatus,
-                onClick = {
-                    if (updateAvailable) {
-                        onNavigateToAbout()
-                    } else if (!checkingUpdate) {
-                        checkingUpdate = true
-                        updateStatus = null
-                        scope.launch {
-                            val result = runCatching {
-                                UpdateChecker(context)
-                                    .checkForUpdate(BuildConfig.VERSION_NAME)
-                            }.getOrNull()
-                            checkingUpdate = false
-                            when {
-                                result == null || result.checkFailed -> {
-                                    updateAvailable = false
-                                    updateStatus = "检查失败，点按重试"
-                                }
-                                result.hasUpdate -> {
-                                    // 有更新即全屏强制提示，不可跳过
-                                    updateAvailable = true
-                                    updateStatus = "v${result.version}"
-                                    DailyUpdateGate.publish(result.copy(manual = true))
-                                }
-                                else -> {
-                                    updateAvailable = false
-                                    updateStatus = "已是最新版本"
-                                }
-                            }
-                        }
-                    }
-                },
-            )
-            RowDivider()
-            NavRow(
-                title = "关于抖音下载器",
-                value = "v${BuildConfig.VERSION_NAME}",
-                onClick = onNavigateToAbout,
-            )
         }
 
         // ── 弹窗 ──
-        if (clearBackdropDialogOpen) {
+        pendingImportSettingsUri?.let { uri ->
             BgConfirmSheet(
-                title = "清除自定义背景",
-                message = "清除后恢复默认背景。",
-                confirmText = "清除",
-                danger = true,
+                title = "导入设置",
+                message = "将覆盖当前下载、外观与模块设置，建议先导出当前设置。",
+                confirmText = "导入",
                 onConfirm = {
-                    clearBackdropDialogOpen = false
-                    onClearBackdrop()
+                    pendingImportSettingsUri = null
+                    doImport(uri, "settings")
                 },
-                onDismiss = { clearBackdropDialogOpen = false },
+                onDismiss = { pendingImportSettingsUri = null },
             )
         }
 
@@ -1345,8 +1231,7 @@ fun SettingsScreen(
                     cacheDialogOpen = false
                     scope.launch(Dispatchers.IO) {
                         val ok = try {
-                            cacheDirs(context).forEach { clearDirContents(it) }
-                            true
+                            cacheDirs(context).all { clearDirContents(it) }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Throwable) {
@@ -1415,6 +1300,16 @@ fun SettingsScreen(
                         )
                         .padding(12.dp),
                 )
+                // 实时路径预览：按保存时同一套 sanitizeAlbum 清洗后展示，
+                // 输入带 / 等非法字符或清空时看到的就是实际落盘目录。
+                Spacer(Modifier.height(8.dp))
+                val previewAlbum = DownloadSettings.sanitizeAlbum(albumDraft)
+                Text(
+                    text = "Movies/$previewAlbum · Pictures/$previewAlbum",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
                 Spacer(Modifier.height(14.dp))
                 Row(Modifier.fillMaxWidth()) {
                     BgSheetButton(
@@ -1471,7 +1366,7 @@ fun SettingsScreen(
 
         if (qualityDialogOpen) {
             BgBottomSheet(
-                title = "指定画质",
+                title = "抖音内画质",
                 onDismiss = { qualityDialogOpen = false },
             ) {
                 Text(
@@ -1909,7 +1804,9 @@ private fun ThemeSegmented(
         selectedIndex = modes.indexOf(selected).coerceAtLeast(0),
         onSelect = { index ->
             val mode = modes[index]
-            if (reveal != null && segBounds.width > 0f) {
+            if (mode == selected) {
+                // 已是当前主题，不重播切换动画
+            } else if (reveal != null && segBounds.width > 0f) {
                 val segWidth = segBounds.width / modes.size
                 val origin = Offset(
                     x = segBounds.left + segWidth * (index + 0.5f),
@@ -1941,25 +1838,6 @@ private fun humanHealthLine(line: String): String {
     }
 }
 
-/**
- * 壁纸诊断显示文案：成功/中性状态不显示（null），失败只给人话一句，
- * 不把诊断字符串里的原始异常（类名/消息）带进 UI。
- */
-private fun wallpaperDiagDisplay(diag: String): String? {
-    val text = diag.trim()
-    if (text.isEmpty()) return null
-    return when {
-        text.startsWith("已设置") || text.startsWith("已清除") ||
-            text.startsWith("自定义背景") || text == "未选择背景图" -> null
-        text.contains("保存失败") -> "背景图保存失败，请换一张图片重试"
-        text.contains("已丢失") -> "背景图文件已丢失，请重新选择"
-        text.contains("无法解码") || text.contains("解码失败") ->
-            "图片无法解码，请换一张图片"
-        text.contains("失败") -> "背景图读取失败，请重新选择"
-        else -> "背景图状态异常，请重新选择"
-    }
-}
-
 private fun cacheDirs(context: android.content.Context): List<File> =
     listOfNotNull(context.cacheDir, context.externalCacheDir)
 
@@ -1982,14 +1860,23 @@ private fun dirSize(file: File): Long {
     return file.listFiles()?.sumOf { dirSize(it) } ?: 0L
 }
 
-private fun clearDirContents(dir: File) {
+private fun containsResume(file: File): Boolean =
+    isResumeDir(file) || isResumeFile(file) ||
+        (file.isDirectory && file.listFiles()?.any { containsResume(it) } == true)
+
+/** 返回是否全清掉（断点目录/文件不算失败）；删不掉要如实报，不能假装成功。 */
+private fun clearDirContents(dir: File): Boolean {
+    var ok = true
     dir.listFiles()?.forEach { child ->
         if (isResumeDir(child) || isResumeFile(child)) return@forEach
-        if (child.isDirectory) clearDirContents(child)
+        if (child.isDirectory && !clearDirContents(child)) ok = false
         // 目录里还留着断点子目录时 delete 会失败，留着即可，
-        // 不能为了删空目录把断点一起带走
-        child.delete()
+        // 不能为了删空目录把断点一起带走；这种情况不算清除失败
+        if (!child.delete() && child.exists() && !containsResume(child)) {
+            ok = false
+        }
     }
+    return ok
 }
 
 private fun formatBytes(bytes: Long): String = when {
@@ -1997,4 +1884,256 @@ private fun formatBytes(bytes: Long): String = when {
     bytes < 1024L * 1024 -> "%.1f KB".format(bytes / 1024.0)
     bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024))
     else -> "%.2f GB".format(bytes / (1024.0 * 1024 * 1024))
+}
+
+/** 背景光晕：调色（深浅分别、1–4 色）+ 调速。改动即时预览。 */
+@Composable
+private fun AuroraSettingsRows(themeMode: ThemeMode) {
+    val config by AuroraStore.config.collectAsState()
+    val dark = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+    val colors = if (dark) config.darkColors else config.lightColors
+    var editing by remember(dark) { mutableStateOf(-1) }
+    var resetConfirmOpen by remember { mutableStateOf(false) }
+
+    fun setColors(next: List<Color>) {
+        AuroraStore.update {
+            if (dark) it.copy(darkColors = next) else it.copy(lightColors = next)
+        }
+    }
+
+    Column(Modifier.padding(vertical = 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                RowTitle("背景光晕")
+                Spacer(Modifier.height(3.dp))
+                RowSub(if (dark) "深色配色" else "浅色配色")
+            }
+            Box(
+                Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .pressable(onClick = { resetConfirmOpen = true })
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "恢复默认",
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            colors.forEachIndexed { index, color ->
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(color)
+                        .border(
+                            width = if (editing == index) 2.dp else 1.dp,
+                            color = if (editing == index) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                            shape = CircleShape,
+                        )
+                        .pressable(onClick = {
+                            editing = if (editing == index) -1 else index
+                        }),
+                )
+                Spacer(Modifier.width(10.dp))
+            }
+            if (colors.size < 4) {
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant,
+                            CircleShape,
+                        )
+                        .pressable(onClick = {
+                            setColors(colors + colors.last())
+                            editing = colors.size
+                        }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("+", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        ExpandGroup(visible = editing in colors.indices) {
+            if (editing in colors.indices) {
+                AuroraPalette(
+                    slot = editing * 2 + if (dark) 1 else 0,
+                    color = colors[editing],
+                    canRemove = colors.size > 1,
+                    onColor = { picked ->
+                        setColors(colors.toMutableList().also { it[editing] = picked })
+                    },
+                    onRemove = {
+                        setColors(colors.filterIndexed { i, _ -> i != editing })
+                        editing = -1
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            RowTitle("流动速度")
+            Spacer(Modifier.weight(1f))
+            Text(
+                when {
+                    config.speed <= 0f -> "静止"
+                    config.speed < 0.7f -> "慢"
+                    config.speed < 1.4f -> "默认"
+                    else -> "快"
+                },
+                fontSize = 12.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            value = config.speed,
+            onValueChange = { v ->
+                AuroraStore.update { it.copy(speed = if (v < 0.08f) 0f else v) }
+            },
+            valueRange = 0f..2.5f,
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.onSurface,
+                activeTrackColor = MaterialTheme.colorScheme.onSurface,
+                inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant,
+            ),
+        )
+    }
+    if (resetConfirmOpen) {
+        BgConfirmSheet(
+            title = "恢复默认光晕",
+            message = "深色、浅色配色与流动速度都会恢复默认，当前自定义会丢失。",
+            confirmText = "恢复默认",
+            danger = true,
+            onConfirm = {
+                resetConfirmOpen = false
+                AuroraStore.reset()
+                editing = -1
+            },
+            onDismiss = { resetConfirmOpen = false },
+        )
+    }
+}
+
+/** 调色盘：预设色 + 色相/饱和/明度滑杆，选色实时预览。 */
+@Composable
+private fun AuroraPalette(
+    slot: Int,
+    color: Color,
+    canRemove: Boolean,
+    onColor: (Color) -> Unit,
+    onRemove: () -> Unit,
+) {
+    // 按色位记忆而不是按 color：滑杆拖动每步都改 color，
+    // remember(color) 会把 HSV 从取整后的颜色重算，灰色时色相归零、
+    // 拖动抖动。换色位（slot 变）才重新取初值。
+    fun hsvOf(c: Color): FloatArray = FloatArray(3).also {
+        android.graphics.Color.colorToHSV(
+            android.graphics.Color.rgb(
+                (c.red * 255).toInt(),
+                (c.green * 255).toInt(),
+                (c.blue * 255).toInt(),
+            ), it,
+        )
+    }
+    val hsv = remember(slot) { hsvOf(color) }
+    var hue by remember(slot) { mutableStateOf(hsv[0]) }
+    var sat by remember(slot) { mutableStateOf(hsv[1]) }
+    var value by remember(slot) { mutableStateOf(hsv[2]) }
+
+    fun emit() {
+        onColor(Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value))))
+    }
+
+    val presets = listOf(
+        0xFFFFC49B, 0xFFFF9E9E, 0xFFF5C6E8, 0xFFC9B8F5,
+        0xFFA8D4F5, 0xFF9FE8E0, 0xFFB5ECD2, 0xFFF7E7A1,
+        0xFFE85D04, 0xFFDC2626, 0xFF9333EA, 0xFF1D4ED8,
+        0xFF0284C7, 0xFF059669, 0xFF65A30D, 0xFFD97706,
+    )
+    Column(Modifier.padding(top = 14.dp)) {
+        presets.chunked(8).forEach { row ->
+            Row {
+                row.forEach { argb ->
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(argb))
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant,
+                                CircleShape,
+                            )
+                            .pressable(onClick = {
+                                val picked = Color(argb)
+                                val p = hsvOf(picked)
+                                hue = p[0]; sat = p[1]; value = p[2]
+                                onColor(picked)
+                            }),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        AuroraHsvSlider("色相", hue, 0f..360f) { hue = it; emit() }
+        AuroraHsvSlider("饱和", sat, 0f..1f) { sat = it; emit() }
+        AuroraHsvSlider("明度", value, 0f..1f) { value = it; emit() }
+        if (canRemove) {
+            Box(
+                Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .pressable(onClick = onRemove)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("删除此色", fontSize = 12.5.sp, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuroraHsvSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            fontSize = 12.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(36.dp),
+        )
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = range,
+            modifier = Modifier.weight(1f),
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.onSurface,
+                activeTrackColor = MaterialTheme.colorScheme.onSurface,
+                inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant,
+            ),
+        )
+    }
 }

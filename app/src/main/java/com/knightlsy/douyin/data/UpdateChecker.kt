@@ -20,12 +20,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 class UpdateChecker(private val context: Context) {
     companion object {
         private const val TAG = "UpdateChecker"
-        // 第一优先级：自有服务器
+        // 第一优先级：默认线路
         // 公开给 AboutScreen 复用 —— 那边原来直接问 GitHub 匿名 API，
         // 国内被限流（403）时更新日志整块变空，改为先问这里。
         const val API_URL = "https://douyinapi.knightlsy.cn"
-        /** 自建代理在线路列表里的名字（界面显示用；竞速时和其它线路平等竞争）。 */
-        private const val SELF_HOSTED_NAME = "自建代理"
+        /** 加速线路在线路列表里的名字（界面显示用；竞速时和其它线路平等竞争）。 */
+        private const val SELF_HOSTED_NAME = "加速线路"
         // 备选：GitHub Release 列表
         //
         // 用列表接口而不是 /releases/latest：跨版本升级时只看得到最新一版的 body，
@@ -75,6 +75,9 @@ class UpdateChecker(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        // 总时限兜底：DNS 卡住/滴数据时 connect/read 超时管不住，
+        // 关于页拉日志是串行两条线，没它能挂几十秒
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     // 测速客户端：超时要短。并发探测时最慢的那条决定总耗时，
@@ -174,7 +177,7 @@ class UpdateChecker(private val context: Context) {
      *
      * [notes] 是按版本区间合并好的更新日志：当前已是最新时只有当前这一版，
      * 跨版本时是「当前之后、最新之前（含）」的全部版本。列表接口失败时整个返回 null，
-     * 调用方退回自有服务器那条只给最新一版内容的路。
+     * 调用方退回默认线路那条只给最新一版内容的路。
      */
     data class GithubReleaseInfo(
         val latestVersion: String,
@@ -188,9 +191,9 @@ class UpdateChecker(private val context: Context) {
     /**
      * 检查更新：三条线路并发，收集窗口内全部有效结果取最高版本。
      *
-     * 线路一自有服务器、线路二 GitHub 直连、线路三镜像加速同时发起；
+     * 线路一默认线路、线路二 GitHub 直连、线路三镜像加速同时发起；
      * 首个有效结果到达后开 2.5 秒收集窗口等其余线路，窗口内取版本最高者
-     * （自有服务器数据滞后时不会把 GitHub 的真新版判没）。三条全失败或
+     * （默认线路数据滞后时不会把 GitHub 的真新版判没）。三条全失败或
      * 总超时才报检查失败（[UpdateResult.checkFailed]）。「已是最新」同样是
      * 有效结果。冷启动自动检查走同一套逻辑：没新版不打扰。
      */
@@ -199,7 +202,7 @@ class UpdateChecker(private val context: Context) {
         val registry = CallRegistry()
         val channel = Channel<UpdateResult?>(Channel.UNLIMITED)
         val lines: List<Pair<String, suspend () -> UpdateResult?>> = listOf(
-            "线路一·自有服务器" to {
+            "线路一·默认线路" to {
                 when (val outcome = checkServer(currentVersion, registry)) {
                     is CheckOutcome.Valid -> outcome.result
                     CheckOutcome.Unreachable -> null
@@ -226,7 +229,7 @@ class UpdateChecker(private val context: Context) {
             }
         }
         // 收集窗口取最高版本（审查条目 17）：以前第一个非空结果即 winner，
-        // 自有服务器数据滞后先回「无更新」时，GitHub 线路的真新版被丢弃。
+        // 默认线路数据滞后先回「无更新」时，GitHub 线路的真新版被丢弃。
         // 现在首个有效结果到达后再等一个短窗口收齐其余线路，取版本最高者；
         // 三条全到/窗口到期/总超时任一触发即定案，不无限等慢线路。
         val collected = mutableListOf<UpdateResult>()
@@ -817,7 +820,7 @@ data class UpdateResult(
     val sha256: String = "",
     /** APK 字节数，仅用于进度显示的初值。 */
     val size: Long = 0L,
-    /** 竞速采纳的线路名（如「线路一·自有服务器」），界面显示用。 */
+    /** 竞速采纳的线路名（如「线路一·默认线路」），界面显示用。 */
     val sourceLine: String = "",
     /** 最新版发布时间（yyyy-MM-dd），取不到为空。 */
     val packagedAt: String = "",

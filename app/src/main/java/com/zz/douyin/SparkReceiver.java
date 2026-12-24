@@ -78,7 +78,10 @@ public final class SparkReceiver extends BroadcastReceiver {
         if (json == null || json.trim().isEmpty() || json.length() > MAX_JSON_CHARS) {
             return;
         }
-        final long at = intent.getLongExtra(SparkEvents.EXTRA_AT, 0L);
+        long atRaw = intent.getLongExtra(SparkEvents.EXTRA_AT, 0L);
+        // 未来时间戳会把 lastSnapshotAt/lastResultAt 顶到未来，
+        // 之后所有正常包都被当过期丢弃；超前太多按无时间戳处理
+        final long at = atRaw > System.currentTimeMillis() + 5 * 60_000L ? 0L : atRaw;
         // 乱序判定不在这里做（审查条目 20）：lastSnapshotAt 要等 writer 写完才更新，
         // 新包先入队、旧包后到时这里看到的还是旧时间戳，旧包能通过检查并排在
         // 新包后面落盘把新快照盖掉。判定移进 writer 线程串行执行，见下方。

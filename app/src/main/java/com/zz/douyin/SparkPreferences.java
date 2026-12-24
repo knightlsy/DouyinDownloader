@@ -341,7 +341,9 @@ public final class SparkPreferences {
      * 是「现在这一下」。
      */
     public static boolean isFreshRequest(long at) {
-        return at > 0L && System.currentTimeMillis() - at < FORCE_RUN_TTL_MS;
+        long age = System.currentTimeMillis() - at;
+        // 未来时间戳（改过系统时钟）不能算新鲜，否则会滞留到那个时刻才过期
+        return at > 0L && age >= 0L && age < FORCE_RUN_TTL_MS;
     }
 
     // ── 小工具 ──

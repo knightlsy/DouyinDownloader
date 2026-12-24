@@ -8,6 +8,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -68,8 +69,21 @@ fun ImageViewerDialog(
     urls: List<String>,
     initialIndex: Int = 0,
     onDismiss: () -> Unit,
-    /** 下载当前张（远程图集用；本地历史文件已在本地，不传则不显示按钮）。 */
-    onDownloadCurrent: ((String) -> Unit)? = null,
+    /**
+     * 下载当前张（远程图集用；本地历史文件已在本地，不传则不显示按钮）。
+     * 回调带当前页下标：调用方按下标取图/实况，不靠 URL 反查。
+     */
+    onDownloadCurrent: ((index: Int, url: String) -> Unit)? = null,
+    /**
+     * 下载键文案。远程图集是直接下当前张（「下载当前张」）；
+     * 最近保存是整条重新解析，调用方传「重新解析下载」，同名不同义要分开。
+     */
+    downloadLabel: String = "下载当前张",
+    /**
+     * 下载后不关看图器（图集预览里逐张下）：按钮变「已加入下载」
+     * 并禁用本张，翻页可继续下下一张。false = 调用方在回调里关闭。
+     */
+    keepOpenAfterDownload: Boolean = false,
 ) {
     if (urls.isEmpty()) return
 
@@ -77,6 +91,8 @@ fun ImageViewerDialog(
         initialPage = initialIndex.coerceIn(0, urls.lastIndex),
         pageCount = { urls.size },
     )
+    // 本次看图已加入下载的页（keepOpen 时给按钮反馈、防连点重复建任务）
+    var downloadedPages by remember(urls) { mutableStateOf<Set<Int>>(emptySet()) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -265,19 +281,41 @@ fun ImageViewerDialog(
                 )
             }
 
-            // 下载当前张（仅远程图集传入回调时显示）
+            // 下载键（仅传入回调时显示；文案由调用方按语义传）
             if (onDownloadCurrent != null) {
+                val currentDownloaded = keepOpenAfterDownload &&
+                    pagerState.currentPage in downloadedPages
                 Box(
                     Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 16.dp, bottom = 52.dp)
+                        .heightIn(min = 44.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(Color.White)
-                        .pressable(onClick = { onDownloadCurrent(urls[pagerState.currentPage]) })
+                        .background(
+                            if (currentDownloaded) {
+                                Color.White.copy(alpha = 0.55f)
+                            } else {
+                                Color.White
+                            }
+                        )
+                        .pressable(
+                            onClick = {
+                                if (keepOpenAfterDownload) {
+                                    downloadedPages =
+                                        downloadedPages + pagerState.currentPage
+                                }
+                                onDownloadCurrent(
+                                    pagerState.currentPage,
+                                    urls[pagerState.currentPage],
+                                )
+                            },
+                            enabled = !currentDownloaded,
+                        )
                         .padding(horizontal = 16.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "下载当前张",
+                        text = if (currentDownloaded) "已加入下载" else downloadLabel,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.Black,

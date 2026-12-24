@@ -370,6 +370,8 @@ object ModuleReporter {
                 // 长度截断：超长字段被服务端拒收同样是毒丸，截断后至少能入库
                 title = json.optString("title").take(500),
                 author = json.optString("author").take(200),
+                // 分享解析路径带 authorSecUid；模块广播采不到则缺省为空串
+                authorSecUid = json.optString("authorSecUid").take(200),
                 coverUrl = json.optString("coverUrl").take(1000),
                 result = json.optString("result")
                     .takeIf { it in RESULTS } ?: "success",

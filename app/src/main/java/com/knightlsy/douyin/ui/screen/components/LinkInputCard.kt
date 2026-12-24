@@ -37,6 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -46,11 +48,13 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knightlsy.douyin.ui.components.BgGhostButton
@@ -73,7 +77,7 @@ import kotlinx.coroutines.delay
  * - 清除按钮有内容才平滑出现（expandHorizontally + fade），
  *   不占位、不让文本区宽度突变跳行。
  * - 解析中输入禁用（结果绑定发起时链接快照），粘贴让位给取消，
- *   超过 8 秒按钮带秒数，证明还在跑不是死了。
+ *   超过 3 秒按钮带秒数，证明还在跑不是死了。
  */
 @Composable
 fun LinkInputCard(
@@ -84,6 +88,8 @@ fun LinkInputCard(
     onParse: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 错误条「重新粘贴」聚焦输入框用；不传则不绑定。 */
+    focusRequester: FocusRequester? = null,
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
@@ -100,6 +106,31 @@ fun LinkInputCard(
         if (url.isBlank() || isLoading) return
         dismissKeyboard()
         onParse()
+    }
+
+    // TextFieldValue 保光标：String 版 value 每次外部回写（VM 归一化
+    // 抽链接、粘贴替换）都会把光标甩到尾部，改中间字符没法改。
+    // 本地持有 selection，外部文本变化时按来源决定光标落点：
+    // 归一化（旧文包含新文，如分享文案抽出链接）保原位置钳制；
+    // 外部替换（粘贴/自动识别/清空）落到尾部。
+    var fieldValue by remember {
+        mutableStateOf(TextFieldValue(url, TextRange(url.length)))
+    }
+    LaunchedEffect(url) {
+        if (url != fieldValue.text) {
+            val old = fieldValue
+            fieldValue = if (url.isNotEmpty() && old.text.contains(url)) {
+                TextFieldValue(
+                    url,
+                    TextRange(
+                        old.selection.start.coerceIn(0, url.length),
+                        old.selection.end.coerceIn(0, url.length),
+                    ),
+                )
+            } else {
+                TextFieldValue(url, TextRange(url.length))
+            }
+        }
     }
 
     var elapsedSec by remember { mutableStateOf(0) }
@@ -150,8 +181,11 @@ fun LinkInputCard(
                     )
                 }
                 BasicTextField(
-                    value = url,
-                    onValueChange = onUrlChange,
+                    value = fieldValue,
+                    onValueChange = { newValue ->
+                        fieldValue = newValue
+                        if (newValue.text != url) onUrlChange(newValue.text)
+                    },
                     enabled = !isLoading,
                     textStyle = TextStyle(
                         fontFamily = FontFamily.SansSerif,
@@ -169,6 +203,13 @@ fun LinkInputCard(
                     cursorBrush = SolidColor(c.ink),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(
+                            if (focusRequester != null) {
+                                Modifier.focusRequester(focusRequester)
+                            } else {
+                                Modifier
+                            },
+                        )
                         .semantics { contentDescription = "抖音分享链接输入框" },
                 )
             }
@@ -222,11 +263,11 @@ fun LinkInputCard(
                         enabled = !isLoading,
                         pressedScale = 0.94f,
                     )
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "粘贴",
+                    text = "粘贴并解析",
                     fontFamily = FontFamily.SansSerif,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
@@ -255,18 +296,18 @@ fun LinkInputCard(
                     },
                 )
                 BgPrimaryButton(
-                    text = "解析下载",
+                    text = "解析",
                     onClick = { submit() },
                     modifier = Modifier.weight(1f),
                     enabled = false,
                     height = 52.dp,
                     loading = true,
-                    loadingText = if (elapsedSec >= 8) "解析中 ${elapsedSec}s" else "解析中",
+                    loadingText = if (elapsedSec >= 3) "解析中 ${elapsedSec}s" else "解析中",
                 )
             }
         } else {
             BgPrimaryButton(
-                text = "解析下载",
+                text = "解析",
                 onClick = { submit() },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = url.isNotBlank(),

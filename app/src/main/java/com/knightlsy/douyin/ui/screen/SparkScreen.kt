@@ -126,6 +126,28 @@ private fun currentDay(): String =
     java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)
         .format(java.util.Date())
 
+/**
+ * 会话快照文件修改时间（数据新鲜度）。路径与 SparkStore 落盘一致
+ * （filesDir/spark/snapshot.json），正式文件缺失时看 .bak，
+ * 与 SparkRepository 读快照的回退口径相同。拿不到返回 0。
+ */
+private fun snapshotUpdatedAt(context: android.content.Context): Long {
+    val dir = java.io.File(context.filesDir, "spark")
+    val main = java.io.File(dir, "snapshot.json")
+    if (main.isFile) return main.lastModified()
+    val bak = java.io.File(dir, "snapshot.json.bak")
+    return if (bak.isFile) bak.lastModified() else 0L
+}
+
+/** 新鲜度文案：今天只给时刻，跨天带日期，免得把昨天的时刻看成今天的。 */
+private fun freshnessText(updatedAt: Long, today: String): String? {
+    if (updatedAt <= 0L) return null
+    val pattern = if (isSameDay(updatedAt, today)) "HH:mm" else "MM-dd HH:mm"
+    val time = java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA)
+        .format(java.util.Date(updatedAt))
+    return "数据更新于 $time"
+}
+
 /** 循环切换手动状态；必续/不续两名单互斥。 */
 private fun cycleForce(
     cfg: SparkConfigStore.Config,
@@ -169,6 +191,11 @@ fun SparkScreen() {
     var showAllSessions by remember { mutableStateOf(false) }
     var pickedList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val pickedIds: Set<String> = pickedList.toSet()
+    var snapshotAt by remember { mutableStateOf(0L) }
+    // 「立即续一次」运行态：请求已拉起抖音后禁用按钮防重复点，
+    // 读到本轮结果（at >= 发起时刻）或超时后恢复，见下方 LaunchedEffect。
+    var renewRunning by remember { mutableStateOf(false) }
+    var renewStartedAt by remember { mutableStateOf(0L) }
 
     fun reloadFromDisk() {
         available = SparkConfigStore.isAvailable()
@@ -176,8 +203,21 @@ fun SparkScreen() {
             SparkConfigStore.load()?.let { config = it }
         }
         sessions = SparkRepository.loadSessions(context)
+        // 勾选名单跨重建保留，但已不在会话列表里的 id 要剔掉，
+        // 否则按钮计数与实际能续的人对不上
+        if (sessions.isNotEmpty() && pickedList.isNotEmpty()) {
+            val ids = sessions.map { it.id }.toSet()
+            pickedList = pickedList.filter { it in ids }
+        }
         results = SparkRepository.loadResults(context, 5)
         today = currentDay()
+        snapshotAt = snapshotUpdatedAt(context)
+        // 本轮结果已落盘 = 跑完了，按钮恢复可用
+        if (renewRunning &&
+            results.firstOrNull()?.let { it.at >= renewStartedAt } == true
+        ) {
+            renewRunning = false
+        }
     }
     LaunchedEffect(Unit) { reloadFromDisk() }
 
@@ -192,6 +232,15 @@ fun SparkScreen() {
         }
         lifecycleOwner?.lifecycle?.addObserver(observer)
         onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+
+    // 运行态超时兜底：hook 没写回结果（抖音被杀/请求过期）时按钮不能永久禁用。
+    // 90 秒足够一轮续完；期间切回本页读到结果会提前恢复（reloadFromDisk）。
+    LaunchedEffect(renewRunning, renewStartedAt) {
+        if (renewRunning) {
+            delay(90_000L)
+            renewRunning = false
+        }
     }
 
     var lastPersistFailToastAt by remember { mutableStateOf(0L) }
@@ -261,6 +310,8 @@ fun SparkScreen() {
     val cfg = config
     val pending = sessions.count { it.needsRenew }
     val doneToday = sessions.count { it.kind == SparkRepository.SparkKind.LIT }
+    // 快照不是今天的时，「已燃」不能说成「今日已续」
+    val snapshotIsToday = isSameDay(snapshotAt, today)
     val longestDays = sessions.maxOfOrNull { it.days } ?: 0
     val lastRun = results.firstOrNull()
     val orderedSessions = sessions.sortedWith(
@@ -273,6 +324,7 @@ fun SparkScreen() {
     val skipIds = cfg?.forcedSkip.orEmpty().splitIds()
 
     fun runRenew(selectedOnly: Boolean) {
+        if (renewRunning) return
         // 运行前强制保存模板草稿：点按钮不一定让输入框失焦，
         // 不先落盘 hook 就会用旧模板发。保存失败就停下，不静默用旧模板
         if (!flushTemplate()) {
@@ -294,7 +346,13 @@ fun SparkScreen() {
             AppToast.show("模块未连接，请求没写进去")
         } else {
             if (selectedOnly) pickedList = emptyList()
+            // 起始时刻在拉起前记：结果 at 可能早于拉起后取的时刻，
+            // 那样运行态要等 90 秒超时才恢复
+            renewStartedAt = System.currentTimeMillis()
             val launched = launchDouyin(context)
+            if (launched) {
+                renewRunning = true
+            }
             LogStore.i(
                 "spark",
                 if (launched) "已拉起抖音，hook 会在 onResume 里读到请求"
@@ -321,7 +379,7 @@ fun SparkScreen() {
             start = BgSpace.gutter,
             end = BgSpace.gutter,
             top = 10.dp,
-            bottom = 40.dp,
+            bottom = 112.dp,
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -333,12 +391,6 @@ fun SparkScreen() {
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = (-0.8).sp,
                     color = scheme.onSurface,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "今日已续 $doneToday / ${sessions.size}",
-                    fontSize = 13.sp,
-                    color = scheme.onSurfaceVariant,
                 )
             }
         }
@@ -380,7 +432,11 @@ fun SparkScreen() {
             SparkCard {
                 Column(Modifier.padding(vertical = 16.dp)) {
                     Row(verticalAlignment = Alignment.Bottom) {
-                        OverviewStat("今日已续", doneToday.toString(), scheme.onSurface)
+                        OverviewStat(
+                            if (snapshotIsToday) "今日已续" else "已燃",
+                            doneToday.toString(),
+                            scheme.onSurface,
+                        )
                         Spacer(Modifier.width(28.dp))
                         OverviewStat("待续", pending.toString(), scheme.onSurface)
                         Spacer(Modifier.weight(1f))
@@ -426,7 +482,23 @@ fun SparkScreen() {
                         )
                         Spacer(Modifier.width(7.dp))
                         Text(
-                            if (ranToday) "今天已自动执行" else "今天尚未执行",
+                            if (ranToday) "今天已执行" else "今天尚未执行",
+                            fontSize = 12.sp,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                    // 上轮结果 + 数据新鲜度：概览数字是快照口径，
+                    // 不标时间用户分不清是刚续完还是昨天的旧数据
+                    val freshness = freshnessText(snapshotAt, today)
+                    if (lastRun != null || freshness != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = listOfNotNull(
+                                lastRun?.let {
+                                    "上次续：发送 ${it.sent} · 失败 ${it.failed}"
+                                },
+                                freshness,
+                            ).joinToString(" · "),
                             fontSize = 12.sp,
                             color = scheme.onSurfaceVariant,
                         )
@@ -434,8 +506,8 @@ fun SparkScreen() {
                     Spacer(Modifier.height(16.dp))
                     val runEnabled = available && cfg?.enabled == true
                     PrimaryAction(
-                        text = "立即续一次",
-                        enabled = runEnabled,
+                        text = if (renewRunning) "正在续火花…" else "立即续一次",
+                        enabled = runEnabled && !renewRunning,
                         onClick = { runRenew(selectedOnly = false) },
                     )
                     Spacer(Modifier.height(10.dp))
@@ -443,10 +515,18 @@ fun SparkScreen() {
                     BgGhostButton(
                         text = "续选中的 ${pickedIds.size} 个",
                         onClick = { runRenew(selectedOnly = true) },
-                        enabled = runEnabled && pickedIds.isNotEmpty(),
+                        enabled = runEnabled && !renewRunning && pickedIds.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (!runEnabled) {
+                    if (renewRunning) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "正在抖音里续，完成后切回本页会自动更新。",
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    } else if (!runEnabled) {
                         Spacer(Modifier.height(8.dp))
                         Text(
                             when {
@@ -530,6 +610,14 @@ fun SparkScreen() {
         item {
             Column {
             GroupLabel("会话", accent = sessions.size.toString())
+            if (sessions.isNotEmpty()) {
+                Text(
+                    text = "勾选只续本次；右侧「规则 / 必续 / 不续」是长期设置。",
+                    fontSize = 11.5.sp,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),
+                )
+            }
             if (sessions.isEmpty()) {
                 SparkCard {
                     Column(Modifier.padding(vertical = 14.dp)) {
@@ -570,6 +658,7 @@ fun SparkScreen() {
             ) {
                 SessionRow(
                     session = s,
+                    snapshotIsToday = snapshotIsToday,
                     checked = s.id in pickedIds,
                     onCheck = { want ->
                         pickedList =
@@ -708,6 +797,7 @@ private fun PrimaryAction(text: String, enabled: Boolean, onClick: () -> Unit) {
 @Composable
 private fun SessionRow(
     session: SparkRepository.Session,
+    snapshotIsToday: Boolean,
     checked: Boolean,
     onCheck: (Boolean) -> Unit,
     forceState: ForceState,
@@ -758,12 +848,22 @@ private fun SessionRow(
                 Spacer(Modifier.width(6.dp))
                 Text(
                     buildString {
-                        append(if (lit) "今日已续" else "待续")
-                        if (session.days > 0) append(" · ${session.days} 天")
-                        if (!lit && session.kind != SparkRepository.SparkKind.NONE) {
-                            append(" · ${session.kind.label}")
+                        // 状态以抖音原话为准：有 stateText 就原样显示
+                        // （如重燃倒计时），没有才用本地标签
+                        append(
+                            when {
+                                session.stateText.isNotBlank() -> session.stateText
+                                lit && snapshotIsToday -> "今日已续"
+                                lit -> "已燃"
+                                else -> session.kind.label
+                            }
+                        )
+                        if (session.stateText.isBlank() && session.days > 0) {
+                            append(" · ${session.days} 天")
                         }
                     },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     fontSize = 11.5.sp,
                     color = scheme.onSurfaceVariant,
                 )
@@ -860,11 +960,21 @@ private fun RulesCard(
             }
         }
         RowDivider()
-        ToggleRow("续「待发」", cfg.renewState2, enabled) {
+        ToggleRow(
+            label = "续「待发」",
+            checked = cfg.renewState2,
+            enabled = enabled,
+            description = "今天还没聊、等互动的火花也续",
+        ) {
             onChange(cfg.copy(renewState2 = it))
         }
         RowDivider()
-        ToggleRow("续「待重燃」", cfg.renewState3, enabled) {
+        ToggleRow(
+            label = "续「待重燃」",
+            checked = cfg.renewState3,
+            enabled = enabled,
+            description = "火花已断、还在重燃倒计时内的也续",
+        ) {
             onChange(cfg.copy(renewState3 = it))
         }
         RowDivider()
@@ -935,6 +1045,14 @@ private fun RulesCard(
                         }
                     }
             }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "{nickname} 对方昵称 · {days} 火花天数 · {date} 日期 · " +
+                    "{time} 时间 · {state} 火花状态",
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = scheme.onSurfaceVariant,
+            )
             Box(Modifier.animateContentSize()) {
                 if (templateError != null) {
                     Column {
@@ -973,7 +1091,7 @@ private fun RulesCard(
                     value = cfg.windowStartMin / 60,
                     step = 1,
                     range = 0..23,
-                    suffix = ":00",
+                    suffix = ":%02d".format(cfg.windowStartMin % 60),
                     enabled = enabled,
                     nested = true,
                 ) { onChange(cfg.copy(windowStartMin = it * 60 + cfg.windowStartMin % 60)) }
@@ -985,7 +1103,7 @@ private fun RulesCard(
                     value = cfg.windowEndMin / 60,
                     step = 1,
                     range = 0..23,
-                    suffix = ":00",
+                    suffix = ":%02d".format(cfg.windowEndMin % 60),
                     enabled = enabled,
                     nested = true,
                 ) { onChange(cfg.copy(windowEndMin = it * 60 + cfg.windowEndMin % 60)) }
@@ -1270,7 +1388,10 @@ private fun StepperRow(
     var pressBase by remember { mutableIntStateOf(value) }
     fun applySteps(direction: Int, totalSteps: Int) {
         if (totalSteps == 1) pressBase = value
-        onChange((pressBase + direction * step * totalSteps).coerceIn(range.first, range.last))
+        val next = (pressBase + direction * step * totalSteps)
+            .coerceIn(range.first, range.last)
+        // 已到界还长按：不重复保存同一值
+        if (next != value) onChange(next)
     }
     Row(
         Modifier

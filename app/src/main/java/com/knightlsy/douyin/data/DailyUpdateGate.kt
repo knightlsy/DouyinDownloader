@@ -35,12 +35,15 @@ object DailyUpdateGate {
      * 抢占本次检查。短时间内重复触发会并发发好几个三线竞速请求，
      * 这里用内存标志挡一下，跨进程不必要 —— 只有 App 自己一个进程。
      */
+    // check-then-set 必须原子：@Volatile 只保证可见，不防两个线程同时抢到
+    @Synchronized
     fun tryAcquire(): Boolean {
         if (checking) return false
         checking = true
         return true
     }
 
+    @Synchronized
     fun release() {
         checking = false
     }

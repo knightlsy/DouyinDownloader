@@ -17,10 +17,11 @@ internal fun formatDuration(ms: Long): String {
     return String.format(Locale.US, "%02d:%02d", min, sec)
 }
 
-/** 点赞/评论数 → 1.7万 / 3.2亿。 */
+/** 点赞/评论数 → 1.7万 / 3.2亿。阈值提前到四舍五入进位点，
+ *  不出现「10.0k」「10000.0万」这种越级写法。 */
 internal fun formatCount(n: Long): String = when {
-    n >= 100_000_000L -> String.format(Locale.US, "%.1f亿", n / 100_000_000.0)
-    n >= 10_000L -> String.format(Locale.US, "%.1f万", n / 10_000.0)
+    n >= 99_950_000L -> String.format(Locale.US, "%.1f亿", n / 100_000_000.0)
+    n >= 9_950L -> String.format(Locale.US, "%.1f万", n / 10_000.0)
     n >= 1_000L -> String.format(Locale.US, "%.1fk", n / 1_000.0)
     else -> n.toString()
 }

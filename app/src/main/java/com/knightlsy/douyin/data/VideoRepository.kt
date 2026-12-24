@@ -71,6 +71,22 @@ class VideoRepository {
     /** Motion Photo 合成要把整图+整段 mp4 读进内存，串行化防峰值叠加（审查 32）。 */
     private val muxSemaphore = Semaphore(1)
 
+    /**
+     * 同作品同 kind 的下载串行锁（按 contentId+kind）。
+     *
+     * .part/.meta 按「作品 id + 地址 hash」命名、图集状态文件按作品
+     * 指纹命名、音频 mp3 按作品 id 命名 —— 同一作品两个任务并发时
+     * 会共写同一批文件：.part 互相截断/错位拼接、状态文件互相覆盖。
+     * 按作品串行化后第二个任务等第一个收尾再跑（断点/状态文件仍可
+     * 复用），不同作品不受影响。锁表只增不删，条目是小对象，
+     * 作品量级下可接受。
+     */
+    private val contentLocks =
+        java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+
+    private fun contentLock(key: String): Mutex =
+        synchronized(contentLocks) { contentLocks.getOrPut(key) { Mutex() } }
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -441,6 +457,17 @@ class VideoRepository {
         context: Context, contentInfo: ContentInfo,
         onProgress: (DownloadProgress) -> Unit, onFileSaved: (String) -> Unit,
         kind: DownloadKind = DownloadKind.CONTENT,
+    ): DownloadResult =
+        // 同作品同 kind 串行（见 contentLocks）：等锁期间可取消，
+        // 取消不会进临界区碰 .part/状态文件。
+        contentLock("${kind.name}:${contentInfo.id}").withLock {
+            downloadContentLocked(context, contentInfo, onProgress, onFileSaved, kind)
+        }
+
+    private suspend fun downloadContentLocked(
+        context: Context, contentInfo: ContentInfo,
+        onProgress: (DownloadProgress) -> Unit, onFileSaved: (String) -> Unit,
+        kind: DownloadKind,
     ): DownloadResult = withContext(Dispatchers.IO) {
         try {
             when {
@@ -566,7 +593,12 @@ class VideoRepository {
                 val meta = File(dir, "src_${safeId}_${u.hashCode()}.meta")
                 try {
                     downloadToPart(u, part, meta) { p ->
-                        onProgress(DownloadProgress(p.fraction * 0.8f, p.downloadedBytes, p.totalBytes))
+                        onProgress(
+                            DownloadProgress(
+                                (p.fraction * 0.8f).coerceIn(0f, 1f),
+                                p.downloadedBytes, p.totalBytes,
+                            )
+                        )
                     }
                     sourcePart = part
                     sourceMeta = meta
@@ -1155,7 +1187,8 @@ class VideoRepository {
                         if (imageUrls.isNotEmpty()) {
                             onProgress(
                                 DownloadProgress(
-                                    doneCount.incrementAndGet().toFloat() / imageUrls.size
+                                    (doneCount.incrementAndGet().toFloat() /
+                                        imageUrls.size).coerceIn(0f, 1f)
                                 )
                             )
                         }

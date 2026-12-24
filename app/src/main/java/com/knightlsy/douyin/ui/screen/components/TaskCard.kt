@@ -42,6 +42,8 @@ import com.knightlsy.douyin.data.DownloadKind
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.data.HistoryFiles
+import com.knightlsy.douyin.data.humanizeError
+import com.knightlsy.douyin.ui.formatBytes
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.BgProgressLine
 import com.knightlsy.douyin.ui.components.bgGlassSurface
@@ -70,6 +72,7 @@ fun TaskCard(
     val isPartial = task.status == DownloadStatus.COMPLETED &&
         !task.errorMessage.isNullOrBlank()
     var showDeleteDialog by remember(task.id) { mutableStateOf(false) }
+    var showCancelDialog by remember(task.id) { mutableStateOf(false) }
 
     val statusText = when {
         isPartial -> "部分完成"
@@ -176,6 +179,15 @@ fun TaskCard(
                                 append("/")
                                 append(task.totalFiles)
                             }
+                            // 失败/部分完成带重试次数：用户能看出已经试过几次，
+                            // 不会无休止点重试（retryCount 由 retryDownload 累加）。
+                            if ((task.status == DownloadStatus.FAILED || isPartial) &&
+                                task.retryCount > 0
+                            ) {
+                                append(" · 已重试 ")
+                                append(task.retryCount)
+                                append(" 次")
+                            }
                         },
                         fontSize = 11.5.sp,
                         color = c.ink3,
@@ -189,7 +201,14 @@ fun TaskCard(
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "已保存到 $location · ${task.downloadedFiles.size} 个文件",
+                        text = buildString {
+                            append("已保存到 $location · ${task.downloadedFiles.size} 个文件")
+                            // totalBytes 来自下载进度上报，总大小未知时为 0 不显示。
+                            if (task.totalBytes > 0) {
+                                append(" · ")
+                                append(formatBytes(task.totalBytes))
+                            }
+                        },
                         fontSize = 11.5.sp,
                         color = c.ink3,
                         maxLines = 1,
@@ -231,18 +250,34 @@ fun TaskCard(
         }
 
         // 操作行：胶囊按钮，主行动（继续/重试/打开）黑底，其余描边，删除红字
+        // 取消先确认（与暂停拉开层级：暂停直达、取消要过确认，
+        // 误点取消代价是整条重下）；删除/清空已完成确认保持不变。
+        val askCancel: () -> Unit = { showCancelDialog = true }
         val actions: List<@Composable () -> Unit> = when {
             task.status == DownloadStatus.DOWNLOADING -> listOf(
                 { PillAction("暂停", primary = true, onClick = onPause) },
-                { PillAction("取消", onClick = onCancel) },
+                { PillAction("取消", onClick = askCancel) },
             )
             task.status == DownloadStatus.PENDING -> listOf(
+                { PillAction("取消", onClick = askCancel) },
+            )
+            // 取消中也要有出口：job 卡在不可中断段时「取消」强制落
+            // 已取消、「重试」强制取消后重下（VM 已支持），不再无按钮干等。
+            // 已在取消流程里，取消不走确认框。
+            task.status == DownloadStatus.CANCELLING -> listOf(
+                { PillAction("重试", primary = true, onClick = onRetry) },
                 { PillAction("取消", onClick = onCancel) },
             )
-            task.status == DownloadStatus.CANCELLING -> emptyList()
             task.status == DownloadStatus.PAUSED -> listOf(
                 { PillAction("继续", primary = true, onClick = onRetry) },
-                { PillAction("取消", onClick = onCancel) },
+                { PillAction("取消", onClick = askCancel) },
+            )
+            // 部分完成：已下好的先能打开，再重试补齐（原来只有重试/删除，
+            // 已保存的那几张找不到入口）
+            isPartial && task.downloadedFiles.isNotEmpty() -> listOf(
+                { PillAction("打开", primary = true) { openTaskFile(context, task, share = false) } },
+                { PillAction("重试", onClick = onRetry) },
+                { PillAction("删除", danger = true) { showDeleteDialog = true } },
             )
             task.status == DownloadStatus.FAILED ||
                 task.status == DownloadStatus.CANCELLED || isPartial -> listOf(
@@ -267,6 +302,21 @@ fun TaskCard(
                 }
             }
         }
+    }
+
+    if (showCancelDialog) {
+        BgConfirmSheet(
+            title = "取消下载",
+            message = "取消后需重新下载。",
+            confirmText = "取消下载",
+            cancelText = "继续下载",
+            danger = true,
+            onConfirm = {
+                showCancelDialog = false
+                onCancel()
+            },
+            onDismiss = { showCancelDialog = false },
+        )
     }
 
     if (showDeleteDialog) {
@@ -295,7 +345,7 @@ private fun PillAction(
     Box(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 40.dp)
+            .heightIn(min = 44.dp)
             .clip(CircleShape)
             .then(
                 if (primary) Modifier.background(c.accent)
@@ -337,23 +387,7 @@ private fun CoverFallbackLabel(type: ContentType) {
     }
 }
 
-/**
- * 把常见错误码翻译成一句处置建议。
- *
- * 不编造原因 —— 只在能确定的情形下给建议，其余情况让原文说话。
- */
-private fun humanizeError(raw: String?): String {
-    if (raw == null) return "下载失败"
-    return when {
-        // 403/404 也可能是限流/地址过期，文案留余地；图集也走这里，说「作品」
-        "403" in raw -> "下载地址可能已失效（HTTP 403），可重试一次；仍失败可能是作品已删除、设为私密或访问受限"
-        "404" in raw -> "内容可能不存在（HTTP 404），也可能是地址已失效，可重试一次"
-        "timeout" in raw.lowercase() || "timed out" in raw.lowercase() -> "请求超时，检查网络后重试"
-        "space" in raw.lowercase() || "ENOSPC" in raw -> "存储空间不足，清理后重试"
-        else -> "下载失败，可重试一次"
-    }
-}
-
+// humanizeError 已提为 data 包 internal，与失败通知共用一份（见 DownloadNotificationHelper.kt）。
 
 private fun formatSpeed(bytesPerSec: Long): String = when {
     bytesPerSec >= 1024 * 1024 -> String.format("%.1f MB/s", bytesPerSec / 1048576.0)
@@ -367,16 +401,17 @@ private fun openTaskFile(
     task: DownloadTask,
     share: Boolean,
 ) {
-    val first = task.downloadedFiles.firstOrNull() ?: return
-    val uri = when {
-        first.startsWith("content://") -> android.net.Uri.parse(first)
-        first.startsWith("/") -> runCatching {
+    fun fileUri(path: String): android.net.Uri? = when {
+        path.startsWith("content://") -> android.net.Uri.parse(path)
+        path.startsWith("/") -> runCatching {
             androidx.core.content.FileProvider.getUriForFile(
-                context, "${context.packageName}.fileprovider", java.io.File(first)
+                context, "${context.packageName}.fileprovider", java.io.File(path)
             )
         }.getOrNull()
         else -> null
     }
+    val first = task.downloadedFiles.firstOrNull() ?: return
+    val uri = fileUri(first)
     if (uri == null) {
         AppToast.show("文件位置不可用")
         return
@@ -387,7 +422,30 @@ private fun openTaskFile(
         DownloadKind.CONTENT ->
             if (task.type == ContentType.IMAGE_COLLECTION) "image/*" else "video/mp4"
     }
-    val intent = if (share) {
+    // 图集分享带全部文件（SEND_MULTIPLE），单文件保持 SEND；
+    // 打开仍只打开第一张。
+    val shareUris = if (share) {
+        task.downloadedFiles.mapNotNull { fileUri(it) }.ifEmpty { listOf(uri) }
+    } else {
+        listOf(uri)
+    }
+    val intent = if (share && shareUris.size > 1) {
+        android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mime
+            putParcelableArrayListExtra(
+                android.content.Intent.EXTRA_STREAM, ArrayList(shareUris)
+            )
+            // 多 Uri 的读权限靠 ClipData 逐个授权，只挂 FLAG 只会放行第一个。
+            clipData = android.content.ClipData(
+                "分享", arrayOf(mime), android.content.ClipData.Item(shareUris.first()),
+            ).apply {
+                shareUris.drop(1).forEach {
+                    addItem(android.content.ClipData.Item(it))
+                }
+            }
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    } else if (share) {
         android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = mime
             putExtra(android.content.Intent.EXTRA_STREAM, uri)

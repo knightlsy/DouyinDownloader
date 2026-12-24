@@ -84,15 +84,18 @@ object SparkRepository {
         if (raw.isBlank()) return emptyList()
         return try {
             val array = JSONArray(raw)
+            // 同 id 去重（保留先出现的一条）：列表以 id 为 key，
+            // 重复 id 会让 LazyColumn 直接崩
+            val seen = HashSet<String>()
             buildList {
                 for (i in 0 until array.length()) {
                     val o = array.optJSONObject(i) ?: continue
                     val id = o.optString("id", "")
-                    if (id.isEmpty()) continue
+                    if (id.isEmpty() || !seen.add(id)) continue
                     add(
                         Session(
                             id = id,
-                            name = o.optString("n", ""),
+                            name = o.optString("n", "").ifBlank { "未命名会话" },
                             isGroup = o.optInt("g", 0) == 1,
                             state = o.optInt("s", -1),
                             days = o.optInt("d", 0),

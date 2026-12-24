@@ -1,9 +1,9 @@
 package com.knightlsy.douyin.ui.theme
 
 import android.app.Activity
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
+import android.graphics.drawable.ColorDrawable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -13,30 +13,32 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
-import com.knightlsy.douyin.data.WallpaperTint
 
 /**
  * 主题。
  *
  * 保留原有两个机制：
  *  1. 三态切换（跟随系统 / 浅色 / 深色）由 MainViewModel 的 ThemeMode 驱动。
- *  2. 切主题时不硬切，而是对每个颜色槽位跑 animateColorAsState 补间（420ms）。
- *     硬切会让整个界面在一帧内突变，感知为「生硬」；补间之后像灯光渐暗。
+ *  2. 切主题时不硬切，单一进度 spring 驱动全界面颜色插值（约 500ms），
+ *     打断时从中间状态带速度平滑反向，像灯光渐暗又渐亮。
  *
  * 默认不动态取色：黑白主色 + 绿状态点 + 红危险是固定身份；
  * 壁纸取色只在用户于设置页主动开启时替换 accent（见下方开关）。
@@ -110,103 +112,84 @@ private val LightColorScheme = lightColorScheme(
     scrim = Color(0xFF000000),
 )
 
-/** 主题过渡时长（毫秒）。太短看不出过渡，太长显得拖沓。 */
-private const val THEME_TRANSITION_MS = 420
-
 /**
- * 在两套配色之间做逐色插值。
+ * 主题过渡：单一进度 mix（0 浅 / 1 深）驱动全界面颜色插值。
+ *
+ * 此前每个颜色槽位各跑一个 420ms tween：打断（深→立刻浅）时每个动画
+ * 都从当前色以全时长重跑，速度在反向瞬间归零再加速，感知为「顿一下」；
+ * 状态栏图标更是点击瞬间硬翻、光晕混合模式中途硬跳。
+ *
+ * 现在只有一个临界阻尼 spring 驱动 mix：
+ *  · 打断时从当前中间值带着当前速度平滑反向，不跳变、不排队；
+ *  · colorScheme / BgColors / 光晕 / 状态栏图标明暗全部读同一 mix，
+ *    同帧同步，无任何元素瞬切；
+ *  · 临界阻尼无过冲，stiffness 150 全程约 500ms 落定，
+ *    连点时剩余距离越短、回程越快（spring 天然按距离缩放）。
  */
-@Composable
-private fun animateColorScheme(target: ColorScheme): ColorScheme {
-    val spec = tween<Color>(durationMillis = THEME_TRANSITION_MS)
+private val ThemeSpring = spring<Float>(
+    dampingRatio = 1f,
+    stiffness = 150f,
+    visibilityThreshold = 0.001f,
+)
 
-    @Composable
-    fun anim(c: Color): Color =
-        animateColorAsState(targetValue = c, animationSpec = spec, label = "themeColor").value
-
-    return target.copy(
-        primary = anim(target.primary),
-        onPrimary = anim(target.onPrimary),
-        primaryContainer = anim(target.primaryContainer),
-        onPrimaryContainer = anim(target.onPrimaryContainer),
-        secondary = anim(target.secondary),
-        onSecondary = anim(target.onSecondary),
-        secondaryContainer = anim(target.secondaryContainer),
-        onSecondaryContainer = anim(target.onSecondaryContainer),
-        // tertiary/inverse/scrim/surfaceContainerLow(Lowest) 此前漏补间：
-        // 切主题时这些槽位硬跳，玻璃档位/对话框底色中途闪一下（审查第三档）
-        tertiary = anim(target.tertiary),
-        onTertiary = anim(target.onTertiary),
-        tertiaryContainer = anim(target.tertiaryContainer),
-        onTertiaryContainer = anim(target.onTertiaryContainer),
-        background = anim(target.background),
-        onBackground = anim(target.onBackground),
-        surface = anim(target.surface),
-        onSurface = anim(target.onSurface),
-        surfaceVariant = anim(target.surfaceVariant),
-        onSurfaceVariant = anim(target.onSurfaceVariant),
-        surfaceContainer = anim(target.surfaceContainer),
-        surfaceContainerLow = anim(target.surfaceContainerLow),
-        surfaceContainerLowest = anim(target.surfaceContainerLowest),
-        surfaceContainerHigh = anim(target.surfaceContainerHigh),
-        surfaceContainerHighest = anim(target.surfaceContainerHighest),
-        outline = anim(target.outline),
-        outlineVariant = anim(target.outlineVariant),
-        error = anim(target.error),
-        onError = anim(target.onError),
-        errorContainer = anim(target.errorContainer),
-        onErrorContainer = anim(target.onErrorContainer),
-        inverseSurface = anim(target.inverseSurface),
-        inverseOnSurface = anim(target.inverseOnSurface),
-        inversePrimary = anim(target.inversePrimary),
-        scrim = anim(target.scrim),
+private fun lerpColorScheme(light: ColorScheme, dark: ColorScheme, t: Float): ColorScheme =
+    light.copy(
+        primary = lerp(light.primary, dark.primary, t),
+        onPrimary = lerp(light.onPrimary, dark.onPrimary, t),
+        primaryContainer = lerp(light.primaryContainer, dark.primaryContainer, t),
+        onPrimaryContainer = lerp(light.onPrimaryContainer, dark.onPrimaryContainer, t),
+        secondary = lerp(light.secondary, dark.secondary, t),
+        onSecondary = lerp(light.onSecondary, dark.onSecondary, t),
+        secondaryContainer = lerp(light.secondaryContainer, dark.secondaryContainer, t),
+        onSecondaryContainer = lerp(light.onSecondaryContainer, dark.onSecondaryContainer, t),
+        tertiary = lerp(light.tertiary, dark.tertiary, t),
+        onTertiary = lerp(light.onTertiary, dark.onTertiary, t),
+        tertiaryContainer = lerp(light.tertiaryContainer, dark.tertiaryContainer, t),
+        onTertiaryContainer = lerp(light.onTertiaryContainer, dark.onTertiaryContainer, t),
+        background = lerp(light.background, dark.background, t),
+        onBackground = lerp(light.onBackground, dark.onBackground, t),
+        surface = lerp(light.surface, dark.surface, t),
+        onSurface = lerp(light.onSurface, dark.onSurface, t),
+        surfaceVariant = lerp(light.surfaceVariant, dark.surfaceVariant, t),
+        onSurfaceVariant = lerp(light.onSurfaceVariant, dark.onSurfaceVariant, t),
+        surfaceContainer = lerp(light.surfaceContainer, dark.surfaceContainer, t),
+        surfaceContainerLow = lerp(light.surfaceContainerLow, dark.surfaceContainerLow, t),
+        surfaceContainerLowest = lerp(light.surfaceContainerLowest, dark.surfaceContainerLowest, t),
+        surfaceContainerHigh = lerp(light.surfaceContainerHigh, dark.surfaceContainerHigh, t),
+        surfaceContainerHighest = lerp(light.surfaceContainerHighest, dark.surfaceContainerHighest, t),
+        outline = lerp(light.outline, dark.outline, t),
+        outlineVariant = lerp(light.outlineVariant, dark.outlineVariant, t),
+        error = lerp(light.error, dark.error, t),
+        onError = lerp(light.onError, dark.onError, t),
+        errorContainer = lerp(light.errorContainer, dark.errorContainer, t),
+        onErrorContainer = lerp(light.onErrorContainer, dark.onErrorContainer, t),
+        inverseSurface = lerp(light.inverseSurface, dark.inverseSurface, t),
+        inverseOnSurface = lerp(light.inverseOnSurface, dark.inverseOnSurface, t),
+        inversePrimary = lerp(light.inversePrimary, dark.inversePrimary, t),
+        scrim = lerp(light.scrim, dark.scrim, t),
     )
-}
 
-/**
- * 把 [BgColors] 也纳入和 [animateColorScheme] 完全相同的补间。
- *
- * 这是「标题和主页面换色不同步」的根因修复。
- *
- * 原来只有 Material 的 colorScheme 走了 420ms 逐色补间，而 UI 层实际读的是
- * LocalBgColors（grep MaterialTheme.colorScheme 是 0 处），它却只是
- * `baseTokens` 直接赋值 —— 瞬时切换。于是同一帧里两套颜色源以两种方式变化：
- *   · 用 LocalBgColors 的（标题、Tab 文字、各类卡片底色）→ 瞬间跳到新色
- *   · Material 组件内部吃 colorScheme 的（Surface / 对话框 / 进度圈）→ 420ms 渐变
- * 用户看到的就是「主页面先换色、标题后换色」，而两者在过渡期间颜色不一致，
- * 交界处自然显出一条色带 —— 也就是反馈里那条「分界线」。
- *
- * 现在两边同 spec、同起始帧，整屏所有颜色以一个整体在过渡。
- */
-@Composable
-private fun animateBgColors(target: BgColors): BgColors {
-    val spec = tween<Color>(durationMillis = THEME_TRANSITION_MS)
-
-    @Composable
-    fun anim(c: Color): Color =
-        animateColorAsState(targetValue = c, animationSpec = spec, label = "bgColor").value
-
-    return target.copy(
-        ink = anim(target.ink),
-        ink2 = anim(target.ink2),
-        ink3 = anim(target.ink3),
-        ink4 = anim(target.ink4),
-        inkInactive = anim(target.inkInactive),
-        paper = anim(target.paper),
-        surface = anim(target.surface),
-        raise = anim(target.raise),
-        hair = anim(target.hair),
-        accent = anim(target.accent),
-        accentInk = anim(target.accentInk),
-        success = anim(target.success),
-        danger = anim(target.danger),
-        glass = anim(target.glass),
-        glassStructural = anim(target.glassStructural),
-        glassEphemeral = anim(target.glassEphemeral),
-        glassEdge = anim(target.glassEdge),
-        glassTop = anim(target.glassTop),
+private fun lerpBgColors(light: BgColors, dark: BgColors, t: Float): BgColors =
+    light.copy(
+        ink = lerp(light.ink, dark.ink, t),
+        ink2 = lerp(light.ink2, dark.ink2, t),
+        ink3 = lerp(light.ink3, dark.ink3, t),
+        ink4 = lerp(light.ink4, dark.ink4, t),
+        inkInactive = lerp(light.inkInactive, dark.inkInactive, t),
+        paper = lerp(light.paper, dark.paper, t),
+        surface = lerp(light.surface, dark.surface, t),
+        raise = lerp(light.raise, dark.raise, t),
+        hair = lerp(light.hair, dark.hair, t),
+        accent = lerp(light.accent, dark.accent, t),
+        accentInk = lerp(light.accentInk, dark.accentInk, t),
+        success = lerp(light.success, dark.success, t),
+        danger = lerp(light.danger, dark.danger, t),
+        glass = lerp(light.glass, dark.glass, t),
+        glassStructural = lerp(light.glassStructural, dark.glassStructural, t),
+        glassEphemeral = lerp(light.glassEphemeral, dark.glassEphemeral, t),
+        glassEdge = lerp(light.glassEdge, dark.glassEdge, t),
+        glassTop = lerp(light.glassTop, dark.glassTop, t),
     )
-}
 
 /* ══════════ 设计 token 的运行时快照 ══════════ */
 
@@ -309,67 +292,49 @@ val LocalBgColors = staticCompositionLocalOf { LightTokens }
 @Composable
 fun DouyinDownloaderTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    /** 背景跟随桌面壁纸（压到很淡，只影响色温）。默认关。 */
-    wallpaperMood: Boolean = false,
-    /** 强调色跟随壁纸取色。默认关，关时用固定黑白主色。 */
-    accentFromWallpaper: Boolean = false,
-    /**
-     * 壁纸刷新信号。壁纸变更时由宿主递增，Theme 据此重算。
-     *
-     * 为什么不用 lifecycle 监听：`androidx.lifecycle.compose.LocalLifecycleOwner`
-     * 需要 lifecycle-runtime-compose 2.8+，本项目只引了 lifecycle-runtime-ktx 2.6.2。
-     * 用 Activity 的 onResume 递增一个 Int 更简单，也不引入新依赖。
-     */
-    wallpaperRefreshKey: Int = 0,
     content: @Composable () -> Unit
 ) {
-    val target = if (darkTheme) DarkColorScheme else LightColorScheme
 
-    // 关键：不在两套方案之间硬切，而是对颜色做补间，消除切换时的生硬感。
-    val colorScheme = animateColorScheme(target)
-
-    // 壁纸提取：两个开关都关时完全不碰 WallpaperManager
     val context = LocalContext.current
-    val wallpaper = remember(wallpaperMood, accentFromWallpaper, wallpaperRefreshKey) {
-        if (wallpaperMood || accentFromWallpaper) {
-            WallpaperTint.get(context)
-        } else {
-            WallpaperTint.Result(null, null)
-        }
-    }
+    remember { AuroraStore.init(context); true }
 
-    val baseTokens = if (darkTheme) DarkTokens else LightTokens
-    // 壁纸强调色由 WallpaperTint 约束明度/饱和度后替换 accent；
-    // accentInk 不跟着换（用户主动开启的取色，压字对比度按其约束走）。
-    val rawTokens = if (accentFromWallpaper && wallpaper.accent != null) {
-        baseTokens.copy(accent = wallpaper.accent)
-    } else {
-        baseTokens
+    // 单一进度驱动全部颜色源；初值取当前主题，冷启动不播动画。
+    // 打断时 animateTo 从当前值+当前速度反向，连点不排队不跳变。
+    val mixAnim = remember { Animatable(if (darkTheme) 1f else 0f) }
+    LaunchedEffect(darkTheme) {
+        mixAnim.animateTo(if (darkTheme) 1f else 0f, ThemeSpring)
     }
-    // 壁纸开启 = busy 背景：玻璃整体升到 Mood 档（§12 heavier materials over
-    // busy content），否则壁纸纹理与光斑透过玻璃吃掉其上文字的对比度。
-    val moodTokens = if (wallpaperMood && wallpaper.backdrop != null) {
-        // mood 下交互档升结构档、临时档升交互档，结构档本身已最实不升
-        rawTokens.copy(
-            glass = if (darkTheme) BgGlassMoodDark else BgGlassMoodLight,
-            glassEphemeral = rawTokens.glass,
-        )
-    } else {
-        rawTokens
+    // 组合阶段只读量化后的 mix（24 步）：过渡约 500ms 内整树重组从
+    // 每帧降到约 24 次，防卡顿；光晕在 draw 阶段读原始值保持顺滑。
+    val mixState = remember {
+        derivedStateOf { (mixAnim.value.coerceIn(0f, 1f) * 24f).let { kotlin.math.round(it) / 24f } }
     }
-    // 和 colorScheme 同一个 420ms spec，保证两套颜色源同步过渡
-    val tokens = animateBgColors(moodTokens)
+    val mix = mixState.value
+    val colorScheme = lerpColorScheme(LightColorScheme, DarkColorScheme, mix)
+    val tokens = lerpBgColors(LightTokens, DarkTokens, mix)
 
     val view = LocalView.current
+    // window 背景跟随当前 paper：res 的 windowBackground 只按系统
+    // 明暗选（跟随系统时与首帧对齐），用户强制浅/深与系统相反时，
+    // Compose 首帧后把 window 底色换成实际主题色，过渡/过滚/切后台
+    // 回来不再露出系统档的底色。只在色值变化时换 drawable。
+    var lastWindowBg by remember { mutableStateOf<Int?>(null) }
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as Activity).window
+            val paperArgb = tokens.paper.toArgb()
+            if (lastWindowBg != paperArgb) {
+                lastWindowBg = paperArgb
+                window.setBackgroundDrawable(ColorDrawable(paperArgb))
+            }
             WindowCompat.setDecorFitsSystemWindows(window, false)
             window.statusBarColor = Color.Transparent.toArgb()
             window.navigationBarColor = Color.Transparent.toArgb()
             val insetsController = WindowCompat.getInsetsController(window, view)
-            insetsController.isAppearanceLightStatusBars = !darkTheme
-            insetsController.isAppearanceLightNavigationBars = !darkTheme
+            // 图标明暗跟随过渡中点翻转，不在点击瞬间硬翻
+            val lightBars = mix < 0.5f
+            insetsController.isAppearanceLightStatusBars = lightBars
+            insetsController.isAppearanceLightNavigationBars = lightBars
         }
     }
 
@@ -382,54 +347,10 @@ fun DouyinDownloaderTheme(
                 Modifier
                     .fillMaxSize()
                     .background(tokens.paper)
-                    // 极淡中性柔光：只给液态玻璃「可透之物」，不是主视觉。
-                    // 两团无边界径向光（右上偏冷、左下偏暖，alpha ≤12%），
-                    // 禁止橙色/极光渐变作主视觉的纪律下这是上限。
-                    .drawBehind {
-                        val glowA = if (darkTheme) GlowWarmDark else GlowWarmLight
-                        val glowB = if (darkTheme) GlowAmberDark else GlowAmberLight
-                        val r1 = size.minDimension * 0.9f
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                listOf(glowA, Color.Transparent),
-                                center = Offset(size.width * 0.92f, size.height * 0.02f),
-                                radius = r1,
-                            ),
-                            radius = r1,
-                            center = Offset(size.width * 0.92f, size.height * 0.02f),
-                        )
-                        val r2 = size.minDimension * 0.8f
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                listOf(glowB, Color.Transparent),
-                                center = Offset(size.width * 0.02f, size.height * 0.42f),
-                                radius = r2,
-                            ),
-                            radius = r2,
-                            center = Offset(size.width * 0.02f, size.height * 0.42f),
-                        )
-                    }
             ) {
-                // 壁纸层：48×48 拉伸铺满，等效重度模糊。
-                //
-                // 遮罩比例决定「看不看得出」：
-                //   0.88 → 壁纸只贡献 12%，在浅色壁纸上等于零，用户会以为功能坏了
-                //   0.70 → 贡献 30%，能明显看出色温与构图，同时文字对比度仍然够
-                // 原来写 0.88 过于保守，叠上各 Screen 的不透明底，效果彻底归零。
-                val art = wallpaper.backdrop
-                if (wallpaperMood && art != null) {
-                    Image(
-                        bitmap = art,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .background(tokens.paper.copy(alpha = 0.70f))
-                    )
-                }
+                // 背景层：流动光晕 + 玻璃层，颜色/速度读 AuroraStore（设置页实时预览）
+                val aurora by AuroraStore.config.collectAsState()
+                AuroraBackground(mixProvider = { mixAnim.value }, config = aurora)
                 content()
             }
         }

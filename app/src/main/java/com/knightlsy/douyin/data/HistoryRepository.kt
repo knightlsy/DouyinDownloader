@@ -91,8 +91,29 @@ class HistoryRepository(context: Context) {
      */
     fun getAll(): List<DownloadHistoryItem> = merged("", null)
 
-    fun add(item: DownloadHistoryItem) {
-        dao.insert(HistoryEntity.fromDownloadHistoryItem(item))
+    /**
+     * 写一条历史（同 id REPLACE）。
+     *
+     * [mergeExistingFiles] 为 true（选子集重下）或新文件清单比旧的短
+     * （部分完成补下仍有失败）时与旧清单取并集保留其余文件 —— 直接
+     * REPLACE 会把整条历史的文件清单覆盖成子集，旧文件还在相册里
+     * 历史却找不到了。整作品重下且文件数不少于旧清单时照常覆盖，
+     * 不把上一份的重复文件越积越多。
+     */
+    fun add(item: DownloadHistoryItem, mergeExistingFiles: Boolean = false) {
+        val existing = dao.getById(item.id)?.toDownloadHistoryItem()
+        val merged = if (existing != null &&
+            (mergeExistingFiles ||
+                item.downloadedFiles.size < existing.downloadedFiles.size)
+        ) {
+            item.copy(
+                downloadedFiles = (existing.downloadedFiles + item.downloadedFiles)
+                    .distinct()
+            )
+        } else {
+            item
+        }
+        dao.insert(HistoryEntity.fromDownloadHistoryItem(merged))
         mergedCache = null
     }
 
@@ -115,48 +136,62 @@ class HistoryRepository(context: Context) {
      * 异常往上抛，ViewModel 据此回滚界面（条目 19）。
      */
     fun delete(ids: Set<String>, deleteFiles: Boolean = false): HistoryDeleteResult {
+        // 先按去重键扩展：页面上看到的是合并去重后的一条，同一
+        // (contentId, source, kind) 在 Room/JSONL 里可能还有被藏起来的
+        // 旧记录（导入与本机各一份等）。只删可见 id，刷新后旧记录会
+        // 「复活」。扩展到同键全部原始记录一并删，返回条数仍按可见
+        // 条数计，与页面计数口径一致。
+        val raw = rawItems()
+        val targetKeys = raw.filter { it.id in ids }
+            .map { Triple(it.contentId, effectiveSource(it), effectiveKind(it)) }
+            .toSet()
+        val expanded = raw.filter {
+            Triple(it.contentId, effectiveSource(it), effectiveKind(it)) in targetKeys
+        }
+        val expandedIds = (ids + expanded.map { it.id }).toSet()
         var filesDeleted = 0
         var filesFailed = 0
         if (deleteFiles) {
-            val targets = collectItems(ids)
-            targets.flatMap { it.downloadedFiles }.distinct().forEach { entry ->
+            expanded.flatMap { it.downloadedFiles }.distinct().forEach { entry ->
                 if (HistoryFiles.delete(appContext, entry)) filesDeleted++ else filesFailed++
             }
         }
         // 按 source 分流：id 以 xposed- 开头的记录只存在于 JSONL（不进 Room），
         // 只调 dao 的话删完刷新它们会原样回来。
-        val (moduleIds, roomIds) = ids.partition { it.startsWith("xposed-") }
+        val (moduleIds, roomIds) = expandedIds.partition { it.startsWith("xposed-") }
         if (roomIds.isNotEmpty()) dao.deleteByIds(roomIds)
         if (moduleIds.isNotEmpty()) SharedHistoryStore.removeAll(appContext, moduleIds)
         invalidateModuleCache()
         return HistoryDeleteResult(ids.size, filesDeleted, filesFailed)
     }
 
+    /** 两源全部原始记录（未去重），删除扩展与计数统一口径用。 */
+    private fun rawItems(): List<DownloadHistoryItem> {
+        val local = dao.getPage("", null, Int.MAX_VALUE, 0)
+            .map { enrichStoredItem(it.toDownloadHistoryItem()) }
+        return local + remoteCached()
+    }
+
     /** 清空全部记录，可选同时删本地文件。语义同 [delete]。 */
     fun clear(deleteFiles: Boolean = false): HistoryDeleteResult {
         var filesDeleted = 0
         var filesFailed = 0
-        val all = if (deleteFiles) getAll() else emptyList()
+        // 删文件覆盖全部原始记录（含被去重藏起来的旧记录的文件），
+        // 条数则按合并口径（见下）
+        val all = if (deleteFiles) rawItems() else emptyList()
         if (deleteFiles) {
             all.flatMap { it.downloadedFiles }.distinct().forEach { entry ->
                 if (HistoryFiles.delete(appContext, entry)) filesDeleted++ else filesFailed++
             }
         }
-        val count = dao.count() + remoteCached().size
+        // 条数按合并去重后的口径计，与页面 totalCount（getAll().size）
+        // 一致；原来 dao.count()+模块原始行数会把被去重藏起来的旧
+        // 记录也算进去，「共 N 条」与「已清空 M 条」对不上。
+        val count = getAll().size
         dao.deleteAll()
         SharedHistoryStore.clear(appContext)
         invalidateModuleCache()
         return HistoryDeleteResult(count, filesDeleted, filesFailed)
-    }
-
-    /** 按 id 收集完整条目（含未加载到 UI 的），删文件时要拿到 downloadedFiles。 */
-    private fun collectItems(ids: Set<String>): List<DownloadHistoryItem> {
-        val (moduleIds, roomIds) = ids.partition { it.startsWith("xposed-") }
-        val local = if (roomIds.isEmpty()) emptyList()
-        else dao.getByIds(roomIds).map { enrichStoredItem(it.toDownloadHistoryItem()) }
-        val remote = if (moduleIds.isEmpty()) emptyList()
-        else remoteCached().filter { it.id in moduleIds }
-        return local + remote
     }
 }
 

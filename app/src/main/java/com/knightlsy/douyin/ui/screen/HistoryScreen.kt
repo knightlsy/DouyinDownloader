@@ -6,6 +6,7 @@ import com.knightlsy.douyin.ui.components.BgConfirmSheet
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -82,10 +83,17 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -102,6 +110,7 @@ import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.data.HistoryFiles
 import com.knightlsy.douyin.data.ModuleHistoryReader
 import com.knightlsy.douyin.ui.components.BgHair
+import com.knightlsy.douyin.ui.components.openAuthorHome
 import com.knightlsy.douyin.ui.components.bgGlassSurface
 import com.knightlsy.douyin.ui.components.pressFeedbackOnly
 import com.knightlsy.douyin.ui.components.pressable
@@ -127,7 +136,7 @@ import java.util.Locale
  * 历史（新 UI 样机）：大标题 + 总数、液态玻璃搜索胶囊、类型 chips + 选择、
  * 细线分隔条目、详情底部面板、清空历史。
  *
- * 单击条目开详情面板（复制链接 / 重新保存 / 删除，文件还在时可查看内容）；
+ * 单击条目开详情面板（复制链接 / 重新解析下载 / 删除，文件还在时可查看内容）；
  * 长按或点「选择」进多选，选择圈与操作条平滑出现。
  * 本地文件已不存在的条目行内标红字状态，详情里走重新解析。
  */
@@ -228,13 +237,95 @@ fun HistoryScreen(
 
     LaunchedEffect(Unit) { viewModel.loadHistory() }
 
+    // 多选时返回键先退多选，不直接离开历史页（本 handler 在导航层
+    // BackHandler 之后注册，dispatcher 后注册先响应）
+    BackHandler(enabled = isSelectMode) { viewModel.exitSelectMode() }
+
     /* 搜索 + 类型过滤下推数据层（分页后 UI 只有已加载页，本地过滤会漏）。
-       输入框本地文本 rememberSaveable，敲字防抖 300ms 才查。 */
+       输入框本地文本 rememberSaveable，敲字防抖 300ms 才查。
+       搜索与多选互斥：多选期间搜索框/类型 chips 禁用（过滤范围在
+       操作条明示，全选只选过滤子集）；改过滤会清选中，进多选前先
+       把防抖未落地的搜索词立即落地，避免进多选后被防抖清掉选中。 */
     var searchQuery by rememberSaveable { mutableStateOf(vmQuery) }
-    LaunchedEffect(searchQuery) {
+    LaunchedEffect(searchQuery, isSelectMode) {
+        if (isSelectMode) return@LaunchedEffect
         if (searchQuery == viewModel.query.value) return@LaunchedEffect
         delay(300)
         viewModel.setFilter(searchQuery, viewModel.typeFilter.value)
+    }
+    // TextFieldValue 保光标（同链接输入框）：String 版外部回写
+    // （作者名搜索、清除）会把光标甩尾，改中间字符没法改。
+    var searchField by remember {
+        mutableStateOf(TextFieldValue(searchQuery, TextRange(searchQuery.length)))
+    }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery != searchField.text) {
+            val old = searchField
+            searchField = if (searchQuery.isNotEmpty() && old.text.contains(searchQuery)) {
+                TextFieldValue(
+                    searchQuery,
+                    TextRange(
+                        old.selection.start.coerceIn(0, searchQuery.length),
+                        old.selection.end.coerceIn(0, searchQuery.length),
+                    ),
+                )
+            } else {
+                TextFieldValue(searchQuery, TextRange(searchQuery.length))
+            }
+        }
+    }
+    // 进多选统一入口：先落地未防抖的搜索词，再进多选
+    val enterSelectMode: () -> Unit = {
+        if (searchQuery != viewModel.query.value) {
+            viewModel.setFilter(searchQuery, viewModel.typeFilter.value)
+        }
+        focusManager.clearFocus()
+        viewModel.enterSelectMode()
+    }
+
+    // 查看/分享共用：先 IO resolve 出尚存文件并校准缺失数，
+    // 全缺时只提示不打开空查看器/空分享（详情 pill 与行封面直达共用）。
+    val viewHistoryItem: (DownloadHistoryItem) -> Unit = { shown ->
+        scope.launch {
+            try {
+                val existing = withContext(Dispatchers.IO) {
+                    shown.downloadedFiles.mapNotNull { entry ->
+                        HistoryFiles.resolve(context, entry)
+                    }
+                }
+                missingCounts = missingCounts +
+                    (shown.id to (shown.downloadedFiles.size - existing.size))
+                if (existing.isEmpty()) {
+                    AppToast.show("本地文件已不存在")
+                } else {
+                    detailItem = null
+                    viewingItem = shown.copy(downloadedFiles = existing)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+    val shareHistoryItem: (DownloadHistoryItem) -> Unit = { shown ->
+        scope.launch {
+            try {
+                val existing = withContext(Dispatchers.IO) {
+                    shown.downloadedFiles.mapNotNull { entry ->
+                        HistoryFiles.resolve(context, entry)
+                    }
+                }
+                missingCounts = missingCounts +
+                    (shown.id to (shown.downloadedFiles.size - existing.size))
+                if (existing.isEmpty()) {
+                    AppToast.show("本地文件已不存在，无法分享")
+                } else {
+                    // 部分缺失只分享尚存的；不关详情，分享面板返回后还在
+                    shareHistoryFiles(context, shown, existing)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
     }
 
     // 滚动接近底部（还剩 10 条）时取下一页
@@ -295,6 +386,24 @@ fun HistoryScreen(
                             fontSize = 12.sp,
                             color = scheme.onSurfaceVariant,
                         )
+                        // compact 时底部清空条让位，入口收进标题行右侧，不丢功能
+                        if (hasAny && !isSelectMode) {
+                            Spacer(Modifier.weight(1f))
+                            Box(
+                                Modifier
+                                    .heightIn(min = 44.dp)
+                                    .pressable(onClick = { showClearDialog = true })
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "清空历史",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = c.danger,
+                                )
+                            }
+                        }
                     }
                 } else {
                     Text(
@@ -335,18 +444,30 @@ fun HistoryScreen(
                     Box(Modifier.weight(1f)) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = "搜索标题或作者",
+                                text = if (isSelectMode) "多选中，退出后可搜索"
+                                else "搜索标题或作者",
                                 fontSize = 14.sp,
                                 color = c.ink3,
                             )
                         }
                         BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
+                            value = searchField,
+                            onValueChange = { newValue ->
+                                searchField = newValue
+                                if (newValue.text != searchQuery) {
+                                    searchQuery = newValue.text
+                                }
+                            },
+                            // 多选期间禁用：改搜索会清选中，与多选打架
+                            enabled = !isSelectMode,
                             singleLine = true,
                             textStyle = TextStyle(
                                 fontSize = 14.sp,
-                                color = scheme.onSurface,
+                                color = if (isSelectMode) {
+                                    scheme.onSurfaceVariant
+                                } else {
+                                    scheme.onSurface
+                                },
                             ),
                             cursorBrush = SolidColor(scheme.onSurface),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -360,12 +481,12 @@ fun HistoryScreen(
                         )
                     }
                     // 清除键有内容才出现；槽位常驻，文本区宽度不突缩
-                    Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
-                        if (searchQuery.isNotEmpty()) {
-                            // 可点区扩满 36dp 槽位，视觉圆仍 26dp 不变
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        if (searchQuery.isNotEmpty() && !isSelectMode) {
+                            // 可点区扩满 44dp 槽位（触控下限），视觉圆仍 26dp 不变
                             Box(
                                 Modifier
-                                    .size(36.dp)
+                                    .size(44.dp)
                                     .clip(CircleShape)
                                     .pressable(
                                         onClick = { searchQuery = "" },
@@ -406,19 +527,32 @@ fun HistoryScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        HistoryChip("全部", vmTypeFilter == null) {
+                        // 多选期间类型 chips 禁用（同搜索框互斥）
+                        HistoryChip("全部", vmTypeFilter == null, enabled = !isSelectMode) {
                             viewModel.setFilter(searchQuery, null)
                         }
-                        HistoryChip("视频", vmTypeFilter == ContentType.VIDEO) {
+                        HistoryChip(
+                            "视频", vmTypeFilter == ContentType.VIDEO,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.VIDEO)
                         }
-                        HistoryChip("图集", vmTypeFilter == ContentType.IMAGE_COLLECTION) {
+                        HistoryChip(
+                            "图集", vmTypeFilter == ContentType.IMAGE_COLLECTION,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.IMAGE_COLLECTION)
                         }
-                        HistoryChip("实况", vmTypeFilter == ContentType.LIVE) {
+                        HistoryChip(
+                            "实况", vmTypeFilter == ContentType.LIVE,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.LIVE)
                         }
-                        HistoryChip("音频", vmTypeFilter == ContentType.AUDIO) {
+                        HistoryChip(
+                            "音频", vmTypeFilter == ContentType.AUDIO,
+                            enabled = !isSelectMode,
+                        ) {
                             viewModel.setFilter(searchQuery, ContentType.AUDIO)
                         }
                     }
@@ -428,7 +562,7 @@ fun HistoryScreen(
                         selected = false,
                     ) {
                         if (isSelectMode) viewModel.exitSelectMode()
-                        else viewModel.enterSelectMode()
+                        else enterSelectMode()
                     }
                 }
 
@@ -465,10 +599,6 @@ fun HistoryScreen(
                                 contentColor = c.paper,
                                 enabled = selectedIds.isNotEmpty(),
                             ) { showDeleteDialog = true }
-                            HistoryPillButton(
-                                text = "取消",
-                                modifier = Modifier.weight(1f),
-                            ) { viewModel.exitSelectMode() }
                         }
                         // 过滤生效时点明全选范围只是子集
                         if (vmQuery.isNotBlank() || vmTypeFilter != null) {
@@ -493,14 +623,45 @@ fun HistoryScreen(
 
             if (vmError != null && !(loadError != null && items.isEmpty())) {
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    text = vmError ?: "",
-                    fontSize = 12.sp,
-                    color = c.danger,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = BgSpace.gutter),
-                )
+                // 错误行带重试：文案说「点重试」就得真有重试键，
+                // 重试 = 重新读历史（loadHistory 先清错误再查）
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = BgSpace.gutter),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = vmError ?: "",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = c.danger,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(1.dp, c.danger.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                            .pressable(
+                                onClick = { viewModel.loadHistory() },
+                                pressedScale = 0.94f,
+                            )
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "重试",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = c.danger,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
 
             /* ── 列表三态 ── */
@@ -548,11 +709,12 @@ fun HistoryScreen(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 96.dp),
                     ) {
                         items(items, key = { it.id }) { item ->
                             HistoryItemRow(
                                 item = item,
+                                query = searchQuery,
                                 isSelected = item.id in selectedIds,
                                 isSelectMode = isSelectMode,
                                 missingCount = missingCounts[item.id] ?: 0,
@@ -570,10 +732,26 @@ fun HistoryScreen(
                                 },
                                 onLongClick = {
                                     if (!isSelectMode) {
-                                        viewModel.enterSelectMode()
+                                        enterSelectMode()
                                         viewModel.toggleSelect(item.id)
                                     } else {
                                         viewModel.toggleSelect(item.id)
+                                    }
+                                },
+                                onCoverClick = {
+                                    val missing = missingCounts[item.id] ?: 0
+                                    when {
+                                        // 多选时封面点击仍是勾选，不直达查看
+                                        isSelectMode -> viewModel.toggleSelect(item.id)
+                                        // 已知无本地文件：开详情看说明/重下，
+                                        // 不直达一个必然空的查看器
+                                        item.downloadedFiles.isEmpty() ||
+                                            missing >= item.downloadedFiles.size -> {
+                                            detailConfirmDelete = false
+                                            detailItem = item
+                                            lastDetailItem = item
+                                        }
+                                        else -> viewHistoryItem(item)
                                     }
                                 },
                             )
@@ -684,28 +862,15 @@ fun HistoryScreen(
                                     viewModel.exitSelectMode()
                                     onReparse(shown.originalUrl)
                                 },
-                                onView = {
-                                    scope.launch {
-                                        try {
-                                            val existing = withContext(Dispatchers.IO) {
-                                                shown.downloadedFiles.mapNotNull { entry ->
-                                                    HistoryFiles.resolve(context, entry)
-                                                }
-                                            }
-                                            // 查看时顺手校准状态（全缺/部分缺）
-                                            missingCounts = missingCounts +
-                                                (shown.id to
-                                                    (shown.downloadedFiles.size - existing.size))
-                                            if (existing.isEmpty()) {
-                                                AppToast.show("本地文件已不存在")
-                                            } else {
-                                                detailItem = null
-                                                viewingItem =
-                                                    shown.copy(downloadedFiles = existing)
-                                            }
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        }
+                                onView = { viewHistoryItem(shown) },
+                                onShare = { shareHistoryItem(shown) },
+                                onAuthorClick = {
+                                    if (shown.authorSecUid.isNotBlank()) {
+                                        openAuthorHome(context, shown.authorSecUid)
+                                    } else {
+                                        // 无 sec_uid：作者名填入搜索框，复用防抖过滤；关详情
+                                        searchQuery = shown.author
+                                        detailItem = null
                                     }
                                 },
                                 onDelete = { deleteFiles ->
@@ -817,6 +982,101 @@ private fun copyToClipboard(context: Context, text: String) {
     cm.setPrimaryClip(ClipData.newPlainText("douyin-link", text))
 }
 
+/**
+ * 搜索高亮：标题/作者行里与 query 匹配的片段（不分大小写、全量出现）
+ * 用主题 accent 色 + 淡底 + 加粗标出；无 query 原样返回。
+ * accent 是黑白主色，只换字色与正文几乎无差，故叠淡底才看得见。
+ */
+private fun highlightedText(text: String, query: String, accent: Color): AnnotatedString {
+    val q = query.trim()
+    if (q.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        var start = 0
+        while (true) {
+            val idx = text.indexOf(q, start, ignoreCase = true)
+            if (idx < 0) {
+                append(text.substring(start))
+                break
+            }
+            append(text.substring(start, idx))
+            withStyle(
+                SpanStyle(
+                    color = accent,
+                    background = accent.copy(alpha = 0.14f),
+                    fontWeight = FontWeight.ExtraBold,
+                )
+            ) {
+                append(text.substring(idx, idx + q.length))
+            }
+            start = idx + q.length
+        }
+    }
+}
+
+/**
+ * 分享历史文件（同 TaskCard.openTaskFile 的 Uri 逻辑）：
+ * content:// 直用，旧式路径经 FileProvider；单文件 SEND、多文件
+ * SEND_MULTIPLE。[files] 是已 resolve 的尚存文件（部分缺失只分享这些）。
+ */
+private fun shareHistoryFiles(
+    context: Context,
+    item: DownloadHistoryItem,
+    files: List<String>,
+) {
+    val uris = files.mapNotNull { entry ->
+        when {
+            entry.startsWith("content://") -> android.net.Uri.parse(entry)
+            entry.startsWith("/") -> runCatching {
+                androidx.core.content.FileProvider.getUriForFile(
+                    context, "${context.packageName}.fileprovider", java.io.File(entry)
+                )
+            }.getOrNull()
+            else -> null
+        }
+    }
+    if (uris.isEmpty()) {
+        AppToast.show("文件位置不可用")
+        return
+    }
+    val mime = when (item.contentType) {
+        ContentType.VIDEO -> "video/*"
+        ContentType.IMAGE_COLLECTION -> "image/*"
+        ContentType.AUDIO -> "audio/*"
+        // 实况可能是图+视频混合，多文件不写死 image/* 免得目标应用拒收
+        ContentType.LIVE -> if (uris.size > 1) "*/*" else "image/*"
+    }
+    val intent = if (uris.size == 1) {
+        android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(android.content.Intent.EXTRA_STREAM, uris.first())
+        }
+    } else {
+        android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mime
+            putParcelableArrayListExtra(
+                android.content.Intent.EXTRA_STREAM,
+                ArrayList(uris),
+            )
+        }
+    }
+    intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    // 多文件时 FLAG 只覆盖 data，EXTRA_STREAM 里的每个 Uri 靠 ClipData 授权
+    intent.clipData = ClipData(
+        "分享文件",
+        arrayOf(mime),
+        ClipData.Item(uris.first()),
+    ).apply {
+        uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+    }
+    runCatching {
+        context.startActivity(
+            android.content.Intent.createChooser(intent, "分享")
+        )
+    }.onFailure {
+        AppToast.show("没有可用的应用分享这个文件")
+    }
+}
+
 /** 搜索放大镜（图标包只有核心集，自绘避免引 extended）。 */
 @Composable
 private fun SearchGlyph(color: Color) {
@@ -843,12 +1103,14 @@ private fun SearchGlyph(color: Color) {
 private fun HistoryChip(
     text: String,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     Box(
         Modifier
             .heightIn(min = 44.dp)
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(RoundedCornerShape(999.dp))
             .then(
                 if (selected) Modifier.background(scheme.primary)
@@ -862,7 +1124,7 @@ private fun HistoryChip(
                 role = Role.Tab
                 this.selected = selected
             }
-            .pressable(onClick = onClick)
+            .pressable(onClick = onClick, enabled = enabled)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1004,18 +1266,23 @@ private fun SelectCircle(checked: Boolean) {
 @Composable
 private fun HistoryItemRow(
     item: DownloadHistoryItem,
+    /** 当前搜索词，标题/作者行高亮匹配片段；空 = 不高亮。 */
+    query: String,
     isSelected: Boolean,
     isSelectMode: Boolean,
     /** 缺失文件数：0 全在，== 文件总数 全没了，中间值部分缺失。 */
     missingCount: Int,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    /** 封面单击：非多选直达查看内容，多选仍勾选（调用方分流）。 */
+    onCoverClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
     val c = LocalBgColors.current
     val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     val rowInteraction = remember { MutableInteractionSource() }
+    val coverInteraction = remember { MutableInteractionSource() }
     val typeLabel = typeLabelOf(item.contentType)
 
     // 选择圈宽度 0→24dp 平滑撑开（样机 .check 的 width 过渡），行内容不跳
@@ -1057,14 +1324,33 @@ private fun HistoryItemRow(
                 }
             }
 
-            HistoryCover(item = item, typeLabel = typeLabel)
+            // 封面单独可点（46×58 触控区够大）：单击直达查看，
+            // 长按仍走行长按进多选，不被封面吞掉
+            Box(
+                Modifier
+                    .semantics {
+                        contentDescription =
+                            if (isSelectMode) "选择这条记录" else "查看内容"
+                    }
+                    .combinedClickable(
+                        interactionSource = coverInteraction,
+                        indication = null,
+                        onClick = onCoverClick,
+                        onLongClick = onLongClick,
+                    )
+                    .pressFeedbackOnly(coverInteraction, pressedScale = 0.96f)
+            ) {
+                HistoryCover(item = item, typeLabel = typeLabel)
+            }
 
             Spacer(Modifier.width(13.dp))
 
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = item.title.ifBlank { "无标题" },
+                        text = highlightedText(
+                            item.title.ifBlank { "无标题" }, query, c.accent,
+                        ),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         color = scheme.onSurface,
@@ -1083,10 +1369,14 @@ private fun HistoryItemRow(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = buildString {
-                        append("@${item.author.ifBlank { "未知作者" }} · $typeLabel · ")
-                        append(timeFormat.format(Date(item.downloadTime)))
-                    },
+                    text = highlightedText(
+                        buildString {
+                            append("@${item.author.ifBlank { "未知作者" }} · $typeLabel · ")
+                            append(timeFormat.format(Date(item.downloadTime)))
+                        },
+                        query,
+                        c.accent,
+                    ),
                     fontSize = 11.5.sp,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1208,7 +1498,7 @@ private fun HistoryCoverFallback(typeLabel: String) {
 }
 
 /**
- * 详情底部面板：条目摘要 + 复制链接 / 重新保存（文件不存在时「重新解析」）/ 删除。
+ * 详情底部面板：条目摘要 + 复制链接 / 重新解析下载 / 删除。
  * 删除先切到面板内确认态（含同时删除本地文件勾选，默认不勾）。
  * 文件还在时另有「查看内容」入口（旧版单击直达查看器，保留能力）。
  */
@@ -1224,6 +1514,9 @@ private fun HistoryDetailSheet(
     onCopyLink: () -> Unit,
     onResave: () -> Unit,
     onView: () -> Unit,
+    onShare: () -> Unit,
+    /** 作者名点击：以作者名搜索（作者为空时不触发）。 */
+    onAuthorClick: () -> Unit,
     onDelete: (deleteFiles: Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1296,30 +1589,77 @@ private fun HistoryDetailSheet(
                         }
                     }
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "@${item.author.ifBlank { "未知作者" }} · $typeLabel · " +
-                            timeFormat.format(Date(item.downloadTime)) +
-                            when {
-                                fileMissing -> " · 文件已不存在"
-                                partiallyMissing ->
-                                    " · 部分文件已不存在（缺 $missingCount/${item.downloadedFiles.size}）"
-                                else -> ""
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // 作者名可点 → 有 sec_uid 进主页，否则以作者名搜索
+                        if (item.author.isNotBlank()) {
+                            Text(
+                                text = "@${item.author}",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = c.accent,
+                                textDecoration = TextDecoration.Underline,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .pressable(onClick = onAuthorClick)
+                                    .padding(horizontal = 2.dp, vertical = 6.dp),
+                            )
+                        } else {
+                            Text(
+                                text = "@未知作者",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        Text(
+                            text = " · $typeLabel · " +
+                                timeFormat.format(Date(item.downloadTime)),
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    if (fileMissing || partiallyMissing) {
+                        // 缺失说明独占一行不被省略号截掉；分享 pill 也
+                        // 因此不显示（全缺）/只分享尚存（部分缺）
+                        Text(
+                            text = if (fileMissing) {
+                                "文件已不存在"
+                            } else {
+                                "部分文件已不存在（缺 $missingCount/${item.downloadedFiles.size}）"
                             },
-                        fontSize = 11.5.sp,
-                        color = scheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 
+            // 查看 + 分享并排（原查看整宽一行拆两半，不新增行高）；
+            // 仅记录/文件全缺时整行不显示，元信息已说明原因
             if (!recordOnly && !fileMissing) {
                 Spacer(Modifier.height(14.dp))
-                HistoryPillButton(
-                    text = "查看内容",
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = onView,
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HistoryPillButton(
+                        text = "查看内容",
+                        modifier = Modifier.weight(1f),
+                        onClick = onView,
+                    )
+                    HistoryPillButton(
+                        text = "分享",
+                        modifier = Modifier.weight(1f),
+                        onClick = onShare,
+                    )
+                }
             }
 
             Spacer(Modifier.height(10.dp))
@@ -1331,7 +1671,7 @@ private fun HistoryDetailSheet(
                     onClick = onCopyLink,
                 )
                 HistoryPillButton(
-                    text = if (fileMissing || recordOnly) "重新解析" else "重新保存",
+                    text = "重新解析下载",
                     modifier = Modifier.weight(1f),
                     enabled = hasUrl,
                     onClick = onResave,

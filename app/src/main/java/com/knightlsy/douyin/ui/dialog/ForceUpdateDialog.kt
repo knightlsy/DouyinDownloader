@@ -339,7 +339,7 @@ fun ForceUpdateDialog(
                                     lines.isNotEmpty() -> "暂不可用"
                                     else -> "最快线路"
                                 },
-                                latencyMs = fastest?.latencyMs,
+                                speedKbps = fastest?.speedKbps,
                                 isFastest = false,
                                 selected = selectedLineUrl == null,
                                 enabled = !busy,
@@ -351,7 +351,7 @@ fun ForceUpdateDialog(
                                     LineRow(
                                         name = name,
                                         detail = if (probingLines) "测速中…" else "未测速",
-                                        latencyMs = null,
+                                        speedKbps = null,
                                         isFastest = false,
                                         selected = false,
                                         enabled = false,
@@ -368,7 +368,7 @@ fun ForceUpdateDialog(
                                         } else {
                                             "${line.detail} · 不可用"
                                         },
-                                        latencyMs = line.latencyMs,
+                                        speedKbps = line.speedKbps,
                                         isFastest = fastest?.url == line.url,
                                         selected = selectedLineUrl == line.url,
                                         enabled = !busy && line.available,
@@ -707,7 +707,9 @@ internal fun NotesContent(notes: String) {
 private fun LineRow(
     name: String,
     detail: String,
-    latencyMs: Long?,
+    // 显示实测速度：原 latencyMs 是拉完 128KB 样本的总耗时，
+    // 标成 ms 会被当成延迟，和速度快慢对不上
+    speedKbps: Long?,
     isFastest: Boolean,
     selected: Boolean,
     enabled: Boolean,
@@ -754,9 +756,9 @@ private fun LineRow(
                 color = cs.onSurfaceVariant,
             )
         }
-        if (latencyMs != null) {
+        if (speedKbps != null) {
             Text(
-                text = "$latencyMs ms",
+                text = "约 %.1f MB/s".format(speedKbps / 1024.0),
                 fontSize = 12.5.sp,
                 color = cs.onSurfaceVariant,
             )

@@ -395,8 +395,13 @@ final class VideoDownloader {
                 message = "功能总开关已关闭，下载已取消";
             } else {
                 title = "下载失败";
-                message = "下载失败" + (finalResult.error == null
-                        ? "，请稍后重试" : "：" + finalResult.error);
+                // error 已是 describe() 的人话（含下一步）；通用文案
+                // 本身带「下载失败」前缀，不再叠一层
+                message = finalResult.error == null
+                        ? "下载失败，请稍后重试"
+                        : finalResult.error.startsWith("下载失败")
+                        ? finalResult.error
+                        : "下载失败：" + finalResult.error;
             }
             String finalTitle = title;
             String finalMessage = message;
@@ -2140,13 +2145,79 @@ final class VideoDownloader {
         return cleaned.isEmpty() ? fallback : cleaned;
     }
 
-    private static String describe(Throwable error) {
-        if (error == null) return "未知错误";
-        String message = error.getMessage();
-        if (message == null || message.isBlank()) {
-            return error.getClass().getSimpleName();
+    /**
+     * 失败原因的人话版（终态通知/Toast 用）：原始异常只进日志，
+     * 不把 "HTTP 403"、SocketTimeoutException 之类甩给用户。
+     * 每类都带下一步：网络→检查网络重试；地址过期/403→重新打开
+     * 作品再下；其余→下载失败，可重试。已经是人话的中文消息
+     * （总开关已关闭、无法在相册目录创建文件等）原样保留，
+     * 只截掉括号里的原始细节。评论媒体下载共用同一口径。
+     */
+    static String describe(Throwable error) {
+        if (error == null) {
+            return "下载失败，可重试";
         }
-        return message;
+        // 沿 cause 链收集类名+消息：外层常被包装成 IOException(人话, cause)
+        StringBuilder haystack = new StringBuilder();
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            haystack.append(t.getClass().getSimpleName()).append(' ');
+            if (t.getMessage() != null) {
+                haystack.append(t.getMessage()).append(' ');
+            }
+            if (t.getCause() == t) {
+                break;
+            }
+        }
+        String raw = haystack.toString();
+        String lower = raw.toLowerCase(Locale.ROOT);
+        String human;
+        if (raw.contains("403") || raw.contains("401") || raw.contains("410")
+                || lower.contains("expired") || raw.contains("已过期")) {
+            // 已是映射后文案时同样命中，重复 describe 幂等
+            human = "下载地址已过期，重新打开作品再下载";
+        } else if (lower.contains("unknownhost")
+                || lower.contains("connectexception")
+                || lower.contains("sockettimeout")
+                || lower.contains("socketexception")
+                || lower.contains("sslexception")
+                || lower.contains("interruptedioexception")
+                || lower.contains("timed out") || lower.contains("timeout")
+                || lower.contains("unable to resolve host")
+                || lower.contains("failed to connect")
+                || lower.contains("connection reset")
+                || raw.contains("网络")) {
+            human = "网络不稳定，检查网络后重试";
+        } else if (raw.contains("HTTP 5") || raw.contains("HTTP 429")) {
+            human = "服务器暂时不可用，稍后重试";
+        } else {
+            String message = error.getMessage();
+            if (message != null && containsCjk(message)
+                    && !message.contains("HTTP")
+                    && !message.contains("Exception")) {
+                // 本来就是人话：截掉「（原始细节）」尾巴后保留
+                int paren = message.indexOf('（');
+                human = (paren > 0 ? message.substring(0, paren) : message).trim();
+                if (human.isEmpty()) {
+                    human = "下载失败，可重试";
+                }
+            } else {
+                human = "下载失败，可重试";
+            }
+        }
+        if (!human.equals(error.getMessage())) {
+            Log.w(DouyinModule.TAG, "下载失败原始错误：" + raw.trim());
+        }
+        return human;
+    }
+
+    private static boolean containsCjk(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= '\u4e00' && c <= '\u9fff') {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void showToast(Context context, String message) {
@@ -2482,9 +2553,38 @@ final class VideoDownloader {
     }
 
     /**
+     * 终态通知能不能真的被用户看到：通知总开关关着、或「下载完成」
+     * 渠道被设为不显示（IMPORTANCE_NONE）时，notify() 不抛错也
+     * 不显示——此前这种情况下完成/失败终态静默消失。
+     * areNotificationsEnabled API 24+、getNotificationChannel API 26+，
+     * minSdk 26 可直接用，渠道查询仍按现有代码习惯守 O。
+     */
+    private static boolean notificationsVisible(NotificationManager nm) {
+        try {
+            if (!nm.areNotificationsEnabled()) {
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel =
+                        nm.getNotificationChannel(DONE_CHANNEL);
+                if (channel != null
+                        && channel.getImportance()
+                        == NotificationManager.IMPORTANCE_NONE) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Throwable error) {
+            Log.w(DouyinModule.TAG, "check notifications visible failed", error);
+            return true;
+        }
+    }
+
+    /**
      * 结束时收掉进度通知与 Toast，发唯一 ID 的终态通知。
      * 成功时点击打开落盘文件（查不到文件就打开 Download 目录）。
-     * 通知发不出去则退回 Toast，保证用户至少能看到结果。
+     * 通知被关（总开关/渠道）或发不出去则退回 Toast 报终态，
+     * 保证用户至少能看到结果。
      */
     private static void finishProgress(
             Context context, DownloadTask task,
@@ -2503,6 +2603,12 @@ final class VideoDownloader {
             }
             if (task != null) {
                 nm.cancel(task.ongoingNotifyId());
+            }
+            if (!notificationsVisible(nm)) {
+                // 通知被关：终态改走 Toast（标题+消息，消息已带标题不重复）
+                showToast(context, message.startsWith(title)
+                        ? message : title + "：" + message);
+                return;
             }
             int doneId = task != null
                     ? task.doneNotifyId()

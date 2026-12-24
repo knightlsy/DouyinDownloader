@@ -62,11 +62,11 @@ class DouyinParserTest {
     }
 
     @Test
-    fun `目标id不存在时选第一个带有效url的item`() {
-        // contentId 匹配不上（推荐流场景）：跳过无 url 的，选第一个有效的
+    fun `目标id不存在时返回null不取推荐流item`() {
+        // contentId 匹配不上（推荐流场景）：只认精确匹配，
+        // 不兜底取第一个带 url 的 item（那是别人的作品，下了就是下错）
         val routerJson = """{"loaderData":{"videoInfoRes":{"item_list":[$strippedItemJson,$videoItemJson]}}}"""
-        val info = DouyinParser.parseRouterData(routerJson, "0000000000000000000")
-        assertEquals(targetId, (info as ContentInfo.Video).id)
+        assertNull(DouyinParser.parseRouterData(routerJson, "0000000000000000000"))
     }
 
     @Test
@@ -155,15 +155,12 @@ class DouyinParserTest {
     }
 
     @Test
-    fun `数组内目标id优先且跳过无url项`() {
+    fun `数组内目标id优先且不命中返回null`() {
         val json = "[$strippedItemJson,$videoItemJson]"
         // contentId 命中 → 选目标
         assertEquals(targetId, (DouyinParser.parseItemList(json, targetId) as ContentInfo.Video).id)
-        // contentId 不命中 → 选第一个带 url 的（跳过剥空 item）
-        assertEquals(
-            targetId,
-            (DouyinParser.parseItemList(json, "0000000000000000000") as ContentInfo.Video).id
-        )
+        // contentId 不命中 → 返回 null，不兜底取第一个带 url 的
+        assertNull(DouyinParser.parseItemList(json, "0000000000000000000"))
     }
 
     @Test
@@ -172,7 +169,7 @@ class DouyinParserTest {
     }
 
     @Test
-    fun `包裹结构item_list取第一个item`() {
+    fun `包裹结构item_list精确匹配解析`() {
         // WebView 通道的 iteminfo 来源：{"item_list":[...]} 外面还套着状态码等字段
         val json = """{"status_code":0,"item_list":[$videoItemJson],"extra":true}"""
         assertEquals(targetId, (DouyinParser.parseItemList(json, targetId) as ContentInfo.Video).id)
@@ -197,17 +194,18 @@ class DouyinParserTest {
     }
 
     @Test
-    fun `包裹结构目标不存在时退回第一个有效item`() {
-        // contentId 匹配不上（推荐流场景）：不能返回 null，退回第一个带 url 的 item
+    fun `包裹结构目标不存在时返回null`() {
+        // contentId 匹配不上（推荐流场景）：只认精确匹配，不退回第一个有效 item
         val json = """{"item_list":[${videoItem("B")},${videoItem("A")}]}"""
-        assertEquals("B", (DouyinParser.parseItemList(json, "X") as ContentInfo.Video).id)
+        assertNull(DouyinParser.parseItemList(json, "X"))
     }
 
     @Test
-    fun `包裹结构目标不存在且首位无url时跳过剥空item`() {
-        // 首位是风控剥空的推荐流 item：第二级 fallback 要跳过它选第一个有效的
+    fun `包裹结构目标不存在且首位无url时返回null`() {
+        // 首位是风控剥空的推荐流 item、次位是别人的有效 item：
+        // 两者都不是目标，返回 null，不跳过剥空项去取次位
         val json = """{"item_list":[$strippedItemJson,${videoItem("A")}]}"""
-        assertEquals("A", (DouyinParser.parseItemList(json, "X") as ContentInfo.Video).id)
+        assertNull(DouyinParser.parseItemList(json, "X"))
     }
 
     @Test
