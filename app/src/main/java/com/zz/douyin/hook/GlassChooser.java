@@ -230,7 +230,7 @@ final class GlassChooser {
             GlassStyle.animateIn(column, density);
             return dialog;
         } catch (Throwable error) {
-            Log.w(TAG, "glass chooser failed, caller falls back to AlertDialog", error);
+            Log.i(TAG, "glass chooser failed, caller falls back to AlertDialog", error);
             dismissQuietly(dialog);
             return null;
         }

@@ -15,8 +15,12 @@ import android.os.Build;
  * versionName 不变、versionCode 变（410601→410701）的情况。
  *
  * <p>未命中的版本：{@link #active()} 返回 {@link #FALLBACK}（名字取最近
- * 一版的核对结果，注入代码另有签名兜底），并由调用方记日志带上
- * versionCode，方便下次补档案。
+ * 一版的核对结果，注入代码另有签名兜底），<b>保留兜底注入不完全停注</b>
+ * （审计 P1 取舍：抖音小版本混淆名多数不变，完全停注会让新版用户
+ * 入口全失效；签名兜底+点击名双认已把误认风险压低）。代价是 UI 显示
+ * 「不支持」但实际在注入——用 W 级日志（调用方）+ 本类触发的
+ * EntryFailure 上报（每 versionCode 一次）把这件事显性化，方便补档案；
+ * 受支持版本路径完全不受影响。
  *
  * <p>App 进程与 hook 进程共用本类：设置页/主页显示「当前版本是否受支持」
  * 读的也是这张表，保证 UI 说的支持范围和注入实际用的档案永远一致。
@@ -140,6 +144,8 @@ public final class HostVersionProfile {
             new HostVersionProfile(-1L, "未知", NAMES_41_7_0);
 
     private static volatile HostVersionProfile active;
+    /** 已为哪个未支持 versionCode 上报过 EntryFailure（防 init 重读重复报）。 */
+    private static volatile long unsupportedReportedCode = -1L;
     private static volatile long activeHostCode = -1L;
     private static volatile String activeHostName;
 
@@ -181,6 +187,22 @@ public final class HostVersionProfile {
         activeHostName = info.versionName;
         HostVersionProfile matched = forVersionCode(info.versionCode);
         active = matched != null ? matched : FALLBACK;
+        if (matched == null && info.versionCode > 0
+                && unsupportedReportedCode != info.versionCode) {
+            // 已知版本但不在档案内：保留 FALLBACK 兜底注入（见类注释
+            // 取舍），同时上报一条失效事件让后台看见「新版抖音在用
+            // 旧档案注入」，触发补档案。versionCode<=0 是首读没拿到
+            // Context 的预期状态，不报（重读命中后自然不走这里）。
+            // W 级日志由调用方 DouyinModule 记（带 versionCode）。
+            unsupportedReportedCode = info.versionCode;
+            try {
+                EntryFailureEvents.record(
+                        "版本档案", "install", "未支持抖音版本走旧档案兜底注入",
+                        "versionCode=" + info.versionCode, "", "");
+            } catch (Throwable ignored) {
+                // 上报失败绝不影响注入装载
+            }
+        }
         return active;
     }
 

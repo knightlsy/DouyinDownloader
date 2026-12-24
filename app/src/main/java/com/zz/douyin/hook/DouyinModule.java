@@ -91,7 +91,7 @@ public final class DouyinModule extends XposedModule {
         com.zz.douyin.HookLog.setPrefs(modulePrefs);
         if (!com.zz.douyin.FilterPreferences.readModuleEnabled(modulePrefs)) {
             log(Log.INFO, TAG, "模块开关关闭，跳过全部 hook");
-            HookLog.w(TAG, "模块总开关是关的，一个 hook 都没装（改了要重启抖音才生效）");
+            HookLog.i(TAG, "模块总开关是关的，一个 hook 都没装（改了要重启抖音才生效）");
             com.zz.douyin.HookHealth.record("抖音增强总开关", false, "已关闭，入口未装载");
             com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
             return;
@@ -209,8 +209,9 @@ public final class DouyinModule extends XposedModule {
         com.zz.douyin.HookHealth.record("分享面板下载入口",
                 ShareFunctionEntry.isInstalled(), ShareFunctionEntry.installFailure());
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
-        // 安装汇总是一次性关键行：wMust 保底，不被启动期日志洪流限流丢掉。
-        HookLog.wMust(TAG, "全部 hook 装载流程结束，子系统成功 " + installedSubsystems.size() + " 个: " + installedSubsystems);
+        // 安装成功汇总走 I 级（详细日志才转发）：失败子系统已逐条 wMust，
+        // 健康汇总也另有一条，成功路径默认不刷屏。
+        HookLog.i(TAG, "全部 hook 装载流程结束，子系统成功 " + installedSubsystems.size() + " 个: " + installedSubsystems);
         com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
     }
 
@@ -411,14 +412,21 @@ public final class DouyinModule extends XposedModule {
                                 com.zz.douyin.HostVersionProfile p =
                                         com.zz.douyin.HostVersionProfile.init(
                                                 activity.getApplicationContext());
-                                HookLog.wMust(TAG, "版本档案重读: "
+                                String reread = "版本档案重读: "
                                         + com.zz.douyin.HostVersionProfile.activeHostName()
                                         + " (versionCode="
                                         + com.zz.douyin.HostVersionProfile.activeHostCode()
                                         + ") 受支持="
                                         + com.zz.douyin.HostVersionProfile.activeSupported()
                                         + " 档案=" + p.versionName
-                                        + " 原因=" + com.zz.douyin.HostVersionProfile.lastReadError());
+                                        + " 原因=" + com.zz.douyin.HostVersionProfile.lastReadError();
+                                // 受支持是预期内状态，I 级即可；不支持（含仍读不到
+                                // 版本）才 wMust 保底，方便补档案。
+                                if (com.zz.douyin.HostVersionProfile.activeSupported()) {
+                                    HookLog.i(TAG, reread);
+                                } else {
+                                    HookLog.wMust(TAG, reread);
+                                }
                             });
                         }
                         isolate("hook health publish", () -> com.zz.douyin.HookHealth.publish(

@@ -218,7 +218,7 @@ final class VideoDownloader {
             glass = GlassChooser.show(activity, title, labels, which ->
                     onKindPicked(activity, snapshot, refresher, entry, kinds, images, which));
         } catch (Throwable error) {
-            Log.w(DouyinModule.TAG, "glass chooser unavailable, fallback to AlertDialog", error);
+            Log.i(DouyinModule.TAG, "glass chooser unavailable, fallback to AlertDialog", error);
         }
         if (glass != null) {
             chooser = glass;
@@ -840,7 +840,7 @@ final class VideoDownloader {
                 boolean canMuxLive = image.isLive()
                         && "image/jpeg".equals(normalized.mime);
                 if (image.isLive() && !canMuxLive) {
-                    Log.w(DouyinModule.TAG,
+                    Log.i(DouyinModule.TAG,
                             "实况图主图不是 JPEG（" + normalized.mime + "），跳过动态合成");
                 }
                 if (canMuxLive) {
@@ -1831,7 +1831,7 @@ final class VideoDownloader {
                     if (parsed == null || parsed[0] != offset) {
                         connection.disconnect();
                         if (restart == 0) {
-                            Log.w(DouyinModule.TAG,
+                            Log.i(DouyinModule.TAG,
                                     "Content-Range 起始位置不匹配，删半成品重下：" + contentRange);
                             deleteResumable(target);
                             continue;
@@ -1848,7 +1848,7 @@ final class VideoDownloader {
                     if (etagMismatch || totalMismatch) {
                         connection.disconnect();
                         if (restart == 0) {
-                            Log.w(DouyinModule.TAG, "续传文件已变化（etag/total 不符），删半成品重下");
+                            Log.i(DouyinModule.TAG, "续传文件已变化（etag/total 不符），删半成品重下");
                             deleteResumable(target);
                             continue;
                         }

@@ -40,9 +40,13 @@ final class SharePanelInjector {
     static void install(DouyinModule module, ClassLoader loader, SharedPreferences prefs) {
         preferences = prefs;
         ShareFunctionEntry.install(module, loader);
-        HostMenuInjector.log(ShareFunctionEntry.isInstalled()
-                ? "分享面板下载入口已装载，长按面板下载链路已就绪"
-                : "分享面板下载入口未装载: " + ShareFunctionEntry.installFailure());
+        // 装载成功走 info（I 级，详细日志才转发）；未装载仍 log（W 级默认可见）。
+        if (ShareFunctionEntry.isInstalled()) {
+            HostMenuInjector.info("分享面板下载入口已装载，长按面板下载链路已就绪");
+        } else {
+            HostMenuInjector.log("分享面板下载入口未装载: "
+                    + ShareFunctionEntry.installFailure());
+        }
     }
 
     /**

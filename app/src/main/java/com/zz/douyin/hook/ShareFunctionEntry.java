@@ -799,16 +799,48 @@ final class ShareFunctionEntry {
         }
     }
 
-    /** 兜底返回值：boolean 给 false、Integer 给 null、String 给空串、void 给 null。 */
+    /**
+     * 兜底返回值（审计 P0）：delegate/proceed 异常时绝不能给基本类型返回
+     * null——宿主拿到后拆箱（longValue/doubleValue/booleanValue…）即 NPE
+     * 崩在宿主进程。全部基本类型与包装类型给非 null 零值；String 给
+     * 空串；数组给空数组、枚举给首个常量（宿主遍历/switch 不炸）；
+     * void 与其余引用类型给 null（引用类型 null 是合法值）。
+     */
     private static Object safeDefault(Class<?> returnType) {
-        if (returnType == boolean.class) {
+        if (returnType == boolean.class || returnType == Boolean.class) {
             return Boolean.FALSE;
         }
-        if (returnType == int.class) {
+        if (returnType == byte.class || returnType == Byte.class) {
+            return (byte) 0;
+        }
+        if (returnType == short.class || returnType == Short.class) {
+            return (short) 0;
+        }
+        if (returnType == int.class || returnType == Integer.class) {
             return 0;
+        }
+        if (returnType == long.class || returnType == Long.class) {
+            return 0L;
+        }
+        if (returnType == float.class || returnType == Float.class) {
+            return 0f;
+        }
+        if (returnType == double.class || returnType == Double.class) {
+            return 0d;
+        }
+        if (returnType == char.class || returnType == Character.class) {
+            return '\0';
         }
         if (returnType == String.class) {
             return "";
+        }
+        if (returnType.isArray()) {
+            return java.lang.reflect.Array.newInstance(
+                    returnType.getComponentType(), 0);
+        }
+        if (returnType.isEnum()) {
+            Object[] constants = returnType.getEnumConstants();
+            return constants != null && constants.length > 0 ? constants[0] : null;
         }
         return null;
     }

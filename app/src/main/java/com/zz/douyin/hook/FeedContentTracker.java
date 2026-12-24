@@ -510,7 +510,7 @@ final class FeedContentTracker {
                 && field.getDeclaringClass().isAssignableFrom(base)
                 && field.getType().getName().contains("ViewPager")) {
             viewPagerField = field;
-            Log.w(DouyinModule.TAG,
+            Log.i(DouyinModule.TAG,
                     "panel ViewPager field recovered by scan: '" + field.getName() + "'");
         }
     }
