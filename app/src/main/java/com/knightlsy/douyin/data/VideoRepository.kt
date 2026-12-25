@@ -5,6 +5,8 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -943,10 +945,41 @@ class VideoRepository {
         }
     }.getOrDefault(false)
 
+    /**
+     * 自定义下载目录（SAF）：选了目录时 App 内下载写到所选目录，
+     * 没选返回 null 走默认相册逻辑。写失败抛错由调用方重试/报错，
+     * 不静默改落相册（用户明确选了目录，落别处更困惑）。
+     */
+    private fun saveToCustomDir(
+        context: Context,
+        input: InputStream,
+        fileName: String,
+        mimeType: String,
+    ): String? {
+        val treeUri = DownloadSettings(context).saveDirUri() ?: return null
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        val created = DocumentsContract.createDocument(
+            context.contentResolver, parent, mimeType, fileName,
+        ) ?: throw IOException("无法在所选目录创建文件")
+        try {
+            val out = context.contentResolver.openOutputStream(created, "w")
+                ?: throw IOException("无法写入所选目录")
+            out.use { input.copyTo(it, BUFFER_SIZE) }
+            return created.toString()
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, created) }
+            throw e
+        }
+    }
+
     /** MP3 入库：Music/<相册名>（API 29+ MediaStore.Audio，旧版直写公共目录）。 */
     private fun saveAudioFile(context: Context, mp3: File, fileName: String): String? {
         val album = DownloadSettings(context).albumName()
         val fullFileName = "${fileName}_${System.currentTimeMillis()}.mp3"
+        FileInputStream(mp3).use { input ->
+            saveToCustomDir(context, input, fullFileName, "audio/mpeg")
+        }?.let { return it }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cv = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, fullFileName)
@@ -1002,6 +1035,8 @@ class VideoRepository {
         }
         val album = DownloadSettings(context).albumName()
         val fullFileName = "${fileName}_${System.currentTimeMillis()}.mp4"
+        saveToCustomDir(context, inputStream, fullFileName, "video/mp4")
+            ?.let { return it }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cv = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fullFileName)
@@ -1494,6 +1529,8 @@ class VideoRepository {
             "bmp" -> "image/bmp"; "tiff" -> "image/tiff"
             else -> "image/jpeg"
         }
+        saveToCustomDir(context, inputStream, fullFileName, mimeType)
+            ?.let { return it }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cv = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fullFileName); put(MediaStore.Images.Media.MIME_TYPE, mimeType)

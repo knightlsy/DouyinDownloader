@@ -124,6 +124,14 @@ public final class FilterPreferences {
      */
     public static final String KEY_DOWNLOAD_NAMING = "download_naming";
     public static final String KEY_ALBUM_NAME = "album_name";
+    /**
+     * 自定义下载目录的相对路径（如 Movies/MyDir）。SAF 授权属于 App，
+     * 抖音进程用不了 tree Uri；App 选目录后把可推导的标准媒体相对路径
+     * 同步到这里，hook 用 MediaStore RELATIVE_PATH 落盘。空 = 默认相册。
+     * 非标准目录（SD 卡、Documents 等）推导不出相对路径，此键为空，
+     * 模块下载回退默认相册，App 内下载仍走 SAF。
+     */
+    public static final String KEY_SAVE_DIR_RELATIVE = "save_dir_relative";
     public static final String DEFAULT_DOWNLOAD_NAMING = "CLASSIC";
     public static final String DEFAULT_ALBUM_NAME = "Douyin";
 
@@ -145,6 +153,29 @@ public final class FilterPreferences {
         }
         String value = preferences.getString(KEY_ALBUM_NAME, DEFAULT_ALBUM_NAME);
         return sanitizeAlbumName(value);
+    }
+
+    /** 读自定义下载目录相对路径；非法/非标准顶层一律返回空（回退默认相册）。 */
+    public static String readSaveDirRelative(SharedPreferences preferences) {
+        if (preferences == null) {
+            return "";
+        }
+        String value = preferences.getString(KEY_SAVE_DIR_RELATIVE, "");
+        if (value == null) {
+            return "";
+        }
+        value = value.trim().replace('\\', '/');
+        while (value.startsWith("/")) value = value.substring(1);
+        while (value.endsWith("/")) value = value.substring(0, value.length() - 1);
+        if (value.isEmpty() || value.contains("..")) {
+            return "";
+        }
+        String top = value.split("/")[0];
+        if (!top.equals("Movies") && !top.equals("Pictures") && !top.equals("Music")
+                && !top.equals("DCIM") && !top.equals("Download")) {
+            return "";
+        }
+        return value;
     }
 
     /** 相册名只允许单段目录名，与 App 侧 DownloadSettings.sanitizeAlbum 同口径。 */
