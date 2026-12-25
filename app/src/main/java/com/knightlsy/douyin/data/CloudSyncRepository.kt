@@ -66,6 +66,12 @@ class CloudSyncRepository(private val context: Context) {
     /** 系统版本，如 "14" */
     fun getAndroidVersion(): String = Build.VERSION.RELEASE ?: ""
 
+    /** 已装抖音版本（读不到 versionName 为空、code 为 0）。 */
+    fun getDouyinVersion(): Pair<String, Long> {
+        val info = com.zz.douyin.HostVersionProfile.readHostVersion(context)
+        return (info.versionName ?: "") to info.versionCode.coerceAtLeast(0L)
+    }
+
     suspend fun saveRecord(record: ParseRecord): Boolean = withContext(Dispatchers.IO) {
         if (!isConfigured()) return@withContext false
         try {
@@ -98,8 +104,8 @@ data class ParseRecord(
     @SerializedName("original_url") val originalUrl: String,
     @SerializedName("content_id") val contentId: String = "",
     @SerializedName("content_type") val contentType: String = "VIDEO",
-    val title: String = "",
-    val author: String = "",
+    @SerializedName("title") val title: String = "",
+    @SerializedName("author") val author: String = "",
     @SerializedName("cover_url") val coverUrl: String = "",
     /** 客户端版本，便于按版本排查问题（老版本不上报时为空） */
     @SerializedName("app_version") val appVersion: String = "",
@@ -109,17 +115,24 @@ data class ParseRecord(
     /** 原始机型代码（device_model 为可读机型名，这里保留代码便于排查） */
     @SerializedName("device_model_code") val deviceModelCode: String = "",
     /** 结果：success/failed/cancelled。失败也计一条，后台算成功率（审查条目 39）。 */
-    val result: String = "success",
+    @SerializedName("result") val result: String = "success",
     /**
      * 来源大类：xposed（模块内下载）/ share（App 分享解析）/ unknown。
      * 与服务端白名单一致，白名单外的值服务端直接 400，禁止拼自由字符串。
      */
-    val source: String = "unknown",
+    @SerializedName("source") val source: String = "unknown",
     /**
      * 下载入口：feed_longpress / comment_longpress / share_panel /
      * app_parse / unknown。同上，只能用白名单值。
      */
-    val entry: String = "unknown",
+    @SerializedName("entry") val entry: String = "unknown",
     /** 作者 sec_uid，后台拼作者主页链接用；采不到（模块路径等）为空串。 */
-    @SerializedName("author_sec_uid") val authorSecUid: String = ""
+    @SerializedName("author_sec_uid") val authorSecUid: String = "",
+    /**
+     * 抖音版本名/code（新版预警：某抖音版本起入口失效/成功率掉，
+     * 靠这个字段定位）。模块记录在发生时钉住，App 解析记录现读已装
+     * 抖音；读不到为空串/0，老服务端忽略未知字段。
+     */
+    @SerializedName("douyin_version") val douyinVersion: String = "",
+    @SerializedName("douyin_version_code") val douyinVersionCode: Long = 0
 )

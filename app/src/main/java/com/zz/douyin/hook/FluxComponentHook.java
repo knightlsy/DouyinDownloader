@@ -162,7 +162,7 @@ final class FluxComponentHook {
         try {
             idClass = Class.forName(ID_CLASS, false, loader);
         } catch (Throwable error) {
-            Log.w(DouyinModule.TAG, "flux component id class absent", error);
+            Log.i(DouyinModule.TAG, "flux component id class absent", error);
             return Collections.emptySet();
         }
 

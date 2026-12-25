@@ -95,7 +95,7 @@ public final class SparkReceiver extends BroadcastReceiver {
                         // writer 单线程串行：这里的判定与落盘是原子的，
                         // 排在新包后面的旧包到这里必然被时间戳拦下。
                         if (at > 0L && at < lastSnapshotAt) {
-                            Log.w(TAG, "丢弃过期的会话快照 at=" + at);
+                            Log.i(TAG, "丢弃过期的会话快照 at=" + at);
                             return;
                         }
                         if (SparkStore.writeSnapshot(appContext, json)) {
@@ -106,7 +106,7 @@ public final class SparkReceiver extends BroadcastReceiver {
                         }
                     } else {
                         if (at > 0L && at < lastResultAt) {
-                            Log.w(TAG, "丢弃过期的执行结果 at=" + at);
+                            Log.i(TAG, "丢弃过期的执行结果 at=" + at);
                             return;
                         }
                         if (at > lastResultAt) {

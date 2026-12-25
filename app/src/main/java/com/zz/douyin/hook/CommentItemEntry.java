@@ -187,6 +187,18 @@ final class CommentItemEntry {
      */
     private static final Map<Object, WeakReference<Object>> PROCESSED =
             Collections.synchronizedMap(new WeakHashMap<>());
+    /**
+     * 已注入记账（跨分组）：key 是 PanelModel，value 是评论 id 字符串。
+     * 面板多分组各构建列表、每组注册是独立一批，评论对象身份在组间
+     * 可能不是同一个实例，只认对象身份会漏判 → 第二组（举报组）再
+     * 注入一份，出现两个下载入口。评论 id 跨组稳定，以它为准。
+     */
+    private static final Map<Object, String> PROCESSED_IDS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    /** 全局最近注入（跨 PanelModel 实例）：各分组可能是不同 PanelModel，
+     *  只按 panel 记账会漏判。同一评论 5 秒内只注入一次，关掉重开不受影响。 */
+    private static volatile String lastGlobalCommentKey = "";
+    private static volatile long lastGlobalInjectedAt;
     /** 正在收集候选、还没注入的 panel：key 是 PanelModel 实例（弱引用，不泄漏）。 */
     private static final Map<Object, Pending> PENDING =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -309,7 +321,7 @@ final class CommentItemEntry {
                         return result;
                     });
             installed = true;
-            HostMenuInjector.log("评论面板数据注入已挂钩：PanelModel#" + add.getName()
+            HostMenuInjector.info("评论面板数据注入已挂钩：PanelModel#" + add.getName()
                     + "(int,ChannelModel)（往宿主自己的 SparseArray 槽位里加一项，不碰 View 树）");
         } catch (Throwable error) {
             HostMenuInjector.log("评论面板数据注入挂钩失败 ← " + error);
@@ -484,7 +496,7 @@ final class CommentItemEntry {
             chosen = fallback;
             reason = "挑模板失败，退回第一项 ← " + error;
         }
-        HostMenuInjector.log("评论面板选模板：标题=「" + titleOrUnknown(chosen)
+        HostMenuInjector.info("评论面板选模板：标题=「" + titleOrUnknown(chosen)
                 + "」 类=" + chosen.item.getClass().getName()
                 + " 槽位=" + chosen.key
                 + " 理由=" + reason
@@ -516,6 +528,66 @@ final class CommentItemEntry {
             logOnce("评论面板未注入：这条评论没有图片也没有语音");
             return;
         }
+        // 跨分组去重：同一 panel 已为同一评论 id 注入过就跳过，
+        // 不管这一组解析出的评论对象是不是同一个实例。
+        String commentId = media.commentId == null ? "" : media.commentId;
+        if (commentId.isEmpty()) {
+            // cid 采不到时用首个媒体 URL 作稳定特征兜底，仍跨组一致。
+            if (media.hasImages() && !media.imageCandidates.get(0).isEmpty()) {
+                commentId = "url:" + media.imageCandidates.get(0).get(0);
+            } else if (media.hasAudio()) {
+                commentId = "url:" + media.audioCandidates.get(0);
+            }
+        }
+        if (!commentId.isEmpty() && commentId.equals(PROCESSED_IDS.get(panel))) {
+            HostMenuInjector.info("评论面板跨分组重复注入已跳过：评论id=" + commentId);
+            return;
+        }
+        // 跨分组只靠标题存在性：候选里已有我们的下载项才跳过，
+        // 不再用全局时间窗记账（2026-12-25：时间窗会误杀重开/新面板）。
+        for (Candidate c : candidates) {
+            String t = c.title == null ? "" : c.title;
+            if (t.contains("无水印下载")) {
+                HostMenuInjector.info("评论面板已有下载入口，跳过重复注入");
+                return;
+            }
+        }
+        // 举报组整批不注入、不记账：正常分组（转发/复制/收藏/保存那组）
+        // 的候选里没有举报项，举报分组那一批必然含举报项。上一版只在
+        // 「全是举报」时跳过，举报批次里混着标题读不到的隐藏项时被当成
+        // 正常候选注入进举报组并占了全局去重名额，随后正常组被去重挡掉，
+        // 入口一个都不显示（2026-12-24 真机）。含举报即整批跳过，
+        // 正常组注入成功才记账，顺序无论谁先到都只剩正常组那一份。
+        boolean hasReport = false;
+        boolean hasNormal = false;
+        for (Candidate c : candidates) {
+            String t = c.title == null ? "" : c.title;
+            if (t.contains("举报")
+                    || c.item.getClass().getSimpleName().contains("Report")) {
+                hasReport = true;
+            }
+            if (t.contains("保存") || t.contains("收藏") || t.contains("复制")
+                    || t.contains("转发")) {
+                hasNormal = true;
+            }
+        }
+        if (hasReport && !hasNormal) {
+            HostMenuInjector.info("评论面板举报分组整批不注入（不占去重名额）");
+            return;
+        }
+        if (hasReport && (titleOrUnknown(chosen).contains("举报")
+                || chosen.item.getClass().getSimpleName().contains("Report"))) {
+            // 合并批次（正常项与举报同批）：模板换非举报候选，照常注入一份。
+            for (Candidate c : candidates) {
+                String t = c.title == null ? "" : c.title;
+                if (!t.contains("举报")
+                        && !c.item.getClass().getSimpleName().contains("Report")) {
+                    chosen = c;
+                    fallback = c;
+                    break;
+                }
+            }
+        }
 
         int added = 0;
         if (media.hasImages() && injectWithFallback(
@@ -532,16 +604,24 @@ final class CommentItemEntry {
             // 语音没进）照样标记 —— 重试会把已进的那项再注入一份成双入口，
             // 比少一个语音入口更糟，失败原因已在日志里。
             PROCESSED.put(panel, new WeakReference<>(comment));
+            if (!commentId.isEmpty()) {
+                PROCESSED_IDS.put(panel, commentId);
+            }
             lastInjectedAt = SystemClock.uptimeMillis();
             lastInjectedCommentId = media.commentId == null ? "" : media.commentId;
         }
-        HostMenuInjector.log("评论面板注入" + (added > 0 ? "成功" : "失败")
+        String summary = "评论面板注入" + (added > 0 ? "成功" : "失败")
                 + "：模板=" + chosen.item.getClass().getName()
                 + " 槽位=" + chosen.key
                 + " 加了 " + added + " 项"
                 + " 图片=" + media.imageCandidates.size()
                 + " 语音=" + media.audioCandidates.size()
-                + " 评论=" + comment.getClass().getName());
+                + " 评论=" + comment.getClass().getName();
+        if (added > 0) {
+            HostMenuInjector.info(summary);
+        } else {
+            HostMenuInjector.log(summary);
+        }
     }
 
     /** 先用挑中的模板；克隆/注册失败就退回第一项（保底，行为不比原来差）。 */
@@ -588,35 +668,50 @@ final class CommentItemEntry {
         Candidate best = null;
         int bestScore = 0;
         String bestWord = null;
+        StringBuilder roster = new StringBuilder();
         for (Candidate candidate : candidates) {
-            String title = candidate.title;
-            if (title == null || title.isEmpty()) {
-                continue;
-            }
-            if (!renders(candidate.item)) {
-                // 宿主自己都不渲染这一项（ChannelModel.g 是渲染开关），拿它当模板会连累我们
-                continue;
-            }
-            int score = scoreOf(title);
-            // 类名是明文的保存/下载类模板图标语义最对，给最高分；
-            // 标题读不到时类名也能救（title 为空上面已 continue，这里只加分）。
             String className = candidate.item.getClass().getSimpleName();
+            if (roster.length() > 0) {
+                roster.append('/');
+            }
+            roster.append(className);
+            String title = candidate.title;
+            // 类名分先算：标题读不到的 SaveImage 此前被 title 空跳过，
+            // 反而让「识别图片」(VisualSearch，标题含图片) 当了模板。
+            int score = title == null || title.isEmpty() ? 0 : scoreOf(title);
             if (className.contains("SaveImage") || className.contains("Download")) {
                 score = Math.max(score, 3);
             }
-            if (score > bestScore) {
-                bestScore = score;
+            if (className.contains("Search") || className.contains("Report")) {
+                score = 0;
+            }
+            // renders 只作加分、不作硬门槛：注册时 ChannelModel.g 可能还没
+            // 置位（渲染开关在 presenter 绑定阶段才定），硬跳过会把整批
+            // 候选全排除、退回第一项 VisualSearch（2026-12-25 真机日志：
+            // 选模板标题读不到、克隆 VisualSearch，而保存项明明在面板里）。
+            int weighted = score * 2 + (renders(candidate.item) ? 1 : 0);
+            if (score > 0 && weighted > bestScore) {
+                bestScore = weighted;
                 best = candidate;
                 bestWord = score >= 3 ? className : matchedWord(title, score);
-                if (score >= 3) {
-                    break;
-                }
             }
         }
         if (best != null) {
-            return new TemplateChoice(best, "标题含「" + bestWord + "」，图标最搭");
+            return new TemplateChoice(best,
+                    "命中「" + bestWord + "」，图标最搭；候选=" + roster);
         }
-        return new TemplateChoice(candidates.get(0), "候选里没有图标搭的项，退回第一项");
+        // 实在没有保存/下载类：退回第一个非 Search/Report 候选，
+        // 避免拿识别图片/举报的图标当下载入口；全是这类才退第一项，
+        // 并在日志注明批次构成，方便判断是批次缺项还是判定问题。
+        for (Candidate candidate : candidates) {
+            String className = candidate.item.getClass().getSimpleName();
+            if (!className.contains("Search") && !className.contains("Report")) {
+                return new TemplateChoice(candidate,
+                        "批次无保存/下载类候选，退回非识别/举报项；候选=" + roster);
+            }
+        }
+        return new TemplateChoice(candidates.get(0),
+                "批次只有识别/举报类候选，只能退回第一项；候选=" + roster);
     }
 
     private static int scoreOf(String title) {
@@ -725,7 +820,7 @@ final class CommentItemEntry {
             HostMenuInjector.log("评论面板注入失败：往宿主槽位里 add 失败 ← " + error);
             return false;
         }
-        HostMenuInjector.log("评论面板注入一项：" + titleFor(images, count)
+        HostMenuInjector.info("评论面板注入一项：" + titleFor(images, count)
                 + "（克隆自 " + template.getClass().getName() + "）");
         return true;
     }
@@ -765,7 +860,7 @@ final class CommentItemEntry {
                 constructor.setAccessible(true);
                 Object ours = constructor.newInstance(arguments);
                 int copied = copyFields(template, ours);
-                HostMenuInjector.log("已克隆评论面板项：" + itemClass.getName()
+                HostMenuInjector.info("已克隆评论面板项：" + itemClass.getName()
                         + "，抄到字段 " + copied + " 个");
                 return ours;
             } catch (Throwable error) {
@@ -818,7 +913,7 @@ final class CommentItemEntry {
                     if (value instanceof String && isHostTitle((String) value)
                             && !oursTitle.equals(value)) {
                         field.set(ours, oursTitle);
-                        HostMenuInjector.log("评论面板标题字段已改：「" + value
+                        HostMenuInjector.info("评论面板标题字段已改：「" + value
                                 + "」→「" + oursTitle + "」字段=" + field.getName());
                     }
                 } catch (Throwable ignored) {
@@ -1054,16 +1149,48 @@ final class CommentItemEntry {
         }
     }
 
-    /** 兜底返回值：boolean 给 false、int 给 0、String 给空串、void 给 null。 */
+    /**
+     * 兜底返回值（审计 P0）：delegate/proceed 异常时绝不能给基本类型返回
+     * null——宿主拿到后拆箱（longValue/doubleValue/booleanValue…）即 NPE
+     * 崩在宿主进程。全部基本类型与包装类型给非 null 零值；String 给
+     * 空串；数组给空数组、枚举给首个常量（宿主遍历/switch 不炸）；
+     * void 与其余引用类型给 null（引用类型 null 是合法值）。
+     */
     private static Object safeDefault(Class<?> returnType) {
-        if (returnType == boolean.class) {
+        if (returnType == boolean.class || returnType == Boolean.class) {
             return Boolean.FALSE;
         }
-        if (returnType == int.class) {
+        if (returnType == byte.class || returnType == Byte.class) {
+            return (byte) 0;
+        }
+        if (returnType == short.class || returnType == Short.class) {
+            return (short) 0;
+        }
+        if (returnType == int.class || returnType == Integer.class) {
             return 0;
+        }
+        if (returnType == long.class || returnType == Long.class) {
+            return 0L;
+        }
+        if (returnType == float.class || returnType == Float.class) {
+            return 0f;
+        }
+        if (returnType == double.class || returnType == Double.class) {
+            return 0d;
+        }
+        if (returnType == char.class || returnType == Character.class) {
+            return '\0';
         }
         if (returnType == String.class) {
             return "";
+        }
+        if (returnType.isArray()) {
+            return java.lang.reflect.Array.newInstance(
+                    returnType.getComponentType(), 0);
+        }
+        if (returnType.isEnum()) {
+            Object[] constants = returnType.getEnumConstants();
+            return constants != null && constants.length > 0 ? constants[0] : null;
         }
         return null;
     }
@@ -1345,7 +1472,7 @@ final class CommentItemEntry {
                 return;
             }
         }
-        HostMenuInjector.log("评论面板入口：宿主调了 " + key);
+        HostMenuInjector.info("评论面板入口：宿主调了 " + key);
     }
 
     private static void logOnce(String message) {

@@ -74,11 +74,11 @@ public final class SparkStore {
         // 会把用户列表清空，看起来像「火花全没了」
         String trimmed = json.trim();
         if (trimmed.isEmpty() || "[]".equals(trimmed)) {
-            Log.w(TAG, "空快照，拒绝覆盖已有快照");
+            Log.i(TAG, "空快照，拒绝覆盖已有快照");
             return false;
         }
         if (json.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES) {
-            Log.w(TAG, "快照过大，拒绝写入（保留上一份好快照）");
+            Log.i(TAG, "快照过大，拒绝写入（保留上一份好快照）");
             return false;
         }
         File tmp = new File(dir(context), SNAPSHOT_FILE + ".tmp");
@@ -189,7 +189,7 @@ public final class SparkStore {
             } catch (Throwable ignored) {
             }
             if (json.getBytes(StandardCharsets.UTF_8).length > MAX_RESULT_BYTES) {
-                Log.w(TAG, "执行流水单条过大，拒绝写入");
+                Log.i(TAG, "执行流水单条过大，拒绝写入");
                 return;
             }
         }

@@ -3,6 +3,8 @@ package com.knightlsy.douyin.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.knightlsy.douyin.data.AuthorFilter
+import com.knightlsy.douyin.data.AuthorSummary
 import com.knightlsy.douyin.data.ContentType
 import com.knightlsy.douyin.data.DownloadHistoryItem
 import com.knightlsy.douyin.data.HistoryRepository
@@ -85,6 +87,18 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     val typeFilter: StateFlow<ContentType?> = _typeFilter.asStateFlow()
 
     /**
+     * 作者聚合过滤（点作者看其全部作品），null = 不按作者过滤。
+     * 与搜索词/类型可叠加；点作者时清搜索词，避免旧搜索词把
+     * 该作者作品再筛掉一半还看不出原因。
+     */
+    private val _authorFilter = MutableStateFlow<AuthorFilter?>(null)
+    val authorFilter: StateFlow<AuthorFilter?> = _authorFilter.asStateFlow()
+
+    /** 当前作者的聚合摘要（总数/类型分布），无作者过滤时为 null。 */
+    private val _authorSummary = MutableStateFlow<AuthorSummary?>(null)
+    val authorSummary: StateFlow<AuthorSummary?> = _authorSummary.asStateFlow()
+
+    /**
      * 当前过滤条件下的真实总数。null = 还不知道（还有下一页没取完）；
      * 取到最后一页或全选收集完时才有确切数字，界面据此显示「已选 N/M」。
      */
@@ -130,6 +144,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         _isLoadingMore.value = false
         val query = _query.value
         val type = _typeFilter.value
+        val author = _authorFilter.value
         val showLoading = !hasLoadedOnce
         val limit = maxOf(PAGE_SIZE, _items.value.size)
         loadJob = viewModelScope.launch {
@@ -138,17 +153,23 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 val (page, any, total) = withContext(Dispatchers.IO) {
                     repository.invalidateModuleCache()
                     Triple(
-                        repository.getPage(query, type, limit, 0),
+                        repository.getPage(query, type, limit, 0, author),
                         repository.hasAny(),
                         repository.getAll().size,
                     )
                 }
                 // 过滤条件中途变了，这页结果作废（新条件已另起一查）
-                if (query != _query.value || type != _typeFilter.value) return@launch
+                if (query != _query.value || type != _typeFilter.value ||
+                    author != _authorFilter.value) return@launch
                 _items.value = page.items
                 _hasMore.value = page.hasMore
                 _hasAny.value = any
                 _totalCount.value = total
+                if (author != null) {
+                    _authorSummary.value = withContext(Dispatchers.IO) {
+                        repository.authorSummary(author)
+                    }
+                }
                 _totalFiltered.value = if (page.hasMore) null else page.items.size
                 nextOffset = limit
                 hasLoadedOnce = true
@@ -172,6 +193,11 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     /** 搜索词/类型变化：从第一页按新条件查（不失效模块缓存，翻页共用）。 */
     fun setFilter(newQuery: String, newType: ContentType?) {
         if (newQuery == _query.value && newType == _typeFilter.value) return
+        reloadFirstPage(newQuery, newType)
+    }
+
+    /** 过滤条件已写入状态后，从第一页重查（setFilter/作者聚合共用）。 */
+    private fun reloadFirstPage(newQuery: String, newType: ContentType?) {
         _error.value = null
         _query.value = newQuery
         _typeFilter.value = newType
@@ -187,12 +213,14 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         loadJob?.cancel()
         loadingMore = false
         _isLoadingMore.value = false
+        val author = _authorFilter.value
         loadJob = viewModelScope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
-                    repository.getPage(newQuery, newType, PAGE_SIZE, 0)
+                    repository.getPage(newQuery, newType, PAGE_SIZE, 0, author)
                 }
-                if (newQuery != _query.value || newType != _typeFilter.value) return@launch
+                if (newQuery != _query.value || newType != _typeFilter.value ||
+                    author != _authorFilter.value) return@launch
                 _items.value = page.items
                 _hasMore.value = page.hasMore
                 _totalFiltered.value = if (page.hasMore) null else page.items.size
@@ -211,6 +239,32 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * 点作者进入聚合视图：清搜索词、保留类型过滤，按作者精确过滤
+     * 重新查第一页，并取聚合摘要给头部。传 null 退出聚合。
+     */
+    fun setAuthorFilter(author: AuthorFilter?) {
+        if (author == _authorFilter.value && _query.value.isEmpty()) return
+        _authorFilter.value = author
+        _authorSummary.value = null
+        reloadFirstPage("", _typeFilter.value)
+        if (author != null) {
+            viewModelScope.launch {
+                val summary = withContext(Dispatchers.IO) {
+                    repository.authorSummary(author)
+                }
+                if (_authorFilter.value == author) _authorSummary.value = summary
+            }
+        }
+    }
+
+    /** 清除搜索、类型与作者聚合，回到全部历史。 */
+    fun clearFilters() {
+        _authorFilter.value = null
+        _authorSummary.value = null
+        reloadFirstPage("", null)
+    }
+
     /** 滚动接近底部时取下一页，追加到现有列表（按 id 去重防错位重复）。 */
     fun loadMore() {
         if (loadingMore || !_hasMore.value || _isLoading.value) return
@@ -220,12 +274,14 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         val offset = nextOffset
         val query = _query.value
         val type = _typeFilter.value
+        val author = _authorFilter.value
         loadJob = viewModelScope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
-                    repository.getPage(query, type, PAGE_SIZE, offset)
+                    repository.getPage(query, type, PAGE_SIZE, offset, author)
                 }
-                if (query != _query.value || type != _typeFilter.value) return@launch
+                if (query != _query.value || type != _typeFilter.value ||
+                    author != _authorFilter.value) return@launch
                 if (page.items.isEmpty()) {
                     _hasMore.value = false
                     _totalFiltered.value = _items.value.size
@@ -290,6 +346,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         _error.value = null
         val query = _query.value
         val type = _typeFilter.value
+        val author = _authorFilter.value
         _isSelectingAll.value = true
         selectAllJob = viewModelScope.launch {
             try {
@@ -297,7 +354,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                     val collected = LinkedHashSet<String>()
                     var offset = 0
                     while (true) {
-                        val page = repository.getPage(query, type, SELECT_ALL_PAGE_SIZE, offset)
+                        val page = repository.getPage(query, type, SELECT_ALL_PAGE_SIZE, offset, author)
                         if (page.items.isEmpty()) break
                         page.items.forEach { collected.add(it.id) }
                         if (!page.hasMore) break
@@ -306,7 +363,8 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                     collected
                 }
                 // 收集期间过滤变了/退出了选择模式，结果作废
-                if (query != _query.value || type != _typeFilter.value || !_isSelectMode.value) {
+                if (query != _query.value || type != _typeFilter.value ||
+                    author != _authorFilter.value || !_isSelectMode.value) {
                     return@launch
                 }
                 _selectedIds.value = ids
@@ -441,16 +499,24 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun refreshKeepingCount(loadedCount: Int) {
         val query = _query.value
         val type = _typeFilter.value
+        val author = _authorFilter.value
         val limit = maxOf(PAGE_SIZE, loadedCount)
         val (page, any) = withContext(Dispatchers.IO) {
-            repository.getPage(query, type, limit, 0) to repository.hasAny()
+            repository.getPage(query, type, limit, 0, author) to repository.hasAny()
         }
-        if (query != _query.value || type != _typeFilter.value) return
+        if (query != _query.value || type != _typeFilter.value ||
+            author != _authorFilter.value) return
         _items.value = page.items
         _hasMore.value = page.hasMore
         _hasAny.value = any
         if (!page.hasMore) _totalFiltered.value = page.items.size
         nextOffset = limit
+        // 删除后聚合头部计数同步刷新，不留旧总数
+        if (author != null) {
+            _authorSummary.value = withContext(Dispatchers.IO) {
+                repository.authorSummary(author)
+            }
+        }
     }
 
     private companion object {

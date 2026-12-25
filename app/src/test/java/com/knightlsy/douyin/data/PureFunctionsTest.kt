@@ -52,6 +52,93 @@ class PureFunctionsTest {
         assertEquals("解析失败，请稍后重试", humanizeParseError("weird internal"))
     }
 
+    // ---------------- DownloadFailure ----------------
+
+    @Test
+    fun `下载失败分类分开过期网络画质`() {
+        assertEquals(
+            DownloadFailureKind.LINK_EXPIRED,
+            classifyDownloadFailure("HTTP 403").kind,
+        )
+        assertTrue(classifyDownloadFailure("HTTP 403").shouldReparse)
+        assertEquals(
+            DownloadFailureKind.NETWORK,
+            classifyDownloadFailure("SocketTimeoutException: timeout").kind,
+        )
+        assertEquals(
+            DownloadFailureKind.NETWORK,
+            classifyDownloadFailure("Unable to resolve host").kind,
+        )
+        assertEquals(
+            DownloadFailureKind.QUALITY_UNAVAILABLE,
+            classifyDownloadFailure("音频提取失败（该视频可能没有音轨）").kind,
+        )
+        assertEquals(
+            DownloadFailureKind.WORK_UNAVAILABLE,
+            classifyDownloadFailure("作品不存在").kind,
+        )
+        assertEquals(
+            DownloadFailureKind.POLICY,
+            classifyDownloadFailure("已设为仅 WiFi 下载，当前是移动网络").kind,
+        )
+        assertEquals(
+            DownloadFailureKind.PARTIAL,
+            classifyDownloadFailure("成功 8 张，失败 2 张").kind,
+        )
+        assertEquals(
+            DownloadFailureKind.UNKNOWN,
+            classifyDownloadFailure("weird internal").kind,
+        )
+        // 上游人话原样透传，只补分类
+        assertEquals(
+            "存储空间不足（可用约 10MB），清理后重试",
+            classifyDownloadFailure("存储空间不足（可用约 10MB），清理后重试").message,
+        )
+    }
+
+    // ---------------- 作者聚合 ----------------
+
+    @Test
+    fun `作者聚合按sec_uid精确匹配且补无sec_uid同名记录`() {
+        fun item(author: String, secUid: String) = DownloadHistoryItem(
+            id = "app-1-video", contentId = "1", title = "t", author = author,
+            coverUrl = "", contentType = ContentType.VIDEO, originalUrl = "",
+            downloadTime = 0L, authorSecUid = secUid,
+        )
+        val filter = AuthorFilter("小明", "sec-a")
+        assertTrue(matchesAuthor(item("小明", "sec-a"), filter))
+        // 同名不同人（sec_uid 不同）不混进来
+        assertFalse(matchesAuthor(item("小明", "sec-b"), filter))
+        // 模块记录采不到 sec_uid：按名精确补进来
+        assertTrue(matchesAuthor(item("小明", ""), filter))
+        assertFalse(matchesAuthor(item("小明同学", ""), filter))
+        // 无 sec_uid 的过滤只认精确名，不做子串
+        val byName = AuthorFilter("小明")
+        assertTrue(matchesAuthor(item("小明", "sec-x"), byName))
+        assertFalse(matchesAuthor(item("小明同学", ""), byName))
+    }
+
+    // ---------------- 入口失效指纹 ----------------
+
+    @Test
+    fun `入口失效指纹稳定且随版本变化`() {
+        fun fp(downloaderCode: Int, douyinCode: Long) =
+            EntryFailureReporter.fingerprint(
+                entry = "长按下载入口", stage = "install", category = "",
+                douyinVersion = "41.7.0", douyinVersionCode = douyinCode,
+                downloaderVersion = "1.30.0",
+                downloaderVersionCode = downloaderCode,
+                actualMethod = "", expectedMethod = "feed long press panel",
+                exceptionType = "java.lang.NoSuchMethodError",
+            )
+        assertEquals(fp(196, 410701L), fp(196, 410701L))
+        // 下载器升级后同失效重新上报（看修复是否生效）
+        assertTrue(fp(196, 410701L) != fp(197, 410701L))
+        // 抖音升级后是新指纹（新版预警）
+        assertTrue(fp(196, 410701L) != fp(196, 410801L))
+        assertEquals(64, fp(196, 410701L).length)
+    }
+
     // ---------------- Format ----------------
 
     @Test

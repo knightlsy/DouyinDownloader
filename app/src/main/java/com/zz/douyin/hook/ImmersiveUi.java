@@ -2171,10 +2171,10 @@ final class ImmersiveUi {
         }
         if (reason != null) {
             if (error == null) {
-                Log.w(DouyinModule.TAG,
+                Log.i(DouyinModule.TAG,
                         "synthetic swipe recovered: " + reason);
             } else {
-                Log.w(DouyinModule.TAG,
+                Log.i(DouyinModule.TAG,
                         "synthetic swipe recovered: " + reason, error);
             }
         }

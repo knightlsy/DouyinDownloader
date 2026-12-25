@@ -357,7 +357,7 @@ final class PlaybackState {
                 clearUserPauseLocked();
                 playing = true;
                 pausedAt = 0L;
-                Log.w(DouyinModule.TAG,
+                Log.i(DouyinModule.TAG,
                         "cleared unbacked stale user pause");
             } else if (pauseAge < 600L || playbackState(pausedPlayer) != 1) {
                 return false;

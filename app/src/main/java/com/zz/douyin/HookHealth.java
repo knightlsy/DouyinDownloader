@@ -38,16 +38,38 @@ public final class HookHealth {
     private static final String KEY_JSON = "health_json";
     private static final int MAX_REASON_CHARS = 200;
 
-    /** name(展示名) -> [ok, reason]。LinkedHashMap 保持装载顺序展示。 */
+    /**
+     * name(展示名) -> [ok, reason, stage, category, expected, actual, exception]。
+     * 后五项是入口失效上报的结构化字段（可为空串），LinkedHashMap 保持装载顺序。
+     */
     private static final Map<String, String[]> ENTRIES = new LinkedHashMap<>();
+
+    /** 上次已打出的汇总签名（条目状态+宿主/模块版本），同签名不重复打。 */
+    private static String lastLoggedSignature;
 
     private HookHealth() {
     }
 
     /** 记一个子系统的装载结果。同名覆盖（重装时以最新为准）。 */
     public static synchronized void record(String displayName, boolean ok, String reason) {
+        record(displayName, ok, reason, "install", "", "", "", "");
+    }
+
+    /**
+     * 带结构化失效字段的装载结果：stage/category/期望方法/实际方法/
+     * 异常类型随健康广播回 App，供入口失效自动上报（只传技术字段）。
+     */
+    public static synchronized void record(
+            String displayName, boolean ok, String reason,
+            String stage, String category,
+            String expectedMethod, String actualMethod, String exceptionType) {
         ENTRIES.put(displayName, new String[]{
-                ok ? "1" : "0", reason == null ? "" : clip(reason)});
+                ok ? "1" : "0", reason == null ? "" : clip(reason),
+                stage == null ? "" : clip(stage),
+                category == null ? "" : clip(category),
+                expectedMethod == null ? "" : clip(expectedMethod),
+                actualMethod == null ? "" : clip(actualMethod),
+                exceptionType == null ? "" : clip(exceptionType)});
         if (!ok) {
             // W 级默认转发到 App 日志页：入口失效必须用户可见，不能等他开详细日志
             HookLog.w(TAG, "入口失效: " + displayName
@@ -60,22 +82,38 @@ public final class HookHealth {
         final String json;
         final int total;
         final int failed;
+        final String signature;
         synchronized (HookHealth.class) {
             total = ENTRIES.size();
             int f = 0;
+            StringBuilder sig = new StringBuilder();
             try {
                 JSONObject root = new JSONObject();
                 root.put("at", System.currentTimeMillis());
                 root.put("host", hostVersion == null ? "" : hostVersion);
                 root.put("module", moduleVersion == null ? "" : moduleVersion);
+                // 结构化宿主版本（失效上报用）：展示串 host 保留兼容旧 App
+                String hostName = HostVersionProfile.activeHostName();
+                root.put("hostName", hostName == null ? "" : hostName);
+                root.put("hostCode", HostVersionProfile.activeHostCode());
                 JSONArray array = new JSONArray();
                 for (Map.Entry<String, String[]> e : ENTRIES.entrySet()) {
                     boolean ok = "1".equals(e.getValue()[0]);
                     if (!ok) f++;
+                    sig.append(e.getKey()).append('=').append(ok ? '1' : '0')
+                            .append(':').append(e.getValue()[1]).append(';');
                     JSONObject item = new JSONObject();
                     item.put("name", e.getKey());
                     item.put("ok", ok);
                     item.put("reason", e.getValue()[1]);
+                    String[] v = e.getValue();
+                    if (v.length > 6) {
+                        item.put("stage", v[2]);
+                        item.put("category", v[3]);
+                        item.put("expectedMethod", v[4]);
+                        item.put("actualMethod", v[5]);
+                        item.put("exceptionType", v[6]);
+                    }
                     array.put(item);
                 }
                 root.put("entries", array);
@@ -85,14 +123,32 @@ public final class HookHealth {
                 return;
             }
             failed = f;
+            signature = sig.append('|').append(hostVersion)
+                    .append('|').append(moduleVersion).toString();
         }
         String summary = "子系统健康: " + (total - failed) + "/" + total + " 正常"
                 + (failed > 0 ? "，" + failed + " 个失效（见设置页入口状态）" : "")
                 + " 宿主=" + hostVersion + " 模块=" + moduleVersion;
-        if (failed > 0) {
-            HookLog.w(TAG, summary);
-        } else {
-            HookLog.i(TAG, summary);
+        /* 汇总只打一遍：publish 在装载结束和首个 Activity 后各调一次，
+         * 前一次多半拿不到 Context、宿主版本是 "?"，后一次才是带宿主
+         * 版本的那条。宿主版本未知时先不打（失效条目 record 时已逐条
+         * W 过，不丢信息）；状态签名没变也不重复打。广播照常每次都发，
+         * App 侧落盘靠后一次带 Context 的那份。 */
+        boolean hostKnown = hostVersion != null && !hostVersion.isEmpty()
+                && !"?".equals(hostVersion);
+        boolean shouldLog;
+        synchronized (HookHealth.class) {
+            shouldLog = hostKnown && !signature.equals(lastLoggedSignature);
+            if (shouldLog) {
+                lastLoggedSignature = signature;
+            }
+        }
+        if (shouldLog) {
+            if (failed > 0) {
+                HookLog.w(TAG, summary);
+            } else {
+                HookLog.i(TAG, summary);
+            }
         }
         if (context != null) {
             SparkEvents.send(context, ACTION, intent -> intent.putExtra(EXTRA_JSON, json));

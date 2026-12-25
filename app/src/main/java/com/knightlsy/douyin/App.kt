@@ -18,6 +18,8 @@ class App : Application(), ImageLoaderFactory {
         XposedServiceBridge.attach(this)
         // 补发积压的模块下载上报（outbox，审查条目 39）
         com.knightlsy.douyin.data.ModuleReporter.flush(this)
+        // 补发积压的入口失效上报（outbox，指纹去重在 Reporter 内）
+        com.knightlsy.douyin.data.EntryFailureReporter.flush(this)
     }
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)

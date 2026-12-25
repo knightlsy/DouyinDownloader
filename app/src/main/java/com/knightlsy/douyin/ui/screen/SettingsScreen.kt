@@ -105,7 +105,6 @@ import com.knightlsy.douyin.ui.theme.LocalThemeReveal
 import com.knightlsy.douyin.ui.theme.REDUCED_MOTION_MS
 import com.knightlsy.douyin.ui.theme.rememberReducedMotion
 import com.zz.douyin.FilterPreferences
-import com.zz.douyin.SparkPreferences
 import com.zz.douyin.XposedServiceBridge
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -186,11 +185,11 @@ fun SettingsScreen(
     }
     var videoQuality by remember { mutableStateOf(FilterPreferences.DEFAULT_VIDEO_QUALITY) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
-    var sparkEnabled by remember { mutableStateOf(false) }
     var cacheDialogOpen by remember { mutableStateOf(false) }
     var cacheSizeBytes by remember { mutableStateOf<Long?>(null) }
 
     var downloadMoreOpen by remember { mutableStateOf(false) }
+    var auroraOpen by remember { mutableStateOf(false) }
     var playbackOpen by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
 
@@ -240,8 +239,6 @@ fun SettingsScreen(
             val hfc = prefs?.let { FilterPreferences.readHideFluxComponents(it) }
             val cdl = prefs?.let { FilterPreferences.readCommentDownload(it) }
             val vq = prefs?.let { FilterPreferences.readVideoQuality(it) }
-            val sparkPrefs = XposedServiceBridge.prefs(SparkPreferences.NAME)
-            val sEnabled = sparkPrefs?.getBoolean(SparkPreferences.KEY_ENABLED, false)
             withContext(Dispatchers.Main) {
                 bridgeConnected = conn
                 if (mEnabled != null) {
@@ -264,7 +261,6 @@ fun SettingsScreen(
                     vq?.let { videoQuality = it }
                     syncDownloadRemote(showToast = false)
                 }
-                sEnabled?.let { sparkEnabled = it }
             }
         }
     }
@@ -340,16 +336,6 @@ fun SettingsScreen(
 
     fun writeModulePrefString(key: String, value: String, onRollback: () -> Unit): Boolean =
         commitRemotePref(null, { it.putString(key, value) }, onRollback)
-
-    fun writeSparkEnabled(enabled: Boolean) {
-        val previous = sparkEnabled
-        val ok = commitRemotePref(
-            SparkPreferences.NAME,
-            { it.putBoolean(SparkPreferences.KEY_ENABLED, enabled) },
-            onRollback = { sparkEnabled = previous },
-        )
-        if (ok) sparkEnabled = enabled
-    }
 
     var namingTemplate by remember { mutableStateOf(downloadSettings.naming()) }
     var albumName by remember { mutableStateOf(downloadSettings.albumName()) }
@@ -614,7 +600,16 @@ fun SettingsScreen(
                 ThemeSegmented(selected = themeMode, onSelect = onSelectTheme)
             }
             RowDivider()
-            AuroraSettingsRows(themeMode)
+            // 背景光晕是低频外观项且占一大块：默认收起，需要时展开调
+            ExpandHeaderRow(
+                title = "背景光晕",
+                description = "配色与流动速度",
+                expanded = auroraOpen,
+                onToggle = { auroraOpen = !auroraOpen },
+            )
+            ExpandGroup(visible = auroraOpen) {
+                AuroraSettingsRows(themeMode)
+            }
         }
 
         // ── 模块 ──
@@ -729,19 +724,13 @@ fun SettingsScreen(
                 StaggerItem(0, moduleExpanded) {
                     Column {
                         RowDivider()
+                        // 总开关在续火花页（与会话列表同页才有上下文），
+                        // 设置页不再重复一份开关，只留入口
                         NavRow(
                             title = "续火花",
                             value = "",
                             description = null,
                             onClick = onNavigateToSpark,
-                        )
-                        SwitchRow(
-                            title = "续火花总开关",
-                            description = null,
-                            nested = true,
-                            checked = sparkEnabled,
-                            enabled = moduleEditable,
-                            onChange = { enabled -> writeSparkEnabled(enabled) },
                         )
                     }
                 }
@@ -1971,8 +1960,7 @@ private fun AuroraSettingsRows(themeMode: ThemeMode) {
     Column(Modifier.padding(vertical = 14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                RowTitle("背景光晕")
-                Spacer(Modifier.height(3.dp))
+                // 标题在外层展开行，这里只说当前调的是哪套配色
                 RowSub(if (dark) "深色配色" else "浅色配色")
             }
             Box(

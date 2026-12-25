@@ -84,7 +84,7 @@ public final class SparkEvents {
         String fitted = fitSnapshotJson(snapshotJson);
         if (fitted == null) {
             // 空快照不发：会把 App 里上一份好列表清空（冷启动读不到会话时最常见）
-            Log.w(TAG, "快照为空，不发布");
+            Log.i(TAG, "快照为空，不发布");
             return;
         }
         send(context, ACTION_SNAPSHOT, intent -> {
@@ -175,7 +175,7 @@ public final class SparkEvents {
                 // （App 靠它清一次性请求标记）
                 object.remove("detail");
                 json = object.toString();
-                Log.w(TAG, "结果 detail 超限，已去掉 detail 只发摘要");
+                Log.i(TAG, "结果 detail 超限，已去掉 detail 只发摘要");
             }
         } catch (Throwable t) {
             Log.w(TAG, "结果 JSON 构造失败: " + t);

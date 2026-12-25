@@ -572,6 +572,30 @@ fun MainScreen(
                             text = "下载任务",
                             modifier = Modifier.weight(1f),
                         )
+                        // 一键重试全部失败/部分完成：逐条走同一重试守卫，
+                        // 过期链接各自先重新解析，并发由下载门排队
+                        val failedCount = tasks.count {
+                            it.status == DownloadStatus.FAILED ||
+                                (it.status == DownloadStatus.COMPLETED &&
+                                    !it.errorMessage.isNullOrBlank())
+                        }
+                        if (failedCount > 0) {
+                            Box(
+                                Modifier
+                                    .heightIn(min = 44.dp)
+                                    .clip(CircleShape)
+                                    .pressable(onClick = { viewModel.retryAllFailed() })
+                                    .padding(horizontal = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "重试全部失败（$failedCount）",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = c.ink,
+                                )
+                            }
+                        }
                         if (clearableCompletedCount > 0) {
                             Box(
                                 Modifier

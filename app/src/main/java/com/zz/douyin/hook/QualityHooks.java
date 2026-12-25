@@ -41,10 +41,10 @@ import java.util.regex.Pattern;
  * 所有反射步骤独立容错，任何一步失败都退回抖音原生行为，不影响播放。
  */
 final class QualityHooks {
+    // 41.7.0 dex 实查：只有 TTVideoEngine，Impl/ImplV2 已不存在，
+    // 留着每启动白探测两轮还刷「部分命中」噪音（2026-12-25）。
     private static final String[] ENGINE_CLASSES = {
-            "com.ss.ttvideoengine.TTVideoEngine",
-            "com.ss.ttvideoengine.TTVideoEngineImpl",
-            "com.ss.ttvideoengine.TTVideoEngineImplV2"
+            "com.ss.ttvideoengine.TTVideoEngine"
     };
 
     private static final String[] MODEL_ENTRY_METHODS = {
@@ -136,7 +136,7 @@ final class QualityHooks {
     /** 对象图遍历用的实例字段清单按类缓存（含父类），避免每节点重扫 declaredFields。 */
     private static final Map<Class<?>, List<Field>> INSTANCE_FIELDS_CACHE =
             Collections.synchronizedMap(new WeakHashMap<>());
-    /** 首次模型发现汇总只打一条（wMust 保底送达）。 */
+    /** 首次模型发现汇总只打一条（D 级，详细日志才转发）。 */
     private static final AtomicBoolean DISCOVERY_LOGGED = new AtomicBoolean(false);
     /** 安装期真实结果，给 DouyinModule 的 subsystemFailure/HookHealth 复核用。 */
     private static volatile boolean installedOk;
@@ -780,11 +780,13 @@ final class QualityHooks {
         } catch (Throwable error) {
             Log.w(DouyinModule.TAG, "quality engine discovery failed", error);
         }
-        // 首次发现结束打一条汇总（wMust 保底）：没有它，「模型到底找没找到」
-        // 在统一日志里是空白，只能靠后续钉死日志反推。
+        // 首次发现结束打一条汇总（D 级）：这条运行时发现是兜底路径，
+        // 找到/没找到都不代表画质锁定失效（引擎入口+模型基类钩子才是主路径），
+        // 默认不该每进程刷一条；开详细日志排查时仍能看到扫描结果。
         if (DISCOVERY_LOGGED.compareAndSet(false, true)) {
-            HookLog.wMust(DouyinModule.TAG, "模型发现汇总：扫描 " + seen.size()
-                    + " 节点，模型=" + (found == null ? "未找到" : found.getName()));
+            HookLog.d(DouyinModule.TAG, "模型发现汇总：扫描 " + seen.size()
+                    + " 节点，模型=" + (found == null
+                    ? "未找到（兜底路径，入口钩子仍在）" : found.getName()));
         }
     }
 

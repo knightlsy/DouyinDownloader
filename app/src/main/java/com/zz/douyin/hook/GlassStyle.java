@@ -248,7 +248,7 @@ final class GlassStyle {
                     .setInterpolator(new OvershootInterpolator(1.1f))
                     .start();
         } catch (Throwable error) {
-            Log.w(TAG, "glass enter animation failed", error);
+            Log.i(TAG, "glass enter animation failed", error);
             revealNow(column);
             return;
         }
@@ -362,7 +362,7 @@ final class GlassStyle {
                     & Configuration.UI_MODE_NIGHT_MASK;
             return uiMode == Configuration.UI_MODE_NIGHT_YES;
         } catch (Throwable error) {
-            Log.w(TAG, "glass: theme probe failed, assume light", error);
+            Log.i(TAG, "glass: theme probe failed, assume light", error);
             return false;
         }
     }
@@ -409,7 +409,7 @@ final class GlassStyle {
                 }
             }
         } catch (Throwable error) {
-            Log.w(TAG, "glass: sample host background failed", error);
+            Log.i(TAG, "glass: sample host background failed", error);
         }
         return null;
     }
@@ -466,7 +466,7 @@ final class GlassStyle {
                     .invoke(manager);
             return Boolean.TRUE.equals(enabled);
         } catch (Throwable error) {
-            Log.w(TAG, "glass: cross window blur probe failed", error);
+            Log.i(TAG, "glass: cross window blur probe failed", error);
             return null;
         }
     }
@@ -482,7 +482,7 @@ final class GlassStyle {
                     .invoke(window, blurPx);
             return true;
         } catch (Throwable error) {
-            Log.w(TAG, "glass: setBackgroundBlurRadius failed", error);
+            Log.i(TAG, "glass: setBackgroundBlurRadius failed", error);
             return false;
         }
     }

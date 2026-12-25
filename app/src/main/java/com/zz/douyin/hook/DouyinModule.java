@@ -24,6 +24,9 @@ public final class DouyinModule extends XposedModule {
     /** 回调失败的「只报一次」存档，避免高频路径刷屏。 */
     private static final Set<String> LOGGED_FAILURES =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
+    /** 远程偏好成功只记一次（按组名），防启动期 I 日志刷屏吃预算。 */
+    private static final Set<String> LOGGED_PREFS_OK =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     /**
      * 拦截器里的回调隔离。
@@ -88,7 +91,7 @@ public final class DouyinModule extends XposedModule {
         com.zz.douyin.HookLog.setPrefs(modulePrefs);
         if (!com.zz.douyin.FilterPreferences.readModuleEnabled(modulePrefs)) {
             log(Log.INFO, TAG, "模块开关关闭，跳过全部 hook");
-            HookLog.w(TAG, "模块总开关是关的，一个 hook 都没装（改了要重启抖音才生效）");
+            HookLog.i(TAG, "模块总开关是关的，一个 hook 都没装（改了要重启抖音才生效）");
             com.zz.douyin.HookHealth.record("抖音增强总开关", false, "已关闭，入口未装载");
             com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
             return;
@@ -101,12 +104,19 @@ public final class DouyinModule extends XposedModule {
         if (com.zz.douyin.HostVersionProfile.activeSupported()) {
             HookLog.i(TAG, "抖音版本受支持: " + profile.versionName
                     + " (" + profile.versionCode + ")，已加载对应注入档案");
+        } else if (com.zz.douyin.HostVersionProfile.activeHostCode() <= 0) {
+            // 首读拿不到 Context 是预期内（Application 未创建），首个
+            // Activity 恢复时会重读；这里只记 I 级，不吓人。
+            HookLog.i(TAG, "抖音版本首读待重读: 原因="
+                    + com.zz.douyin.HostVersionProfile.lastReadError()
+                    + "，暂走最近一版档案+签名兜底");
         } else {
             HookLog.wMust(TAG, "抖音版本未在支持档案内: "
                     + com.zz.douyin.HostVersionProfile.activeHostName()
                     + " (versionCode="
                     + com.zz.douyin.HostVersionProfile.activeHostCode()
-                    + ")，注入走最近一版档案+签名兜底，当前支持 "
+                    + ")，原因=" + com.zz.douyin.HostVersionProfile.lastReadError()
+                    + "，注入走最近一版档案+签名兜底，当前支持 "
                     + com.zz.douyin.HostVersionProfile.supportedVersionNames());
         }
 
@@ -199,8 +209,9 @@ public final class DouyinModule extends XposedModule {
         com.zz.douyin.HookHealth.record("分享面板下载入口",
                 ShareFunctionEntry.isInstalled(), ShareFunctionEntry.installFailure());
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
-        // 安装汇总是一次性关键行：wMust 保底，不被启动期日志洪流限流丢掉。
-        HookLog.wMust(TAG, "全部 hook 装载流程结束");
+        // 安装成功汇总走 I 级（详细日志才转发）：失败子系统已逐条 wMust，
+        // 健康汇总也另有一条，成功路径默认不刷屏。
+        HookLog.i(TAG, "全部 hook 装载流程结束，子系统成功 " + installedSubsystems.size() + " 个: " + installedSubsystems);
         com.zz.douyin.HookHealth.publish(currentContext(), hostVersion(), moduleVersion());
     }
 
@@ -242,6 +253,8 @@ public final class DouyinModule extends XposedModule {
         }
     }
 
+    private final java.util.List<String> installedSubsystems = new java.util.ArrayList<>();
+
     private void installSubsystem(String display, String name, HookInstaller installer) {
         try {
             installer.install();
@@ -254,10 +267,11 @@ public final class DouyinModule extends XposedModule {
                 return;
             }
             log(Log.INFO, TAG, "hook subsystem installed: " + name);
-            HookLog.i(TAG, "子系统装载成功: " + display);
+            installedSubsystems.add(display);
             com.zz.douyin.HookHealth.record(display, true, null);
         } catch (Throwable error) {
-            com.zz.douyin.HookHealth.record(display, false, String.valueOf(error));
+            com.zz.douyin.HookHealth.record(display, false, String.valueOf(error),
+                    "install", "", name, "", error.getClass().getName());
             log(Log.ERROR, TAG, "hook subsystem failed: " + name, error);
             /* 失败原因必须进统一日志，不能只进 logcat。
              *
@@ -282,7 +296,11 @@ public final class DouyinModule extends XposedModule {
     private SharedPreferences safeRemotePrefs(String name) {
         try {
             SharedPreferences prefs = getRemotePreferences(name);
-            HookLog.i(TAG, "远程偏好[" + name + "] = " + (prefs == null ? "null" : "ok"));
+            // 成功只记一次：启动期多子系统重复取同一组偏好，逐条打 I
+            // 会把启动窗口的 I/D 预算吃光、触发限流丢弃汇总。
+            if (prefs == null || LOGGED_PREFS_OK.add(name)) {
+                HookLog.i(TAG, "远程偏好[" + name + "] = " + (prefs == null ? "null" : "ok"));
+            }
             return prefs;
         } catch (Throwable error) {
             HookLog.w(TAG, "远程偏好[" + name + "] 读取抛异常: " + error);
@@ -302,10 +320,11 @@ public final class DouyinModule extends XposedModule {
             process = android.app.Application.getProcessName();
         } catch (Throwable ignored) {
         }
-        HookLog.i(TAG, "onPackageReady pid=" + android.os.Process.myPid() + " 进程=" + process);
         try {
             long props = getFrameworkProperties();
-            HookLog.i(TAG, "框架=" + getFrameworkName() + " " + getFrameworkVersion()
+            HookLog.i(TAG, "onPackageReady pid=" + android.os.Process.myPid()
+                    + " 进程=" + process
+                    + " 框架=" + getFrameworkName() + " " + getFrameworkVersion()
                     + " api=" + getApiVersion()
                     + " props=" + props
                     + " capRemote=" + ((props & io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE) != 0L));
@@ -377,12 +396,39 @@ public final class DouyinModule extends XposedModule {
                     isolate("hook log init", () -> HookLog.init(activity.getApplicationContext()));
                     if (!resumedLogged) {
                         resumedLogged = true;
-                        HookLog.i(TAG, "首个 Activity 恢复: "
-                                + activity.getClass().getName() + "（此前暂存的启动日志已补发）");
                         // onPackageReady 时多半没有 Context，健康状态广播发不出去、
                         // 宿主版本也读不到；这里拿到真 Context 后补发一次。
-                        HookLog.i(TAG, "宿主抖音版本=" + hostVersion()
-                                + " 模块版本=" + moduleVersion());
+                        // 两条启动 I 合并成一条，省启动窗口预算。
+                        HookLog.i(TAG, "首个 Activity 恢复: "
+                                + activity.getClass().getName()
+                                + " 宿主抖音版本=" + hostVersion()
+                                + " 模块版本=" + moduleVersion()
+                                + "（此前暂存的启动日志已补发）");
+                        // onPackageReady 时 Context 为 null，版本档案没匹配上；
+                        // 这里拿到真 Context 后重读一次，注入代码读 active()
+                        // 是动态的，后续长按/分享即用正确档案。
+                        if (com.zz.douyin.HostVersionProfile.activeHostCode() <= 0) {
+                            isolate("host version profile retry", () -> {
+                                com.zz.douyin.HostVersionProfile p =
+                                        com.zz.douyin.HostVersionProfile.init(
+                                                activity.getApplicationContext());
+                                String reread = "版本档案重读: "
+                                        + com.zz.douyin.HostVersionProfile.activeHostName()
+                                        + " (versionCode="
+                                        + com.zz.douyin.HostVersionProfile.activeHostCode()
+                                        + ") 受支持="
+                                        + com.zz.douyin.HostVersionProfile.activeSupported()
+                                        + " 档案=" + p.versionName
+                                        + " 原因=" + com.zz.douyin.HostVersionProfile.lastReadError();
+                                // 受支持是预期内状态，I 级即可；不支持（含仍读不到
+                                // 版本）才 wMust 保底，方便补档案。
+                                if (com.zz.douyin.HostVersionProfile.activeSupported()) {
+                                    HookLog.i(TAG, reread);
+                                } else {
+                                    HookLog.wMust(TAG, reread);
+                                }
+                            });
+                        }
                         isolate("hook health publish", () -> com.zz.douyin.HookHealth.publish(
                                 activity.getApplicationContext(), hostVersion(), moduleVersion()));
                     }

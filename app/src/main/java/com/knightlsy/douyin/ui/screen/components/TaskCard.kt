@@ -42,7 +42,8 @@ import com.knightlsy.douyin.data.DownloadKind
 import com.knightlsy.douyin.data.DownloadStatus
 import com.knightlsy.douyin.data.DownloadTask
 import com.knightlsy.douyin.data.HistoryFiles
-import com.knightlsy.douyin.data.humanizeError
+import com.knightlsy.douyin.data.DownloadFailureKind
+import com.knightlsy.douyin.data.classifyDownloadFailure
 import com.knightlsy.douyin.ui.formatBytes
 import com.knightlsy.douyin.ui.components.BgGlassTier
 import com.knightlsy.douyin.ui.components.BgProgressLine
@@ -240,13 +241,34 @@ fun TaskCard(
         }
 
         if (task.status == DownloadStatus.FAILED && !task.errorMessage.isNullOrBlank()) {
+            // 失败原因分类标签 + 处置建议：链接过期/网络/画质不可用
+            // 分开说，用户一眼知道是等网络、换档位还是重新解析。
+            val failure = classifyDownloadFailure(task.errorMessage)
             Spacer(Modifier.height(10.dp))
-            Text(
-                text = humanizeError(task.errorMessage),
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                color = c.ink2,
-            )
+            Row(verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(c.danger.copy(alpha = 0.12f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = failure.kind.label,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = c.danger,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = failure.message,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = c.ink2,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
 
         // 操作行：胶囊按钮，主行动（继续/重试/打开）黑底，其余描边，删除红字
@@ -281,7 +303,16 @@ fun TaskCard(
             )
             task.status == DownloadStatus.FAILED ||
                 task.status == DownloadStatus.CANCELLED || isPartial -> listOf(
-                { PillAction("重试", primary = true, onClick = onRetry) },
+                {
+                    // 链接过期类重试会先重新解析，按钮上明说，不让用户
+                    // 以为还是拿旧地址硬下
+                    val retryLabel = if (
+                        task.status == DownloadStatus.FAILED &&
+                        classifyDownloadFailure(task.errorMessage).kind ==
+                        DownloadFailureKind.LINK_EXPIRED
+                    ) "重新解析重试" else "重试"
+                    PillAction(retryLabel, primary = true, onClick = onRetry)
+                },
                 { PillAction("删除", danger = true) { showDeleteDialog = true } },
             )
             task.status == DownloadStatus.COMPLETED &&
@@ -387,7 +418,7 @@ private fun CoverFallbackLabel(type: ContentType) {
     }
 }
 
-// humanizeError 已提为 data 包 internal，与失败通知共用一份（见 DownloadNotificationHelper.kt）。
+// 失败分类与文案在 data 包 DownloadFailure.kt，与失败通知共用一份。
 
 private fun formatSpeed(bytesPerSec: Long): String = when {
     bytesPerSec >= 1024 * 1024 -> String.format("%.1f MB/s", bytesPerSec / 1048576.0)

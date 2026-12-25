@@ -177,7 +177,7 @@ public final class SparkRunner {
         lastChainLogAt = now;
         ClassLoader loader = hostLoader;
         if (loader == null) {
-            HookLog.w(TAG, "读取链路自检跳过：ClassLoader 为空");
+            HookLog.i(TAG, "读取链路自检跳过：ClassLoader 为空");
             return;
         }
         SparkImBridge.logChain(loader);
@@ -529,24 +529,24 @@ public final class SparkRunner {
         if (forced && !selected.isEmpty()) {
             if (!config.enabled) {
                 voidForceRequest(forceAt);
-                HookLog.w(TAG, "收到手选名单请求但续火花总开关是关的，本次不发（请求已作废）");
+                HookLog.i(TAG, "收到手选名单请求但续火花总开关是关的，本次不发（请求已作废）");
             } else {
                 HookLog.i(TAG, "收到手选名单请求 at=" + forceAt + "，共 " + selected.size()
                         + " 个会话（手选绕过群聊不续/不续名单，总开关除外）");
                 if (!dispatchSelected(selected, forceAt)) {
-                    HookLog.w(TAG, "手选请求未被接受（上下文未就绪或队列满），下次切页重试");
+                    HookLog.i(TAG, "手选请求未被接受（上下文未就绪或队列满），下次切页重试");
                 }
             }
             handledManual = true;
         } else if (forced) {
             if (!config.enabled) {
                 voidForceRequest(forceAt);
-                HookLog.w(TAG, "收到手动请求但续火花总开关是关的，本次不执行（请求已作废）");
+                HookLog.i(TAG, "收到手动请求但续火花总开关是关的，本次不执行（请求已作废）");
             } else {
                 HookLog.i(TAG, "收到「立即续一次」请求 at=" + forceAt);
                 // auto=false：手动补一次之后，当天的自动触发仍然应该发生
                 if (!dispatch(config, false, forceAt)) {
-                    HookLog.w(TAG, "手动请求未被接受（上下文未就绪或队列满），下次切页重试");
+                    HookLog.i(TAG, "手动请求未被接受（上下文未就绪或队列满），下次切页重试");
                 }
             }
             handledManual = true;
@@ -562,7 +562,7 @@ public final class SparkRunner {
         if (refreshOnly) {
             HookLog.i(TAG, "收到「只刷新」请求 at=" + refreshAt + "，读取会话（不发消息）");
             if (!dispatchRefresh(refreshAt)) {
-                HookLog.w(TAG, "刷新请求未被接受（上下文未就绪或队列满），下次切页重试");
+                HookLog.i(TAG, "刷新请求未被接受（上下文未就绪或队列满），下次切页重试");
             }
             handledManual = true;
         }
@@ -727,7 +727,7 @@ public final class SparkRunner {
      */
     private static boolean acceptManual(PendingRun entry) {
         if (appContext == null || hostLoader == null) {
-            HookLog.w(TAG, "起不了这一轮：上下文或 ClassLoader 还没就绪");
+            HookLog.i(TAG, "起不了这一轮：上下文或 ClassLoader 还没就绪");
             return false;
         }
         synchronized (QUEUE_LOCK) {
@@ -763,7 +763,7 @@ public final class SparkRunner {
             return acceptManual(new PendingRun(false, null, forceAt, 0L));
         }
         if (appContext == null || hostLoader == null) {
-            HookLog.w(TAG, "起不了这一轮：上下文或 ClassLoader 还没就绪");
+            HookLog.i(TAG, "起不了这一轮：上下文或 ClassLoader 还没就绪");
             return false;
         }
         synchronized (QUEUE_LOCK) {
@@ -892,7 +892,7 @@ public final class SparkRunner {
                     ? SparkPreferences.read(freshPrefs).enabled
                     : config.enabled;
             if (!enabledNow) {
-                HookLog.w(TAG, "总开关已关，本轮不发送（请求作废）");
+                HookLog.i(TAG, "总开关已关，本轮不发送（请求作废）");
                 SparkEvents.publishResult(ctx, 0, 0, 0, 0, false, "", consumedForceAt);
                 return;
             }

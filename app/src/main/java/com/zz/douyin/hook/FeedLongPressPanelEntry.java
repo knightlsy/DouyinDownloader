@@ -8,6 +8,9 @@ import android.widget.TextView;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -87,8 +90,12 @@ final class FeedLongPressPanelEntry {
      * 也不误杀别的面板。跨分组记账不变：同一面板各分组共享
      * params/Aweme，任一键命中即跳过后续分组。
      */
-    private static final long PANEL_DEDUP_WINDOW_MS = 1500L;
-    private static final Map<Object, Long> HANDLED_PANELS = new WeakHashMap<>();
+    // 2026-12-25 系统修：不再用时间窗记账误杀。跨分组只认「已有我们的项」：
+    // 同一 panelKey 下先前分组 List 里有我们的项时，把它从旧 List 摘掉、
+    // 注入当前分组（最新分组胜出）。预构建/已关闭面板的旧 List 被摘干净，
+    // 真正显示的分组永远有且只有一个入口；关掉重开是新 List，照常注入。
+    private static final Map<Object, List<WeakReference<List<Object>>>> PANEL_LISTS =
+            new WeakHashMap<>();
 
     private FeedLongPressPanelEntry() {
     }
@@ -245,7 +252,7 @@ final class FeedLongPressPanelEntry {
         }
 
         installedOk = installFailure == null;
-        HostMenuInjector.log("长按面板注入已装载");
+        HostMenuInjector.info("长按面板注入已装载");
     }
 
     // ------------------------------------------------------------------ 注入项
@@ -264,20 +271,14 @@ final class FeedLongPressPanelEntry {
         if (!CommentHook.masterEnabledNow()) {
             return;
         }
-        // 跨分组去重：同一面板的后续分组直接跳过（见 HANDLED_PANELS 说明）。
-        // 只查当前 List 是不够的 —— 每组是不同的 List，查不到上一组的注入。
         Object panelKey = panelKeyOf(group, list);
-        if (panelRecentlyHandled(panelKey)) {
-            return;
-        }
         boolean hostHasOwn = false;
         for (Object item : list) {
             if (item == null) {
                 continue;
             }
             if (OUR_ID.equals(readField(item, "g"))) {
-                markPanelHandled(panelKey);
-                return;
+                return; // 当前 List 已有我们的项（同面板重复构建）
             }
             if (downloadClass.isInstance(item)) {
                 hostHasOwn = true;
@@ -290,16 +291,19 @@ final class FeedLongPressPanelEntry {
          * 两项并存（宿主项在后续分组时我们已先注入），行为不一致。
          * 标题已区分（保存至相册 vs 无水印下载），并存可接受；跨分组去重记账不变。 */
         if (hostHasOwn) {
-            HostMenuInjector.log("长按面板：宿主已有下载项，仍注入无水印下载（标题区分）");
+            HostMenuInjector.info("长按面板：宿主已有下载项，仍注入无水印下载（标题区分）");
         }
         Object ours = buildItem(group, downloadClass, list);
         if (ours == null) {
             // 造项失败不记账：下一组还有机会重试，面板不至于完全没入口。
             return;
         }
+        // 摘掉同一面板先前分组里的我们的项，保证全面板只有一个入口，
+        // 且入口落在最新构建的分组（预构建/旧面板不会把入口带走）。
+        removeOursFromPriorLists(panelKey, list);
         list.add(ours);   // ← 唯一一处对宿主 List 的写，已在 caller 的 try/catch 内
-        markPanelHandled(panelKey);
-        HostMenuInjector.log("长按面板注入「下载」项成功");
+        rememberPanelList(panelKey, list);
+        HostMenuInjector.info("长按面板注入「下载」项成功");
     }
 
     /**
@@ -340,25 +344,48 @@ final class FeedLongPressPanelEntry {
         return null;
     }
 
-    private static boolean panelRecentlyHandled(Object panelKey) {
-        if (panelKey == null) {
-            // 无身份键就不记账、不抑制（E3）：同面板重复注入只靠
-            // appendOurs 里当前 List 的 OUR_ID 检查兜底
-            return false;
-        }
-        long now = System.currentTimeMillis();
-        synchronized (HANDLED_PANELS) {
-            Long at = HANDLED_PANELS.get(panelKey);
-            return at != null && now - at < PANEL_DEDUP_WINDOW_MS;
-        }
-    }
-
-    private static void markPanelHandled(Object panelKey) {
+    private static void removeOursFromPriorLists(Object panelKey, List<Object> current) {
         if (panelKey == null) {
             return;
         }
-        synchronized (HANDLED_PANELS) {
-            HANDLED_PANELS.put(panelKey, System.currentTimeMillis());
+        synchronized (PANEL_LISTS) {
+            List<WeakReference<List<Object>>> lists = PANEL_LISTS.get(panelKey);
+            if (lists == null) {
+                return;
+            }
+            Iterator<WeakReference<List<Object>>> it = lists.iterator();
+            while (it.hasNext()) {
+                List<Object> prior = it.next().get();
+                if (prior == null) {
+                    it.remove();
+                    continue;
+                }
+                if (prior == current) {
+                    continue;
+                }
+                try {
+                    prior.removeIf(item -> item != null
+                            && OUR_ID.equals(readField(item, "g")));
+                } catch (Throwable ignored) {
+                    // 旧 List 不可写就算了，当前分组照常注入，宁可多一份不误杀
+                }
+            }
+        }
+    }
+
+    private static void rememberPanelList(Object panelKey, List<Object> list) {
+        if (panelKey == null) {
+            return;
+        }
+        synchronized (PANEL_LISTS) {
+            List<WeakReference<List<Object>>> lists =
+                    PANEL_LISTS.computeIfAbsent(panelKey, k -> new ArrayList<>());
+            for (WeakReference<List<Object>> ref : lists) {
+                if (ref.get() == list) {
+                    return;
+                }
+            }
+            lists.add(new WeakReference<>(list));
         }
     }
 

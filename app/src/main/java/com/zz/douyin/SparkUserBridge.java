@@ -73,7 +73,8 @@ import java.util.concurrent.TimeUnit;
  *
  * 每一步的结果都写 {@link HookLog}（hook 侧日志经广播进 App 的日志页）。
  * L1 判定失败时会把 IMUserRepository 的**类信息**和**全部声明方法的签名**
- * 分片打到日志（W 级，后台线程发，避免撞上 HookLog 每秒 20 条的限流），
+ * 分片打到日志（D 级，只在详细日志开关开时转发到 App，后台线程发，
+ * 避免撞上 HookLog 每秒限流；默认只留链路构建成功/失败一条汇总），
  * 这样下一轮真机日志就能直接看到宿主实际长什么样，不用再加一轮诊断。
  */
 final class SparkUserBridge {
@@ -245,7 +246,7 @@ final class SparkUserBridge {
         Handles h = handles(loader);
         if (h == null) {
             recordMiss(uid);
-            HookLog.w(TAG, "昵称查不了 uid=" + shortId(uid)
+            HookLog.i(TAG, "昵称查不了 uid=" + shortId(uid)
                     + "：链路没构建成功（原因见「昵称链路构建失败」那行）");
             return null;
         }
@@ -589,7 +590,7 @@ final class SparkUserBridge {
                     instance == null);
         } catch (Throwable t) {
             buildSummary = "构建抛异常 " + t;
-            HookLog.e(TAG, "构建昵称查询链路失败", t);
+            HookLog.i(TAG, "构建昵称查询链路失败 ← " + t);
             return null;
         }
     }
@@ -1096,7 +1097,7 @@ final class SparkUserBridge {
 
         if (name != null) {
             l4Winner = hit;
-            HookLog.w(TAG, "昵称 L4 兜底命中方法 " + hit.method.getName()
+            HookLog.i(TAG, "昵称 L4 兜底命中方法 " + hit.method.getName()
                     + "，后续会话直接复用它，不再遍历");
             return name;
         }
@@ -1112,18 +1113,19 @@ final class SparkUserBridge {
     // ── 内部：诊断 dump ──
 
     /**
-     * L1 判定失败时把类信息和全部声明方法的签名打到日志（W 级）。
+     * L1 判定失败时把类信息和全部声明方法的签名打到日志（D 级，详细日志才转发）。
      *
      * 类信息同步发（就三行）；签名分片交给一条后台守护线程发：
-     * 一是 build 可能跑在主线程（onResume 的 logChain），二是 HookLog 每秒只转发
-     * 20 条，一次性甩几十条会被限流丢掉 —— 丢了就等于这次诊断白做。
+     * 一是 build 可能跑在主线程（onResume 的 logChain），二是 HookLog 对 I/D
+     * 每秒只转发 12 条，一次性甩几十条会被限流丢掉 —— 丢了就等于这次诊断白做。
+     * 每组 10 条歇 1.1 秒，正好压在 I/D 预算内。
      */
     private static void dumpSignatures(Class<?> repoClass, List<Method> methods,
                                        List<Object> repositories, Class<?> imUser,
                                        Class<?> function1) {
         long now = System.currentTimeMillis();
         if (now - lastDumpAt < DUMP_COOLDOWN_MS) {
-            HookLog.w(TAG, "昵称诊断 · 签名 dump 冷却中（上次 "
+            HookLog.d(TAG, "昵称诊断 · 签名 dump 冷却中（上次 "
                     + ((now - lastDumpAt) / 1000) + " 秒前）");
             return;
         }
@@ -1137,7 +1139,7 @@ final class SparkUserBridge {
             }
             ifaces.append(i.getName());
         }
-        HookLog.w(TAG, "昵称诊断 · 类 " + repoClass.getName()
+        HookLog.d(TAG, "昵称诊断 · 类 " + repoClass.getName()
                 + "：interface=" + repoClass.isInterface()
                 + " abstract=" + Modifier.isAbstract(mod)
                 + " modifiers=" + Modifier.toString(mod)
@@ -1163,13 +1165,13 @@ final class SparkUserBridge {
             ctorWorked = c.newInstance() != null;
         } catch (Throwable ignored) {
         }
-        HookLog.w(TAG, "昵称诊断 · 实例来源：INSTANCE 字段="
+        HookLog.d(TAG, "昵称诊断 · 实例来源：INSTANCE 字段="
                 + (hasInstanceField ? "有（值 " + (instanceValue == null ? "null" : "非 null") + "）" : "无")
                 + "，无参构造=" + (hasNoArgCtor ? "有" : "无")
                 + "（new 出来=" + ctorWorked + "）"
                 + "，已拿到实例 " + repositories.size() + " 个");
 
-        HookLog.w(TAG, "昵称诊断 · L1 依赖：IMUser=" + (imUser == null ? "没找到" : "找到")
+        HookLog.d(TAG, "昵称诊断 · L1 依赖：IMUser=" + (imUser == null ? "没找到" : "找到")
                 + "，Function1=" + (function1 == null ? "没找到" : "找到")
                 + "；声明方法 " + methods.size() + " 个，签名分片在后台线程发出");
 
@@ -1218,17 +1220,17 @@ final class SparkUserBridge {
                 chunks.add(cur.toString());
             }
             for (int i = 0; i < chunks.size(); i++) {
-                HookLog.w(TAG, "昵称签名 " + (i + 1) + "/" + chunks.size() + " · " + chunks.get(i));
+                HookLog.d(TAG, "昵称签名 " + (i + 1) + "/" + chunks.size() + " · " + chunks.get(i));
                 if ((i + 1) % DUMP_GROUP == 0) {
                     Thread.sleep(DUMP_GROUP_PAUSE_MS);
                 }
             }
-            HookLog.w(TAG, "昵称诊断 · 签名 dump 完成：" + lines.size() + " 个方法 / "
+            HookLog.d(TAG, "昵称诊断 · 签名 dump 完成：" + lines.size() + " 个方法 / "
                     + chunks.size() + " 条");
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
-            HookLog.w(TAG, "昵称诊断 · 签名 dump 抛异常 " + t);
+            HookLog.d(TAG, "昵称诊断 · 签名 dump 抛异常 " + t);
         }
     }
 

@@ -1,6 +1,7 @@
 package com.zz.douyin.hook;
 
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
@@ -132,6 +133,10 @@ final class ShareFunctionEntry {
      * 失败、走宿主模板动作。活条目数量受宿主面板本身约束，弱引用不憋住实例。
      */
     private static final List<Entry> OURS = new ArrayList<>();
+    /** 跨 adapter 去重记账：同一面板多组 adapter 各构建列表时只注入一份。 */
+    private static volatile String lastInjectAid = "";
+    private static volatile long lastInjectAt;
+    private static volatile WeakReference<Object> lastInjectAdapter;
 
     /** 我们自己的一个项：克隆自哪个模板实例、注入时绑定的是哪个作品。 */
     private static final class Entry {
@@ -200,7 +205,7 @@ final class ShareFunctionEntry {
                         return result;
                     });
             installed = true;
-            HostMenuInjector.log("分享面板数据注入已挂钩：ShareFunctionAdapter#setData(List)"
+            HostMenuInjector.info("分享面板数据注入已挂钩：ShareFunctionAdapter#setData(List)"
                     + "（往 adapter 自己的 List 里加一项，不碰 View 树）");
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板数据注入挂钩失败 ← " + error);
@@ -261,7 +266,7 @@ final class ShareFunctionEntry {
                         }
                         return chain.proceed();
                     });
-            HostMenuInjector.log("分享面板点击保护已挂钩：" + guard.getName()
+            HostMenuInjector.info("分享面板点击保护已挂钩：" + guard.getName()
                     + "（我们那一项永不被宿主吞掉）");
         } catch (Throwable error) {
             HostMenuInjector.log("分享面板点击保护挂钩失败 ← " + error);
@@ -286,7 +291,7 @@ final class ShareFunctionEntry {
         }
         String listClass = list.getClass().getName();
         int before = list.size();
-        HostMenuInjector.log("setData 命中：list=" + listClass + " size=" + before
+        HostMenuInjector.info("setData 命中：list=" + listClass + " size=" + before
                 + " 参数=" + (args == null || args.isEmpty() ? "无"
                 : args.get(0) == null ? "null" : args.get(0).getClass().getName()));
 
@@ -294,11 +299,6 @@ final class ShareFunctionEntry {
             logOnce("setData：列表是空的，没有模板可用，本次不注入");
             return;
         }
-        if (containsOurs(list)) {
-            logOnce("setData：列表里已经有我们的入口了，跳过");
-            return;
-        }
-
         /* 场景判断（审查条目 2）：这个 Adapter 被所有分享面板共用，旧实现无条件
          * 注入，点击按「当前占屏作品」下载 —— 个人页/搜索页/直播间打开分享面板
          * 也会出现入口，点下去下的是后台 Feed 的视频。现在注入前必须确认当前
@@ -309,6 +309,13 @@ final class ShareFunctionEntry {
             logOnce("setData：当前没有可确认的占屏作品（非 Feed/详情场景），本次不注入");
             return;
         }
+        // 旧克隆清理：boundAid 过期的移除、多份只留一份；留有有效一份就跳过。
+        if (pruneOurs(list, boundAid)) {
+            logOnce("setData：列表里已经有我们的入口了，跳过");
+            return;
+        }
+        // 跨 adapter 不再用时间窗记账（会误杀重开的面板）；
+        // 同面板重复靠上面列表内已有入口的清理/跳过。
 
         Object templateItem = pickTemplate(list);
         if (templateItem == null) {
@@ -351,11 +358,14 @@ final class ShareFunctionEntry {
         }
 
         Integer viewType = viewTypeOf(adapter, list.size() - 1);
-        HostMenuInjector.log("分享面板注入成功：模板=" + templateFunction.getClass().getName()
+        HostMenuInjector.info("分享面板注入成功：模板=" + templateFunction.getClass().getName()
                 + " list=" + listClass + " " + before + "→" + list.size()
                 + " getItemViewType(" + (list.size() - 1) + ")=" + viewType
                 + "（2=图标+文字的经典 ViewHolder，1=canvas）");
 
+        lastInjectAid = boundAid;
+        lastInjectAt = SystemClock.uptimeMillis();
+        lastInjectAdapter = new WeakReference<>(adapter);
         notifyChanged(adapter);
     }
 
@@ -430,14 +440,30 @@ final class ShareFunctionEntry {
         return null;
     }
 
-    /** 列表里是不是已经有我们塞进去的项。 */
-    private static boolean containsOurs(List<Object> list) {
-        for (Object item : list) {
-            if (isOurs(itemFunction(item))) {
-                return true;
+    /**
+     * 清理列表里的旧克隆：boundAid 与当前作品不一致的移除（死入口），
+     * 有效的多份只留第一份。返回是否留有有效一份。
+     */
+    private static boolean pruneOurs(List<Object> list, String boundAid) {
+        boolean kept = false;
+        for (int i = list.size() - 1; i >= 0; i--) {
+            Entry entry = entryOf(itemFunction(list.get(i)));
+            if (entry == null) {
+                continue;
+            }
+            if (!boundAid.equals(entry.boundAid) || kept) {
+                try {
+                    list.remove(i);
+                    HostMenuInjector.info("分享面板旧入口已清理：boundAid=" + entry.boundAid);
+                } catch (Throwable ignored) {
+                    // List 不可变就留着，点击侧 boundAid 校验兜底
+                    kept = true;
+                }
+            } else {
+                kept = true;
             }
         }
-        return false;
+        return kept;
     }
 
     /**
@@ -488,7 +514,7 @@ final class ShareFunctionEntry {
         int copied = copyFields(template, ours);
         remember(ours, template, boundAid);
         installFunctionHooks(template);
-        HostMenuInjector.log("已克隆宿主项：" + template.getClass().getName()
+        HostMenuInjector.info("已克隆宿主项：" + template.getClass().getName()
                 + "，抄到字段 " + copied + " 个");
         return ours;
     }
@@ -773,16 +799,48 @@ final class ShareFunctionEntry {
         }
     }
 
-    /** 兜底返回值：boolean 给 false、Integer 给 null、String 给空串、void 给 null。 */
+    /**
+     * 兜底返回值（审计 P0）：delegate/proceed 异常时绝不能给基本类型返回
+     * null——宿主拿到后拆箱（longValue/doubleValue/booleanValue…）即 NPE
+     * 崩在宿主进程。全部基本类型与包装类型给非 null 零值；String 给
+     * 空串；数组给空数组、枚举给首个常量（宿主遍历/switch 不炸）；
+     * void 与其余引用类型给 null（引用类型 null 是合法值）。
+     */
     private static Object safeDefault(Class<?> returnType) {
-        if (returnType == boolean.class) {
+        if (returnType == boolean.class || returnType == Boolean.class) {
             return Boolean.FALSE;
         }
-        if (returnType == int.class) {
+        if (returnType == byte.class || returnType == Byte.class) {
+            return (byte) 0;
+        }
+        if (returnType == short.class || returnType == Short.class) {
+            return (short) 0;
+        }
+        if (returnType == int.class || returnType == Integer.class) {
             return 0;
+        }
+        if (returnType == long.class || returnType == Long.class) {
+            return 0L;
+        }
+        if (returnType == float.class || returnType == Float.class) {
+            return 0f;
+        }
+        if (returnType == double.class || returnType == Double.class) {
+            return 0d;
+        }
+        if (returnType == char.class || returnType == Character.class) {
+            return '\0';
         }
         if (returnType == String.class) {
             return "";
+        }
+        if (returnType.isArray()) {
+            return java.lang.reflect.Array.newInstance(
+                    returnType.getComponentType(), 0);
+        }
+        if (returnType.isEnum()) {
+            Object[] constants = returnType.getEnumConstants();
+            return constants != null && constants.length > 0 ? constants[0] : null;
         }
         return null;
     }
@@ -870,7 +928,7 @@ final class ShareFunctionEntry {
                 return;
             }
         }
-        HostMenuInjector.log("分享面板入口：宿主调了 " + key);
+        HostMenuInjector.info("分享面板入口：宿主调了 " + key);
     }
 
     private static void logOnce(String message) {

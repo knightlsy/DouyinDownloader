@@ -293,7 +293,9 @@ final class CommentHook {
 
         available = true;
         unavailableReason = null;
-        Diag.key("评论媒体下载已装载：列表控件=" + recyclerView.getName()
+        // 装载成功走 I 级（详细日志才转发），不走 Diag 的 W 通道；
+        // Diag 留给长按诊断/失败，默认可见。
+        HookLog.i(LOG_TAG, "评论媒体下载已装载：列表控件=" + recyclerView.getName()
                 + " 挂钩入口=" + hooked + " 个；长按评论即可出现下载入口");
         Diag.flush();
         module.log(Log.INFO, TAG, "comment media hook installed on " + recyclerView.getName());
@@ -576,6 +578,10 @@ final class CommentHook {
         final long captureAt = now;
         currentItem = new WeakReference<>(item);
         snapshot = media;
+        /* 新一次长按 = 新的显示对象：先撤掉上一次的悬浮按钮（审计 P0）。
+         * 否则旧按钮在 TTL 内还挂着，点击却读已被本次覆盖的全局
+         * currentItem/snapshot，下到的是这条新评论而非按钮出现时那条。 */
+        removeSaveButton();
         // 抓取已在主线程（触控回调），但保险起见仍走 post：避免在宿主手势栈里弹 UI
         /* 延迟一点再显示，让抖音自己的长按菜单先弹完。
          *
@@ -590,7 +596,7 @@ final class CommentHook {
                 Log.i(TAG, "comment entry injected; floating button suppressed");
                 return;
             }
-            showSaveButton(activity, media);
+            showSaveButton(activity, item, media);
         }, MENU_SETTLE_MS);
     }
 
@@ -871,25 +877,58 @@ final class CommentHook {
      * 点按钮时优先从缓存的 item 对象重新扫一遍（URL 带签名，重新拿更稳）；
      * 对象已被 GC 就退回长按时的快照 —— 快照里的 URL 几秒内仍然有效。
      */
-    private static Media refreshMedia() {
-        Object item = currentItem.get();
-        if (item != null) {
+    /**
+     * 只刷新按钮显示时绑定的那条评论（审计 P0）：绝不读全局
+     * currentItem/snapshot——按钮显示后用户再长按别的评论，全局已被
+     * 覆盖，读全局就会下错评论。绑定对象被 GC 或重扫为空时退回
+     * 显示时的快照 media（同一条评论，URL 短期有效）。
+     */
+    private static Media refreshMedia(Object boundItem, Media boundMedia) {
+        if (boundItem != null) {
             try {
-                Media fresh = extractMedia(item);
-                if (fresh != null && !fresh.isEmpty()) {
+                Media fresh = extractMedia(boundItem);
+                if (fresh != null && !fresh.isEmpty()
+                        && sameComment(fresh, boundMedia)) {
                     return fresh;
+                }
+                if (fresh != null && !fresh.isEmpty()) {
+                    // 绑定对象内容已变（宿主复用/改写）：宁可用显示时
+                    // 快照，也不能下到另一条评论。
+                    HookLog.w(LOG_TAG, "悬浮按钮绑定对象重扫与显示快照不一致，"
+                            + "退回显示时快照");
                 }
             } catch (Throwable error) {
                 Log.w(TAG, "refresh comment media failed", error);
             }
         }
-        return snapshot;
+        return boundMedia;
+    }
+
+    /** 两份媒体是不是同一条评论：commentId 都有就比 id，否则比首个 URL。 */
+    private static boolean sameComment(Media a, Media b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        if (!a.commentId.isEmpty() && !b.commentId.isEmpty()) {
+            return a.commentId.equals(b.commentId);
+        }
+        String urlA = firstUrl(a);
+        String urlB = firstUrl(b);
+        return !urlA.isEmpty() && urlA.equals(urlB);
+    }
+
+    private static String firstUrl(Media media) {
+        if (!media.imageCandidates.isEmpty()
+                && !media.imageCandidates.get(0).isEmpty()) {
+            return media.imageCandidates.get(0).get(0);
+        }
+        return media.audioCandidates.isEmpty() ? "" : media.audioCandidates.get(0);
     }
 
     // ---------------------------------------------------------------- UI
 
     /** 悬浮入口按钮：非模态，不挡抖音自己的长按面板（视觉复用暂停下载按钮的模式）。 */
-    private static void showSaveButton(Activity activity, Media media) {
+    private static void showSaveButton(Activity activity, Object boundItem, Media media) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             HookLog.w(LOG_TAG, "按钮没显示：Activity 已结束或为空");
             return;
@@ -929,9 +968,13 @@ final class CommentHook {
         background.setColor(0x73000000);
         background.setStroke(dp(decor, 1), 0x66FFFFFF);
         button.setBackground(background);
+        // 点击闭包钉死显示时的 item+media（审计 P0）：下载对象必须
+        // 与按钮出现时那条评论一致，不读之后可能被覆盖的全局状态。
+        final Object itemForButton = boundItem;
+        final Media mediaForButton = media;
         button.setOnClickListener(ignored -> {
             removeSaveButton();
-            showChooser(activity);
+            showChooser(activity, itemForButton, mediaForButton);
         });
 
         /* 位置：右侧中部，不用底部。
@@ -973,7 +1016,7 @@ final class CommentHook {
         saveButton = new WeakReference<>(button);
         hideButton = CommentHook::removeSaveButton;
         MAIN.postDelayed(hideButton, BUTTON_TTL_MS);
-        HookLog.w(LOG_TAG, "下载按钮已显示：图片 " + media.imageCandidates.size()
+        HookLog.i(LOG_TAG, "下载按钮已显示：图片 " + media.imageCandidates.size()
                 + " 张、语音 " + media.audioCandidates.size() + " 条"
                 + "；" + (BUTTON_TTL_MS / 1000) + " 秒后自动收起（找不到就是没显示出来）");
     }
@@ -993,14 +1036,14 @@ final class CommentHook {
         saveButton = new WeakReference<>(null);
     }
 
-    private static void showChooser(Activity activity) {
+    private static void showChooser(Activity activity, Object boundItem, Media boundMedia) {
         // 不查 RecyclerView 子系统的 available（E1）：能走到这里说明媒体
         // 已经抓到，探测/下载链路不依赖那个子系统；拿它门控只会把
         // 「注入了却点不通」做成静默失败。总开关倒是要现查（S3）。
         if (masterSwitchBlocks(activity)) {
             return;
         }
-        Media media = refreshMedia();
+        Media media = refreshMedia(boundItem, boundMedia);
         if (media == null || media.isEmpty()) {
             toast(activity, "该评论没有可下载的图片或语音");
             return;
@@ -1043,7 +1086,7 @@ final class CommentHook {
                 return;
             }
         } catch (Throwable error) {
-            Log.w(TAG, "comment glass chooser unavailable, fallback", error);
+            Log.i(TAG, "comment glass chooser unavailable, fallback", error);
         }
         try {
             chooser = new AlertDialog.Builder(activity)

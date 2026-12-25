@@ -39,8 +39,17 @@ final class HostMenuInjector {
     }
 
 
-    /** 一条注入诊断：W 级（默认转发）、限速、去重。 */
-    static synchronized void log(String message) {
+    /** 一条注入诊断：W 级（默认转发）、限速、去重。只用于失败/异常。 */
+    static void log(String message) {
+        emit(message, true);
+    }
+
+    /** 成功路径诊断：I 级，只在详细日志开关开时转发，不刷屏。 */
+    static void info(String message) {
+        emit(message, false);
+    }
+
+    private static synchronized void emit(String message, boolean warn) {
         if (message == null || message.isEmpty()) {
             return;
         }
@@ -51,9 +60,10 @@ final class HostMenuInjector {
         if (now - windowStart >= LOG_WINDOW_MS) {
             windowStart = now;
             sent = 0;
+            // 被限流的诊断条数不再单独刷一行（2026-12-25 收敛）：
+            // 关键节点（注入成功/失败）各自有日志，丢弃计数只进 logcat。
             if (suppressed > 0) {
-                HookLog.w(LOG_TAG, "注入诊断限流：上一秒有 " + suppressed
-                        + " 条被丢弃（本类每秒上限 " + MAX_LOG_PER_SECOND + " 条）");
+                android.util.Log.i(LOG_TAG, "注入诊断限流丢弃 " + suppressed + " 条");
                 suppressed = 0;
             }
         }
@@ -64,7 +74,11 @@ final class HostMenuInjector {
         sent++;
         lastMessage = message;
         lastMessageAt = now;
-        HookLog.w(LOG_TAG, message);
+        if (warn) {
+            HookLog.w(LOG_TAG, message);
+        } else {
+            HookLog.i(LOG_TAG, message);
+        }
     }
 
     /** 在类继承链上找声明的方法（子类没有就往父类找）。找不到返回 null。 */

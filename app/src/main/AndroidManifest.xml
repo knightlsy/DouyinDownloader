@@ -141,6 +141,7 @@
             <intent-filter>
                 <action android:name="com.zz.douyin.HOOK_LOG" />
                 <action android:name="com.zz.douyin.HOOK_HEALTH" />
+                <action android:name="com.zz.douyin.ENTRY_FAILURE" />
             </intent-filter>
         </receiver>
 
