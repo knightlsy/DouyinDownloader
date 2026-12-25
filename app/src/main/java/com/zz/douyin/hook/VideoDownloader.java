@@ -820,7 +820,7 @@ final class VideoDownloader {
         String lastError = null;
         for (String url : image.urls) {
             // URL 决定路径：本次换 UA/镜像重试及用户再次点击，都能复用未下完的字节。
-            File temp = resumableTempFile(context, "image", aid, url, ".tmp");
+            File temp = resumableTempFile(context, "image", aid, "pos" + position, ".tmp");
             File prepared = null;
             boolean downloadComplete = false;
             try {
@@ -958,7 +958,7 @@ final class VideoDownloader {
         }
         ensureEnabled();
 
-        File coverTemp = resumableTempFile(context, "livecover", snapshot.aid, coverUrl, ".tmp");
+        File coverTemp = resumableTempFile(context, "livecover", snapshot.aid, "cover", ".tmp");
         File coverJpeg = null;
         boolean coverComplete = false;
         try {
@@ -1039,7 +1039,7 @@ final class VideoDownloader {
      */
     private static File buildLivePhoto(Context context, File jpeg, String videoUrl, String aid)
             throws IOException {
-        File mp4 = resumableTempFile(context, "live", aid, videoUrl, ".mp4");
+        File mp4 = resumableTempFile(context, "live", aid, "live", ".mp4");
         File out = File.createTempFile("douxianren-livejpg-", ".jpg", context.getCacheDir());
         boolean downloadComplete = false;
         try {
@@ -1313,7 +1313,7 @@ final class VideoDownloader {
             String fileName,
             SnapshotSupplier refresher
     ) throws IOException {
-        File source = File.createTempFile("douxianren-source-", ".mp4", context.getCacheDir());
+        File source = resumableTempFile(context, "audiosrc", snapshot.aid, "audio", ".mp4");
         File mp3 = null;
         try {
             mp3 = File.createTempFile("douxianren-audio-", ".mp3", context.getCacheDir());
@@ -1325,17 +1325,20 @@ final class VideoDownloader {
                 ensureEnabled();
                 HttpURLConnection connection = null;
                 try {
-                    connection = openConnection(candidate.url, true);
-                    int status = connection.getResponseCode();
+                    ResumableDownload download = openResumableDownload(
+                            candidate.url, source, true, null);
+                    connection = download.connection;
+                    int status = download.status;
                     if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
                     ensureProgressiveSource(candidate.url, connection.getContentType());
                     long expected = connection.getContentLengthLong();
                     long bytes;
                     try (InputStream input = connection.getInputStream();
-                         OutputStream output = new FileOutputStream(source)) {
+                         OutputStream output = new FileOutputStream(source, download.append)) {
                         bytes = copyLimited(input, output,
-                                MAX_AUDIO_SOURCE_BYTES, VIDEO_DEADLINE_MS,
-                                0L, expected);
+                                MAX_AUDIO_SOURCE_BYTES - download.offset, VIDEO_DEADLINE_MS,
+                                download.offset,
+                                expected > 0 ? download.offset + expected : -1L);
                     }
                     if (bytes == 0 || (expected > 0 && bytes != expected)) {
                         throw new IOException("视频源下载不完整");
@@ -1344,6 +1347,7 @@ final class VideoDownloader {
                     AudioTranscoder.toMp3(source, mp3);
                     ensureEnabled();
                     String audioUri = publishFile(context, mp3, fileName, "audio/mpeg");
+                    deleteResumable(source);
                     Log.i(DouyinModule.TAG, "audio download completed: aid=" + snapshot.aid
                             + " bytes=" + mp3.length() + " file=" + fileName);
                     return DownloadResult.completed(fileName)
@@ -1364,7 +1368,9 @@ final class VideoDownloader {
             }
             return DownloadResult.failed(lastError == null ? null : describe(lastError));
         } finally {
-            if (!source.delete()) Log.w(DouyinModule.TAG, "could not delete temporary source");
+            // source 半成品保留供 Range 续传（成功发布后同样保留无妨：
+            // 下次同作品音频会校验 ETag/总长，完整文件 416 清理重下；
+            // 过期 temp 由 cleanupStaleTemps 回收）
             if (mp3 != null && !mp3.delete()) Log.w(DouyinModule.TAG, "could not delete temporary MP3");
         }
     }
@@ -1390,7 +1396,7 @@ final class VideoDownloader {
             FeedContentTracker.PlayUrl candidate = attempts.get(index);
             HttpURLConnection connection = null;
             // 每个 URL 使用固定缓存名，重试和再次点击都能从已有长度继续。
-            File temp = resumableTempFile(context, "video", snapshot.aid, candidate.url, ".mp4");
+            File temp = resumableTempFile(context, "video", snapshot.aid, "video", ".mp4");
             boolean downloadComplete = false;
             try {
                 ensureEnabled();
@@ -1678,7 +1684,9 @@ final class VideoDownloader {
     }
 
     /**
-     * 同一作品同一 URL 始终映射到同一缓存文件，随机临时名会让断点字节在下一次请求时找不到。
+     * 同一作品同一用途始终映射到同一缓存文件（键不含 URL：链接过期换新
+     * 链接后仍能找到半成品 Range 续传；不同编码变体靠 ETag/总长校验
+     * 拦截，变了就删半成品重下，见 openResumableDownload）。
      *
      * 文件名 = 类型 + 作品 ID + URL 的 SHA-256 前 16 位。原来只有 URL 的
      * 32 位 hashCode：不同作品/不同图撞名时，续传会把两个文件拼到一起，
