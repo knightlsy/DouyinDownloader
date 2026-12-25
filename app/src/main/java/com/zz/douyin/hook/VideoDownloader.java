@@ -378,16 +378,16 @@ final class VideoDownloader {
                 message = finalResult.message == null
                         ? "已停止下载" : finalResult.message;
             } else if (finalResult.message != null) {
-                title = "下载完成";
+                title = "下载已完成";
                 message = finalResult.message;
                 openFileName = finalResult.files.isEmpty()
                         ? finalResult.fileName : finalResult.files.get(0);
             } else if (finalResult.completed) {
-                title = "下载完成";
+                title = "下载已完成";
                 message = "已保存：" + finalResult.fileName;
                 openFileName = finalResult.fileName;
             } else if (finalResult.queued) {
-                title = "下载完成";
+                title = "下载已完成";
                 message = "已加入队列：" + finalResult.fileName;
                 openFileName = finalResult.fileName;
             } else if (!ImmersiveUi.isModuleEnabled()) {
@@ -2461,6 +2461,9 @@ final class VideoDownloader {
                 Collections.synchronizedSet(new HashSet<>());
         private volatile long lastNotifyAt;
         private volatile int lastPercent = -1;
+        volatile long lastDoneBytes;
+        volatile int lastFinishedCount;
+        volatile int lastTotalCount;
 
         DownloadTask(int id, String key, Kind kind, Context context) {
             this(id, key, kind, kind.label, context);
@@ -2499,6 +2502,7 @@ final class VideoDownloader {
 
         /** 字节进度：有总长报百分比+MB，无总长只报已下载 MB。节流防刷通知栏。 */
         void reportBytes(long doneBytes, long totalBytes) {
+            lastDoneBytes = Math.max(lastDoneBytes, doneBytes);
             if (cancelled) {
                 return;
             }
@@ -2538,6 +2542,8 @@ final class VideoDownloader {
         }
 
         void reportCount(String text, int finished, int total) {
+            lastFinishedCount = finished;
+            lastTotalCount = total;
             if (cancelled || total <= 0) {
                 return;
             }
@@ -2585,7 +2591,7 @@ final class VideoDownloader {
             }
         }
 
-        private static String formatMb(long bytes) {
+        static String formatMb(long bytes) {
             return String.format(Locale.US, "%.1f MB", bytes / 1048576.0);
         }
     }
@@ -2633,12 +2639,16 @@ final class VideoDownloader {
 
         /** 终态：收进度通知、发唯一 ID 终态通知（发不出去退回 Toast）、注销任务。 */
         synchronized void finish(String title, String message) {
+            finish(title, message, null);
+        }
+
+        synchronized void finish(String title, String message, String openFile) {
             if (finished) {
                 return;
             }
             finished = true;
             TASKS_BY_ID.remove(task.id);
-            MAIN.post(() -> finishProgress(context, task, title, message, null));
+            MAIN.post(() -> finishProgress(context, task, title, message, openFile));
         }
     }
 
@@ -2710,6 +2720,16 @@ final class VideoDownloader {
                 showToast(context, message.startsWith(title)
                         ? message : title + "：" + message);
                 return;
+            }
+            if (task != null && title != null && title.contains("完成")
+                    && !message.contains("共 ")) {
+                if (task.lastTotalCount > 0) {
+                    message = message + "（共 " + task.lastFinishedCount
+                            + "/" + task.lastTotalCount + " 张）";
+                } else if (task.lastDoneBytes > 0) {
+                    message = message + "（共 "
+                            + DownloadTask.formatMb(task.lastDoneBytes) + "）";
+                }
             }
             int doneId = task != null
                     ? task.doneNotifyId()
