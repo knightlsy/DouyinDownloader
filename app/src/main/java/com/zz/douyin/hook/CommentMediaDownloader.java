@@ -81,7 +81,7 @@ final class CommentMediaDownloader {
                 if (images) {
                     int total = media.imageCandidates.size();
                     task.progressCount(
-                            "正在保存评论图片… 已完成 0/" + total, 0, total);
+                            "正在保存评论图片第 1/" + total + " 张", 0, total);
                     int saved = saveImages(app, media, task, files);
                     success = saved > 0;
                     result = success ? "success" : "failed";
@@ -210,7 +210,8 @@ final class CommentMediaDownloader {
                 failures.add(lastError);
             }
             task.progressCount(
-                    "正在保存评论图片… 已完成 " + saved + "/" + total
+                    "正在保存评论图片第 " + Math.min(index + 2, total) + "/" + total
+                            + " 张（已完成 " + saved + " 张）"
                             + (failures.isEmpty() ? "" : "（" + failures.size() + " 张失败）"),
                     index + 1, total);
         }

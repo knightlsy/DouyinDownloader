@@ -2517,7 +2517,7 @@ final class VideoDownloader {
                 notifyOngoing(
                         "已下载 " + formatMb(doneBytes) + " / "
                                 + formatMb(totalBytes) + "（" + percent + "%）",
-                        100, percent, false);
+                        100, percent, false, percent + "%");
             } else {
                 if (now - lastNotifyAt < 800L) {
                     return;
@@ -2529,7 +2529,11 @@ final class VideoDownloader {
 
         /** 图集 n/m 进度（确定进度条）。 */
         void reportCount(int finished, int total) {
-            reportCount("正在保存图片… 已完成 " + finished + "/" + total,
+            int current = Math.min(finished + 1, total);
+            reportCount(finished >= total
+                            ? "图集已保存 " + total + "/" + total + " 张"
+                            : "正在保存第 " + current + "/" + total + " 张"
+                                    + "（已完成 " + finished + " 张）",
                     finished, total);
         }
 
@@ -2538,10 +2542,17 @@ final class VideoDownloader {
                 return;
             }
             lastNotifyAt = System.currentTimeMillis();
-            notifyOngoing(text, total, finished, false);
+            int current = Math.min(finished + 1, total);
+            notifyOngoing(text, total, finished, false,
+                    "第 " + current + "/" + total + " 张");
         }
 
         void notifyOngoing(String text, int max, int progress, boolean indeterminate) {
+            notifyOngoing(text, max, progress, indeterminate, null);
+        }
+
+        void notifyOngoing(String text, int max, int progress,
+                           boolean indeterminate, String titleSuffix) {
             try {
                 NotificationManager nm = notificationManager(appContext);
                 if (nm == null) {
@@ -2557,8 +2568,10 @@ final class VideoDownloader {
                 Notification notification = new Notification.Builder(
                         appContext, PROGRESS_CHANNEL)
                         .setSmallIcon(android.R.drawable.stat_sys_download)
-                        .setContentTitle("无水印下载 · " + label)
+                        .setContentTitle("无水印下载 · " + label
+                                + (titleSuffix == null ? "" : " · " + titleSuffix))
                         .setContentText(text)
+                        .setSubText(titleSuffix)
                         .setOngoing(true)
                         .setOnlyAlertOnce(true)
                         .setProgress(max, progress, indeterminate)
