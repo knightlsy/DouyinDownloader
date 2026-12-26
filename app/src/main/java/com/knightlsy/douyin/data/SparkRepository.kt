@@ -65,6 +65,14 @@ object SparkRepository {
     }
 
     /** 一轮执行的摘要。 */
+    data class RunDetail(
+        val name: String,
+        val ok: Boolean?,
+        val error: String,
+        val skip: String,
+        val retry: Int,
+    )
+
     data class RunResult(
         val scanned: Int,
         val candidates: Int,
@@ -72,6 +80,7 @@ object SparkRepository {
         val failed: Int,
         val aborted: Boolean,
         val at: Long,
+        val detail: List<RunDetail> = emptyList(),
     )
 
     /**
@@ -122,10 +131,34 @@ object SparkRepository {
                     failed = o.optInt("failed", 0),
                     aborted = o.optBoolean("aborted", false),
                     at = o.optLong("at", 0L),
+                    detail = parseDetail(o.optString("detail", "")),
                 )
             } catch (_: Throwable) {
                 null
             }
+        }
+    }
+
+    private fun parseDetail(raw: String): List<RunDetail> {
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val d = arr.optJSONObject(i) ?: continue
+                    add(
+                        RunDetail(
+                            name = d.optString("n", "未命名会话"),
+                            ok = if (d.has("ok")) d.optBoolean("ok") else null,
+                            error = d.optString("e", ""),
+                            skip = d.optString("skip", ""),
+                            retry = d.optInt("retry", 0),
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 

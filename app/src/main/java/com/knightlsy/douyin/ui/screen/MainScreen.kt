@@ -127,7 +127,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun MainScreen(
     viewModel: MainViewModel = viewModel(),
-    /** 跳转入口：模块条进续火花（"spark"）、最近保存进历史（"history"）。 */
+    /** 跳转入口：模块条进设置模块区（"settings"）、最近保存进历史（"history"）。 */
     onSelectTab: (String) -> Unit = {},
 ) {
     val listState = rememberLazyListState()
@@ -388,11 +388,11 @@ fun MainScreen(
                         }
                     }
 
-                    // 模块状态条：仅模块开启时平滑出现，点击进续火花
+                    // 模块状态条：仅模块开启时平滑出现，点击进设置（模块开关/版本支持/入口状态）
                     BgDisclosure(visible = moduleEnabled) {
                         Column {
                             Spacer(Modifier.height(16.dp))
-                            ModuleStrip(showVersionSupport = moduleEnabled, onClick = { onSelectTab("spark") })
+                            ModuleStrip(showVersionSupport = moduleEnabled, onClick = { onSelectTab("settings") })
                         }
                     }
 
@@ -891,7 +891,7 @@ private fun BrandRow() {
     }
 }
 
-/** 模块状态条：绿点 + 模块已连接，整条进续火花。 */
+/** 模块状态条：绿点 + 模块已连接，整条进设置模块区。续火花从设置里的「续火花」行进。 */
 @Composable
 private fun ModuleStrip(showVersionSupport: Boolean, onClick: () -> Unit) {
     val c = LocalBgColors.current

@@ -53,6 +53,15 @@ object SparkConfigStore {
         val forcedSkip: String = "",
         val boardEnabled: Boolean = false,
         val wakeCheckEnabled: Boolean = false,
+        val perSessionEnabled: Boolean = false,
+        val sessionTemplates: String = "",
+        val rulesEnabled: Boolean = false,
+        val retryEnabled: Boolean = false,
+        val retryRounds: Int = 1,
+        val retryGapMin: Int = 10,
+        val runLogEnabled: Boolean = false,
+        val timedWakeEnabled: Boolean = false,
+        val wakeMinute: Int = 540,
     ) {
         /** start == end 表示不限时段。 */
         val windowEnabled: Boolean get() = windowStartMin != windowEndMin
@@ -97,6 +106,15 @@ object SparkConfigStore {
                 forcedSkip = prefs.getString(SparkPreferences.KEY_FORCED_SKIP, "") ?: "",
                 boardEnabled = prefs.getBoolean(SparkPreferences.KEY_BOARD_ENABLED, false),
                 wakeCheckEnabled = prefs.getBoolean(SparkPreferences.KEY_WAKE_CHECK_ENABLED, false),
+                perSessionEnabled = prefs.getBoolean(SparkPreferences.KEY_PER_SESSION_ENABLED, false),
+                sessionTemplates = prefs.getString(SparkPreferences.KEY_SESSION_TEMPLATES, "") ?: "",
+                rulesEnabled = prefs.getBoolean(SparkPreferences.KEY_RULES_ENABLED, false),
+                retryEnabled = prefs.getBoolean(SparkPreferences.KEY_RETRY_ENABLED, false),
+                retryRounds = prefs.getInt(SparkPreferences.KEY_RETRY_ROUNDS, 1),
+                retryGapMin = prefs.getInt(SparkPreferences.KEY_RETRY_GAP_MIN, 10),
+                runLogEnabled = prefs.getBoolean(SparkPreferences.KEY_RUN_LOG_ENABLED, false),
+                timedWakeEnabled = prefs.getBoolean(SparkPreferences.KEY_TIMED_WAKE_ENABLED, false),
+                wakeMinute = prefs.getInt(SparkPreferences.KEY_WAKE_MINUTE, 540),
             )
         } catch (e: Throwable) {
             LogStore.e("spark", "读取续火花配置抛异常: ${e.message}")
@@ -136,6 +154,15 @@ object SparkConfigStore {
                 .putString(SparkPreferences.KEY_FORCED_SKIP, config.forcedSkip)
                 .putBoolean(SparkPreferences.KEY_BOARD_ENABLED, config.boardEnabled)
                 .putBoolean(SparkPreferences.KEY_WAKE_CHECK_ENABLED, config.wakeCheckEnabled)
+                .putBoolean(SparkPreferences.KEY_PER_SESSION_ENABLED, config.perSessionEnabled)
+                .putString(SparkPreferences.KEY_SESSION_TEMPLATES, config.sessionTemplates)
+                .putBoolean(SparkPreferences.KEY_RULES_ENABLED, config.rulesEnabled)
+                .putBoolean(SparkPreferences.KEY_RETRY_ENABLED, config.retryEnabled)
+                .putInt(SparkPreferences.KEY_RETRY_ROUNDS, config.retryRounds)
+                .putInt(SparkPreferences.KEY_RETRY_GAP_MIN, config.retryGapMin)
+                .putBoolean(SparkPreferences.KEY_RUN_LOG_ENABLED, config.runLogEnabled)
+                .putBoolean(SparkPreferences.KEY_TIMED_WAKE_ENABLED, config.timedWakeEnabled)
+                .putInt(SparkPreferences.KEY_WAKE_MINUTE, config.wakeMinute)
                 .commit()
             // 这里是「用户拨了开关但功能没反应」最常见的静默失败点：
             // commit() 返回 false 时界面上一点异常都看不出来。

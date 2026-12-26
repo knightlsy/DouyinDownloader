@@ -86,6 +86,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.SparkConfigStore
 import com.knightlsy.douyin.data.SparkRepository
+import com.knightlsy.douyin.data.SparkWakeScheduler
 import com.knightlsy.douyin.ui.components.BgCheckBox
 import com.knightlsy.douyin.ui.components.BgGhostButton
 import com.knightlsy.douyin.ui.components.BgGlassTier
@@ -117,6 +118,58 @@ private fun launchDouyin(context: android.content.Context): Boolean = runCatchin
 }.getOrDefault(false)
 
 private enum class ForceState { AUTO, RENEW, SKIP }
+
+private fun sessionTemplateOf(cfg: SparkConfigStore.Config?, id: String): String {
+    val raw = cfg?.sessionTemplates.orEmpty()
+    if (raw.isBlank()) return ""
+    return runCatching { org.json.JSONObject(raw).optString(id, "") }.getOrDefault("")
+}
+
+private fun withSessionTemplate(
+    cfg: SparkConfigStore.Config, id: String, text: String,
+): String {
+    val obj = runCatching { org.json.JSONObject(cfg.sessionTemplates) }
+        .getOrDefault(org.json.JSONObject())
+    if (text.isBlank()) obj.remove(id) else obj.put(id, text)
+    return obj.toString()
+}
+
+@Composable
+private fun RunLogCard(results: List<SparkRepository.RunResult>) {
+    val scheme = MaterialTheme.colorScheme
+    SparkCard {
+        Column(Modifier.padding(vertical = 12.dp)) {
+            Text("运行日志", fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = scheme.onSurface)
+            Spacer(Modifier.height(6.dp))
+            if (results.isEmpty()) {
+                Text("还没有执行记录。", fontSize = 12.5.sp, color = scheme.onSurfaceVariant)
+            }
+            results.take(5).forEach { r ->
+                val time = java.text.SimpleDateFormat("M月d日 HH:mm", java.util.Locale.CHINA)
+                    .format(java.util.Date(r.at))
+                Text(
+                    "$time · 扫描 ${r.scanned} · 命中 ${r.candidates} · 成功 ${r.sent} · 失败 ${r.failed}" +
+                        if (r.aborted) " · 已熔断" else "",
+                    fontSize = 12.5.sp, color = scheme.onSurface,
+                )
+                r.detail.forEach { d ->
+                    Text(
+                        when {
+                            d.skip.isNotEmpty() -> "  跳过 ${d.name}：${d.skip}"
+                            d.ok == true && d.retry > 0 -> "  补发成功 ${d.name}（第 ${d.retry} 轮）"
+                            d.ok == true -> "  已发送 ${d.name}"
+                            d.retry > 0 -> "  补发失败 ${d.name}（第 ${d.retry} 轮）：${d.error}"
+                            else -> "  失败 ${d.name}：${d.error}"
+                        },
+                        fontSize = 11.5.sp, lineHeight = 16.sp,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
 
 private fun String.splitIds(): Set<String> =
     split(",", "，", " ", "\n").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
@@ -195,6 +248,8 @@ fun SparkScreen() {
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showAllSessions by remember { mutableStateOf(false) }
     var boardFilter by remember { mutableStateOf<SparkRepository.SparkKind?>(null) }
+    var editingSessionId by remember { mutableStateOf<String?>(null) }
+    var sessionTemplateDraft by remember { mutableStateOf("") }
     var pickedList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val pickedIds: Set<String> = pickedList.toSet()
     var snapshotAt by remember { mutableStateOf(0L) }
@@ -215,7 +270,7 @@ fun SparkScreen() {
             val ids = sessions.map { it.id }.toSet()
             pickedList = pickedList.filter { it in ids }
         }
-        results = SparkRepository.loadResults(context, 5)
+        results = SparkRepository.loadResults(context, 10)
         today = currentDay()
         snapshotAt = snapshotUpdatedAt(context)
         // 本轮结果已落盘 = 跑完了，按钮恢复可用
@@ -698,6 +753,12 @@ fun SparkScreen() {
                         )
                     },
                     forceState = state,
+                    showTemplateButton = cfg?.perSessionEnabled == true,
+                    hasTemplate = sessionTemplateOf(cfg, s.id).isNotBlank(),
+                    onEditTemplate = {
+                        editingSessionId = s.id
+                        sessionTemplateDraft = sessionTemplateOf(cfg, s.id)
+                    },
                     onCycle = if (conf == null || !available) null else {
                         {
                             val next = cycleForce(conf, s.id, renewIds, skipIds)
@@ -733,11 +794,70 @@ fun SparkScreen() {
             }
         }
 
+        // ── 每会话文案编辑（独立开关开启时） ──
+        val editingId = editingSessionId
+        if (cfg?.perSessionEnabled == true && editingId != null) {
+            val target = sessions.firstOrNull { it.id == editingId }
+            if (target != null) {
+                item {
+                    SparkCard {
+                        Column(Modifier.padding(vertical = 12.dp)) {
+                            Text(
+                                "给「${target.name}」的文案（留空用统一模板）",
+                                fontSize = 13.5.sp, fontWeight = FontWeight.Medium,
+                                color = scheme.onSurface,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            BasicTextField(
+                                value = sessionTemplateDraft,
+                                onValueChange = { sessionTemplateDraft = it },
+                                textStyle = TextStyle(fontSize = 14.sp, color = scheme.onSurface),
+                                modifier = Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(scheme.surfaceVariant.copy(alpha = 0.55f))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                BgGhostButton(
+                                    text = "保存文案",
+                                    onClick = {
+                                        cfg?.let {
+                                            persist(it.copy(sessionTemplates =
+                                                withSessionTemplate(it, editingId, sessionTemplateDraft)))
+                                        }
+                                        editingSessionId = null
+                                        AppToast.show("已保存「${target.name}」的文案")
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                BgGhostButton(
+                                    text = "取消",
+                                    onClick = { editingSessionId = null },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ── 规则 ──
         item {
             Column {
             GroupLabel("规则")
-            if (cfg != null) {
+            if (cfg != null && !cfg.rulesEnabled) {
+                SparkCard {
+                    Text(
+                        "规则分级未开启：按原有方式续（待发与待重燃都续、群聊不续）。" +
+                            "在下方「附加功能」打开「规则分级」后可细调门槛、时段与间隔。",
+                        fontSize = 13.sp, lineHeight = 18.sp,
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 14.dp),
+                    )
+                }
+            } else if (cfg != null) {
                 RulesCard(
                     cfg = cfg,
                     enabled = available,
@@ -776,7 +896,7 @@ fun SparkScreen() {
             }
         }
 
-        // ── 附加功能（自由开关，默认关） ──
+        // ── 附加功能（每项独立开关，默认关，关掉不采集不调度） ──
         item {
             Column {
                 GroupLabel("附加功能")
@@ -798,11 +918,89 @@ fun SparkScreen() {
                             checked = cfg?.wakeCheckEnabled == true,
                             enabled = cfg != null && available,
                         ) { want -> cfg?.let { persist(it.copy(wakeCheckEnabled = want)) } }
+                        RowDivider()
+                        ToggleRow(
+                            label = "每会话文案",
+                            description = "给单个会话单独写文案，留空用统一模板。开启后会话行出现「文案」按钮。",
+                            checked = cfg?.perSessionEnabled == true,
+                            enabled = cfg != null && available,
+                        ) { want ->
+                            cfg?.let { persist(it.copy(perSessionEnabled = want)) }
+                            if (!want) editingSessionId = null
+                        }
+                        RowDivider()
+                        ToggleRow(
+                            label = "规则分级",
+                            description = "待发/待重燃分开、天数门槛、时段、间隔、失败上限。关掉按原有方式续。",
+                            checked = cfg?.rulesEnabled == true,
+                            enabled = cfg != null && available,
+                        ) { want -> cfg?.let { persist(it.copy(rulesEnabled = want)) } }
+                        RowDivider()
+                        ToggleRow(
+                            label = "补发重试",
+                            description = "发送失败的会话间隔一段时间后自动重试。",
+                            checked = cfg?.retryEnabled == true,
+                            enabled = cfg != null && available,
+                        ) { want -> cfg?.let { persist(it.copy(retryEnabled = want)) } }
+                        if (cfg?.retryEnabled == true) {
+                            StepperRow(
+                                label = "重试轮数", value = cfg.retryRounds, step = 1,
+                                range = 1..5, suffix = "轮", enabled = available, nested = true,
+                            ) { v -> persist(cfg.copy(retryRounds = v)) }
+                            StepperRow(
+                                label = "重试间隔", value = cfg.retryGapMin, step = 5,
+                                range = 1..120, suffix = "分钟", enabled = available, nested = true,
+                            ) { v -> persist(cfg.copy(retryGapMin = v)) }
+                        }
+                        RowDivider()
+                        ToggleRow(
+                            label = "运行日志",
+                            description = "显示每轮发了谁、跳过谁、失败原因。",
+                            checked = cfg?.runLogEnabled == true,
+                            enabled = cfg != null && available,
+                        ) { want -> cfg?.let { persist(it.copy(runLogEnabled = want)) } }
+                        RowDivider()
+                        ToggleRow(
+                            label = "定时唤醒",
+                            description = "每天到点拉起抖音自动续。受厂商后台限制，可靠性未真机验。",
+                            checked = cfg?.timedWakeEnabled == true,
+                            enabled = cfg != null && available,
+                        ) { want ->
+                            cfg?.let {
+                                if (persist(it.copy(timedWakeEnabled = want))) {
+                                    SparkWakeScheduler.apply(context, want, it.wakeMinute)
+                                }
+                            }
+                        }
+                        if (cfg?.timedWakeEnabled == true) {
+                            StepperRow(
+                                label = "唤醒时刻（时）", value = cfg.wakeMinute / 60, step = 1,
+                                range = 0..23, suffix = "时", enabled = available, nested = true,
+                            ) { v ->
+                                val m = v * 60 + cfg.wakeMinute % 60
+                                if (persist(cfg.copy(wakeMinute = m))) {
+                                    SparkWakeScheduler.apply(context, true, m)
+                                }
+                            }
+                            StepperRow(
+                                label = "唤醒时刻（分）", value = cfg.wakeMinute % 60, step = 5,
+                                range = 0..55, suffix = "分", enabled = available, nested = true,
+                            ) { v ->
+                                val m = cfg.wakeMinute / 60 * 60 + v
+                                if (persist(cfg.copy(wakeMinute = m))) {
+                                    SparkWakeScheduler.apply(context, true, m)
+                                }
+                            }
+                        }
                     }
                 }
                 if (cfg?.wakeCheckEnabled == true) {
                     Spacer(Modifier.height(10.dp))
                     WakeCheckCard()
+                }
+                if (cfg?.runLogEnabled == true) {
+                    Spacer(Modifier.height(10.dp))
+                    RunLogCard(results)
                 }
             }
         }
@@ -973,6 +1171,9 @@ private fun SessionRow(
     onCheck: (Boolean) -> Unit,
     forceState: ForceState,
     onCycle: (() -> Unit)?,
+    showTemplateButton: Boolean = false,
+    hasTemplate: Boolean = false,
+    onEditTemplate: () -> Unit = {},
 ) {
     val scheme = MaterialTheme.colorScheme
     val lit = session.kind == SparkRepository.SparkKind.LIT
@@ -1037,6 +1238,28 @@ private fun SessionRow(
                     overflow = TextOverflow.Ellipsis,
                     fontSize = 11.5.sp,
                     color = scheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (showTemplateButton) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                Modifier
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(
+                        if (hasTemplate) scheme.primary.copy(alpha = 0.16f)
+                        else scheme.surfaceVariant.copy(alpha = 0.55f)
+                    )
+                    .pressable(onClick = onEditTemplate, pressedScale = 0.94f)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (hasTemplate) "文案✓" else "文案",
+                    fontSize = 12.sp,
+                    color = if (hasTemplate) scheme.primary else scheme.onSurfaceVariant,
+                    maxLines = 1,
                 )
             }
         }

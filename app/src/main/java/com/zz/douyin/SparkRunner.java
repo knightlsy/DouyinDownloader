@@ -1015,10 +1015,16 @@ public final class SparkRunner {
         int consecutiveFailures = 0;
         boolean aborted = false;
         JSONArray detail = new JSONArray();
+        java.util.List<Session> failedSessions = new ArrayList<>();
 
         for (int i = 0; i < candidates.size(); i++) {
             Session session = candidates.get(i);
-            String text = render(config.template, session);
+            String tpl = config.template;
+            if (config.perSessionEnabled) {
+                String own = config.sessionTemplates.get(session.id);
+                if (own != null && !own.trim().isEmpty()) tpl = own;
+            }
+            String text = render(tpl, session);
             HookLog.i(TAG, "发送 " + (i + 1) + "/" + candidates.size() + " → " + session.name
                     + "（会话 " + session.id + "，文案 " + text.length() + " 字）");
 
@@ -1043,6 +1049,7 @@ public final class SparkRunner {
                 HookLog.i(TAG, "发送成功 → " + session.name);
             } else {
                 failed++;
+                failedSessions.add(session);
                 consecutiveFailures++;
                 HookLog.w(TAG, "发送失败 " + session.name + ": " + result.error);
                 if (consecutiveFailures >= config.maxFailures) {
@@ -1054,7 +1061,83 @@ public final class SparkRunner {
 
             // 最后一条不需要等间隔
             if (i < candidates.size() - 1) {
-                sleepRandom(config.gapMinSec, config.gapMaxSec);
+                sleepRandom(config.rulesEnabled ? config.gapMinSec : 20, config.rulesEnabled ? config.gapMaxSec : 60);
+            }
+        }
+
+        // ── 3.5 补发重试（独立开关，默认关）：失败会话间隔后逐轮重试，
+        // 成功即移出名单；进程被杀则本轮重试丢失，次日自动轮仍会覆盖。
+        if (config.retryEnabled && !failedSessions.isEmpty()) {
+            for (int round = 1; round <= config.retryRounds && !failedSessions.isEmpty(); round++) {
+                HookLog.i(TAG, "补发重试第 " + round + "/" + config.retryRounds
+                        + " 轮，等待 " + config.retryGapMin + " 分钟，待重试 "
+                        + failedSessions.size() + " 个");
+                try {
+                    Thread.sleep(config.retryGapMin * 60_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                java.util.List<Session> still = new ArrayList<>();
+                for (Session session : failedSessions) {
+                    String tpl = config.template;
+                    if (config.perSessionEnabled) {
+                        String own = config.sessionTemplates.get(session.id);
+                        if (own != null && !own.trim().isEmpty()) tpl = own;
+                    }
+                    SparkSender.Result r = SparkSender.sendText(
+                            loader, session.id, render(tpl, session), config.sendTimeoutSec);
+                    JSONObject row = new JSONObject();
+                    try {
+                        row.put("id", session.id);
+                        row.put("n", session.name);
+                        row.put("ok", r.ok);
+                        row.put("retry", round);
+                        if (!r.ok) row.put("e", r.error);
+                    } catch (Throwable ignored) {
+                    }
+                    detail.put(row);
+                    if (r.ok) {
+                        sent++;
+                        failed--;
+                        HookLog.i(TAG, "补发成功 → " + session.name);
+                    } else {
+                        still.add(session);
+                        HookLog.w(TAG, "补发仍失败 " + session.name + ": " + r.error);
+                    }
+                    sleepRandom(config.rulesEnabled ? config.gapMinSec : 20,
+                            config.rulesEnabled ? config.gapMaxSec : 60);
+                }
+                failedSessions = still;
+            }
+            if (failed == 0) aborted = false;
+        }
+
+        // 跳过明细（运行日志用）：非候选会话逐条记原因，只记有火花相关状态的，
+        // 无火花会话量大且无意义，不记。
+        if (config.runLogEnabled) {
+            java.util.Set<String> candIds = new java.util.HashSet<>();
+            for (Session s : candidates) candIds.add(s.id);
+            for (Session s : sessions) {
+                if (candIds.contains(s.id)) continue;
+                String reason = null;
+                if (config.forcedSkip.contains(s.id)) reason = "不续名单";
+                else if (s.state == 1) reason = "已燃，无需续";
+                else if (s.isGroup && (config.rulesEnabled ? config.skipGroups : true)
+                        && (s.state == 2 || s.state == 3)) reason = "群聊不续";
+                else if (config.rulesEnabled && s.state == 2 && !config.renewState2) reason = "规则未开待发";
+                else if (config.rulesEnabled && s.state == 3 && !config.renewState3) reason = "规则未开待重燃";
+                else if (config.rulesEnabled && s.state == 2 && s.days < config.minDays) reason = "未达待发门槛";
+                else if (config.rulesEnabled && s.state == 3 && s.days < config.state3MinDays) reason = "未达待重燃门槛";
+                if (reason == null) continue;
+                JSONObject row = new JSONObject();
+                try {
+                    row.put("id", s.id);
+                    row.put("n", s.name);
+                    row.put("skip", reason);
+                } catch (Throwable ignored) {
+                }
+                detail.put(row);
             }
         }
 
@@ -1128,12 +1211,16 @@ public final class SparkRunner {
                 out.add(s);
                 continue;
             }
-            if (s.isGroup && config.skipGroups) {
+            // 规则分级开关关：保持原有行为（待发/待重燃都续、无天数门槛、群聊不续）
+            boolean skipGroups = config.rulesEnabled ? config.skipGroups : true;
+            if (s.isGroup && skipGroups) {
                 continue;
             }
             int state = s.state;
             int days = s.days;
-            if (state == 2 && config.renewState2 && days >= config.minDays) {
+            if (!config.rulesEnabled) {
+                if (state == 2 || state == 3) out.add(s);
+            } else if (state == 2 && config.renewState2 && days >= config.minDays) {
                 out.add(s);
             } else if (state == 3 && config.renewState3 && days >= config.state3MinDays) {
                 out.add(s);

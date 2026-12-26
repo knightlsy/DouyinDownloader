@@ -64,6 +64,15 @@ public final class SparkPreferences {
     public static final String KEY_FORCED_SKIP = "forced_skip";
     public static final String KEY_BOARD_ENABLED = "board_enabled";
     public static final String KEY_WAKE_CHECK_ENABLED = "wake_check_enabled";
+    public static final String KEY_PER_SESSION_ENABLED = "per_session_enabled";
+    public static final String KEY_SESSION_TEMPLATES = "session_templates";
+    public static final String KEY_RULES_ENABLED = "rules_enabled";
+    public static final String KEY_RETRY_ENABLED = "retry_enabled";
+    public static final String KEY_RETRY_ROUNDS = "retry_rounds";
+    public static final String KEY_RETRY_GAP_MIN = "retry_gap_min";
+    public static final String KEY_RUN_LOG_ENABLED = "run_log_enabled";
+    public static final String KEY_TIMED_WAKE_ENABLED = "timed_wake_enabled";
+    public static final String KEY_WAKE_MINUTE = "wake_minute";
     /**
      * 「今天自动跑过了」的账本。
      *
@@ -145,6 +154,15 @@ public final class SparkPreferences {
         public final String template;
         public final List<String> forcedRenew;
         public final List<String> forcedSkip;
+        public final boolean perSessionEnabled;
+        public final java.util.Map<String, String> sessionTemplates;
+        public final boolean rulesEnabled;
+        public final boolean retryEnabled;
+        public final int retryRounds;
+        public final int retryGapMin;
+        public final boolean runLogEnabled;
+        public final boolean timedWakeEnabled;
+        public final int wakeMinute;
 
         Config(SharedPreferences p) {
             enabled = bool(p, KEY_ENABLED, false);
@@ -172,11 +190,36 @@ public final class SparkPreferences {
             template = t.trim().isEmpty() ? DEFAULT_TEMPLATE : t;
             forcedRenew = splitIds(str(p, KEY_FORCED_RENEW, ""));
             forcedSkip = splitIds(str(p, KEY_FORCED_SKIP, ""));
+            perSessionEnabled = bool(p, KEY_PER_SESSION_ENABLED, false);
+            sessionTemplates = parseTemplates(str(p, KEY_SESSION_TEMPLATES, ""));
+            rulesEnabled = bool(p, KEY_RULES_ENABLED, false);
+            retryEnabled = bool(p, KEY_RETRY_ENABLED, false);
+            retryRounds = clamp(num(p, KEY_RETRY_ROUNDS, 1), 1, 5);
+            retryGapMin = clamp(num(p, KEY_RETRY_GAP_MIN, 10), 1, 120);
+            runLogEnabled = bool(p, KEY_RUN_LOG_ENABLED, false);
+            timedWakeEnabled = bool(p, KEY_TIMED_WAKE_ENABLED, false);
+            wakeMinute = clamp(num(p, KEY_WAKE_MINUTE, 540), 0, 1439);
+        }
+
+        private static java.util.Map<String, String> parseTemplates(String raw) {
+            java.util.Map<String, String> map = new java.util.HashMap<>();
+            if (raw == null || raw.trim().isEmpty()) return map;
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(raw);
+                java.util.Iterator<String> it = o.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    String v = o.optString(k, "");
+                    if (!v.trim().isEmpty()) map.put(k, v);
+                }
+            } catch (Throwable ignored) {
+            }
+            return map;
         }
 
         /** 现在是否在允许发送的时段内。start/end 相同视为不限。 */
         public boolean inSendWindow(int nowMinuteOfDay) {
-            if (windowStartMin == windowEndMin) {
+            if (!rulesEnabled || windowStartMin == windowEndMin) {
                 return true;
             }
             if (windowStartMin < windowEndMin) {
