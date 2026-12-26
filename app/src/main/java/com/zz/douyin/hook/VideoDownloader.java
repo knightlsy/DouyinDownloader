@@ -16,6 +16,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.drawable.Icon;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaScannerConnection;
@@ -25,6 +26,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -2428,6 +2430,20 @@ final class VideoDownloader {
     }
 
     /**
+     * 系统图标，显式归属 "android" 包。
+     *
+     * <p>setSmallIcon(int) 内部按调用方 Context 的包名记图标归属：
+     * hook 在抖音进程里发通知，图标就被记成「抖音包 + framework 资源
+     * ID」，SystemUI 按抖音包加载该 ID 可能失败，通知被系统丢弃或
+     * 不显示且不抛错——真机现象正是开关/渠道都正常却无进度条。
+     * 显式 createWithResource("android", ...) 让 SystemUI 直接从
+     * framework 包取图，绕开宿主资源表。
+     */
+    private static Icon systemIcon(int resId) {
+        return Icon.createWithResource("android", resId);
+    }
+
+    /**
      * 进度通知渠道。真机反馈进度条看不到：旧渠道 IMPORTANCE_LOW 在
      * HyperOS 上被折进静默通知区，下拉也难找；且同 ID 渠道重要性
      * 建后不可升。故换新 ID 升 DEFAULT（正常显示），靠渠道静音 +
@@ -2551,6 +2567,10 @@ final class VideoDownloader {
         volatile long lastDoneBytes;
         /** 进度通知诊断只打一次/任务，避免刷 HookLog 配额。 */
         private volatile boolean notifyDiagLogged;
+        /** 回读确认宿主通知被系统丢弃后置真，后续进度直接走自有 App。 */
+        private volatile boolean hostNotifyDropped;
+        /** 回读校验只排一次/任务。 */
+        private volatile boolean notifyVerifyScheduled;
         volatile int lastFinishedCount;
         volatile int lastTotalCount;
 
@@ -2707,7 +2727,7 @@ final class VideoDownloader {
                                     + " 进度渠道重要性=" + channelImportance
                                     + " 路径=" + (hostVisible ? "抖音通知栏" : "自有App兜底"));
                 }
-                if (!hostVisible) {
+                if (!hostVisible || hostNotifyDropped) {
                     sendProgressToApp(appContext, id, label, text, max, progress,
                             indeterminate, titleSuffix);
                     return;
@@ -2726,33 +2746,88 @@ final class VideoDownloader {
                         appContext, id | 0x40000000, pauseIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT
                                 | PendingIntent.FLAG_IMMUTABLE);
+                // 图标全部显式 android 包（见 systemIcon）；不设
+                // CATEGORY_PROGRESS，排除 HyperOS 把进度类通知折叠/
+                // 转灵动岛后不在通知栏显示的变量。
                 Notification notification = new Notification.Builder(
                         appContext, PROGRESS_CHANNEL)
-                        .setSmallIcon(android.R.drawable.stat_sys_download)
+                        .setSmallIcon(systemIcon(
+                                android.R.drawable.stat_sys_download))
                         .setContentTitle("无水印下载 · " + label
                                 + (titleSuffix == null ? "" : " · " + titleSuffix))
                         .setContentText(text)
                         .setSubText(titleSuffix)
                         .setOngoing(true)
                         .setOnlyAlertOnce(true)
-                        .setCategory(Notification.CATEGORY_PROGRESS)
+                        .setShowWhen(false)
                         .setVisibility(Notification.VISIBILITY_PUBLIC)
                         .setProgress(max, progress, indeterminate)
-                        .addAction(
-                                paused
+                        .addAction(new Notification.Action.Builder(
+                                systemIcon(paused
                                         ? android.R.drawable.ic_media_play
-                                        : android.R.drawable.ic_media_pause,
-                                paused ? "继续" : "暂停", pausePending)
-                        .addAction(
-                                android.R.drawable.ic_menu_close_clear_cancel,
-                                "取消", cancelPending)
+                                        : android.R.drawable.ic_media_pause),
+                                paused ? "继续" : "暂停", pausePending).build())
+                        .addAction(new Notification.Action.Builder(
+                                systemIcon(android.R.drawable
+                                        .ic_menu_close_clear_cancel),
+                                "取消", cancelPending).build())
                         .build();
                 nm.notify(ongoingNotifyId(), notification);
+                scheduleNotifyVerify(nm);
             } catch (Throwable error) {
                 Log.w(DouyinModule.TAG, "progress notification failed", error);
                 com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
                         "进度通知发出失败 task=" + id + " " + error);
             }
+        }
+
+        /**
+         * notify() 后回读 activeNotifications，确认通知真的挂上。
+         * 延迟 600ms 再查，给系统入队时间；任务已终态注销则不查
+         * （完成通知会撤掉进度通知，查不到是正常的）。
+         * 查不到 = 被系统静默丢弃：打诊断日志、置 hostNotifyDropped，
+         * 本任务后续进度改走自有 App 兜底，并立即补发当前进度。
+         */
+        private void scheduleNotifyVerify(NotificationManager nm) {
+            if (notifyVerifyScheduled) {
+                return;
+            }
+            notifyVerifyScheduled = true;
+            MAIN.postDelayed(() -> {
+                if (cancelled || !TASKS_BY_ID.containsKey(id)) {
+                    return;
+                }
+                boolean active = false;
+                int activeCount = -1;
+                try {
+                    StatusBarNotification[] actives =
+                            nm.getActiveNotifications();
+                    activeCount = actives == null ? 0 : actives.length;
+                    if (actives != null) {
+                        for (StatusBarNotification sbn : actives) {
+                            if (sbn != null
+                                    && sbn.getId() == ongoingNotifyId()) {
+                                active = true;
+                                break;
+                            }
+                        }
+                    }
+                } catch (Throwable error) {
+                    com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                            "进度通知回读失败 task=" + id + " " + error);
+                    return;
+                }
+                com.zz.douyin.HookLog.i(DouyinModule.TAG,
+                        "进度通知回读 task=" + id + " 已挂上=" + active
+                                + " 宿主active数=" + activeCount);
+                if (!active) {
+                    hostNotifyDropped = true;
+                    sendProgressToApp(appContext, id, label,
+                            lastText == null ? "" : lastText,
+                            lastMax, lastProgress, lastIndeterminate,
+                            lastTitleSuffix);
+                }
+            }, 600L);
         }
 
         static String formatMb(long bytes) {
@@ -2948,7 +3023,8 @@ final class VideoDownloader {
                     ? task.doneNotifyId()
                     : 0x7F1000 + (NEXT_TASK_ID.getAndIncrement() & 0xFFFF);
             Notification.Builder builder = new Notification.Builder(app, DONE_CHANNEL)
-                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setSmallIcon(systemIcon(
+                            android.R.drawable.stat_sys_download_done))
                     .setContentTitle(title)
                     .setContentText(message)
                     .setStyle(new Notification.BigTextStyle().bigText(message))

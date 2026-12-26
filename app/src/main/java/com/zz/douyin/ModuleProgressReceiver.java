@@ -6,7 +6,9 @@ import android.app.NotificationManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.drawable.Icon;
 import android.os.Build;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
 /**
@@ -56,7 +58,8 @@ public final class ModuleProgressReceiver extends BroadcastReceiver {
                 String title = intent.getStringExtra("title");
                 String text = intent.getStringExtra("text");
                 Notification done = new Notification.Builder(app, CHANNEL_ID)
-                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                        .setSmallIcon(Icon.createWithResource("android",
+                                android.R.drawable.stat_sys_download_done))
                         .setContentTitle(title == null ? "下载已完成" : title)
                         .setContentText(text)
                         .setStyle(new Notification.BigTextStyle().bigText(text))
@@ -71,19 +74,38 @@ public final class ModuleProgressReceiver extends BroadcastReceiver {
             int max = intent.getIntExtra("max", 0);
             int progress = intent.getIntExtra("progress", 0);
             boolean indeterminate = intent.getBooleanExtra("indeterminate", true);
+            // 图标显式 android 包、不设 CATEGORY_PROGRESS，与 hook 侧一致
             Notification notification = new Notification.Builder(app, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setSmallIcon(Icon.createWithResource("android",
+                            android.R.drawable.stat_sys_download))
                     .setContentTitle("无水印下载 · " + (label == null ? "" : label)
                             + (suffix == null ? "" : " · " + suffix))
                     .setContentText(text)
                     .setSubText(suffix)
                     .setOngoing(true)
                     .setOnlyAlertOnce(true)
-                    .setCategory(Notification.CATEGORY_PROGRESS)
+                    .setShowWhen(false)
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .setProgress(max, progress, indeterminate)
                     .build();
             nm.notify(notifyId, notification);
+            // 回读确认真的挂上，日志可查（兜底路径此前无任何反馈）
+            try {
+                boolean active = false;
+                StatusBarNotification[] actives = nm.getActiveNotifications();
+                if (actives != null) {
+                    for (StatusBarNotification sbn : actives) {
+                        if (sbn != null && sbn.getId() == notifyId) {
+                            active = true;
+                            break;
+                        }
+                    }
+                }
+                Log.i(TAG, "fallback progress active=" + active
+                        + " taskId=" + taskId);
+            } catch (Throwable ignored) {
+                // 回读失败不影响通知本身
+            }
         } catch (Throwable error) {
             Log.w(TAG, "module progress notification failed", error);
         }
