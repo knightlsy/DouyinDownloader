@@ -62,6 +62,8 @@ public final class SparkPreferences {
     public static final String KEY_TEMPLATE = "template";
     public static final String KEY_FORCED_RENEW = "forced_renew";
     public static final String KEY_FORCED_SKIP = "forced_skip";
+    public static final String KEY_BOARD_ENABLED = "board_enabled";
+    public static final String KEY_WAKE_CHECK_ENABLED = "wake_check_enabled";
     /**
      * 「今天自动跑过了」的账本。
      *

@@ -51,6 +51,8 @@ object SparkConfigStore {
         val template: String = SparkPreferences.DEFAULT_TEMPLATE,
         val forcedRenew: String = "",
         val forcedSkip: String = "",
+        val boardEnabled: Boolean = false,
+        val wakeCheckEnabled: Boolean = false,
     ) {
         /** start == end 表示不限时段。 */
         val windowEnabled: Boolean get() = windowStartMin != windowEndMin
@@ -93,6 +95,8 @@ object SparkConfigStore {
                 ) ?: SparkPreferences.DEFAULT_TEMPLATE,
                 forcedRenew = prefs.getString(SparkPreferences.KEY_FORCED_RENEW, "") ?: "",
                 forcedSkip = prefs.getString(SparkPreferences.KEY_FORCED_SKIP, "") ?: "",
+                boardEnabled = prefs.getBoolean(SparkPreferences.KEY_BOARD_ENABLED, false),
+                wakeCheckEnabled = prefs.getBoolean(SparkPreferences.KEY_WAKE_CHECK_ENABLED, false),
             )
         } catch (e: Throwable) {
             LogStore.e("spark", "读取续火花配置抛异常: ${e.message}")
@@ -130,6 +134,8 @@ object SparkConfigStore {
                 .putString(SparkPreferences.KEY_TEMPLATE, config.template)
                 .putString(SparkPreferences.KEY_FORCED_RENEW, config.forcedRenew)
                 .putString(SparkPreferences.KEY_FORCED_SKIP, config.forcedSkip)
+                .putBoolean(SparkPreferences.KEY_BOARD_ENABLED, config.boardEnabled)
+                .putBoolean(SparkPreferences.KEY_WAKE_CHECK_ENABLED, config.wakeCheckEnabled)
                 .commit()
             // 这里是「用户拨了开关但功能没反应」最常见的静默失败点：
             // commit() 返回 false 时界面上一点异常都看不出来。

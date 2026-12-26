@@ -2,7 +2,12 @@ package com.knightlsy.douyin.ui.screen
 
 import com.knightlsy.douyin.ui.components.AppToast
 
+import android.app.AlarmManager
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -189,6 +194,7 @@ fun SparkScreen() {
     var today by remember { mutableStateOf(currentDay()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showAllSessions by remember { mutableStateOf(false) }
+    var boardFilter by remember { mutableStateOf<SparkRepository.SparkKind?>(null) }
     var pickedList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val pickedIds: Set<String> = pickedList.toSet()
     var snapshotAt by remember { mutableStateOf(0L) }
@@ -318,8 +324,13 @@ fun SparkScreen() {
         compareByDescending<SparkRepository.Session> { it.needsRenew }
             .thenByDescending { it.lastMessageAt }
     )
+    val boardSessions = if (cfg?.boardEnabled == true && boardFilter != null) {
+        orderedSessions.filter { it.kind == boardFilter }
+    } else {
+        orderedSessions
+    }
     val visibleSessions =
-        if (showAllSessions) orderedSessions else orderedSessions.take(30)
+        if (showAllSessions) boardSessions else boardSessions.take(30)
     val renewIds = cfg?.forcedRenew.orEmpty().splitIds()
     val skipIds = cfg?.forcedSkip.orEmpty().splitIds()
 
@@ -618,6 +629,23 @@ fun SparkScreen() {
                     modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),
                 )
             }
+            if (cfg?.boardEnabled == true && sessions.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(vertical = 6.dp),
+                ) {
+                    BoardChip("全部 ${sessions.size}", boardFilter == null) { boardFilter = null }
+                    SparkRepository.SparkKind.entries.forEach { kind ->
+                        val n = sessions.count { it.kind == kind }
+                        if (n > 0) {
+                            BoardChip("${kind.label} $n", boardFilter == kind) {
+                                boardFilter = if (boardFilter == kind) null else kind
+                            }
+                        }
+                    }
+                }
+            }
             if (sessions.isEmpty()) {
                 SparkCard {
                     Column(Modifier.padding(vertical = 14.dp)) {
@@ -691,13 +719,13 @@ fun SparkScreen() {
                 )
             }
         }
-        if (orderedSessions.size > 30) {
+        if (boardSessions.size > 30) {
             item {
                 BgGhostButton(
                     text = if (showAllSessions) {
                         "收起，只看前 30 个"
                     } else {
-                        "显示全部 ${orderedSessions.size} 个"
+                        "显示全部 ${boardSessions.size} 个"
                     },
                     onClick = { showAllSessions = !showAllSessions },
                     modifier = Modifier.fillMaxWidth(),
@@ -747,6 +775,149 @@ fun SparkScreen() {
             }
             }
         }
+
+        // ── 附加功能（自由开关，默认关） ──
+        item {
+            Column {
+                GroupLabel("附加功能")
+                SparkCard {
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        ToggleRow(
+                            label = "火花状态看板",
+                            description = "会话上方按已燃/待发/重燃等状态筛选计数。关掉不筛选，列表照常。",
+                            checked = cfg?.boardEnabled == true,
+                            enabled = cfg != null && available,
+                        ) { want ->
+                            cfg?.let { persist(it.copy(boardEnabled = want)) }
+                            if (!want) boardFilter = null
+                        }
+                        RowDivider()
+                        ToggleRow(
+                            label = "唤醒权限自检",
+                            description = "检测精确闹钟、电池与自启动状态。关掉不检测。",
+                            checked = cfg?.wakeCheckEnabled == true,
+                            enabled = cfg != null && available,
+                        ) { want -> cfg?.let { persist(it.copy(wakeCheckEnabled = want)) } }
+                    }
+                }
+                if (cfg?.wakeCheckEnabled == true) {
+                    Spacer(Modifier.height(10.dp))
+                    WakeCheckCard()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoardChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) scheme.primary else scheme.surfaceVariant.copy(alpha = 0.6f))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text,
+            fontSize = 12.sp,
+            color = if (selected) scheme.onPrimary else scheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun WakeCheckCard() {
+    val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    var refresh by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = remember(context) {
+        generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<LifecycleOwner>().firstOrNull()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refresh++
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+    val exactAlarm = remember(refresh) {
+        if (Build.VERSION.SDK_INT < 31) true
+        else runCatching {
+            context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
+        }.getOrDefault(false)
+    }
+    val batteryFree = remember(refresh) {
+        runCatching {
+            context.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }.getOrDefault(false)
+    }
+    fun open(intent: Intent) {
+        runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            .onFailure { AppToast.show("打不开这个设置页，手动去系统设置里找") }
+    }
+    fun appDetails(pkg: String) = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg")
+    )
+    SparkCard {
+        Column(Modifier.padding(vertical = 8.dp)) {
+            WakeRow("精确闹钟", if (exactAlarm) "已允许" else "未允许", exactAlarm) {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    open(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                        Uri.parse("package:" + context.packageName)))
+                }
+            }
+            RowDivider()
+            WakeRow("电池不限制", if (batteryFree) "已放行" else "未放行", batteryFree) {
+                open(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + context.packageName)))
+            }
+            RowDivider()
+            // 厂商自启动没有统一检测接口，状态只能标未知，点进去自己确认
+            WakeRow("本应用自启动", "未知，点此确认", null) { open(appDetails(context.packageName)) }
+            RowDivider()
+            WakeRow("抖音自启动", "未知，点此确认", null) {
+                open(appDetails("com.ss.android.ugc.aweme"))
+            }
+            Spacer(Modifier.height(10.dp))
+            BgGhostButton(
+                text = "测试唤醒（拉起抖音）",
+                onClick = {
+                    val ok = launchDouyin(context)
+                    AppToast.show(if (ok) "已拉起抖音，唤醒通" else "没能拉起抖音，检查抖音是否安装/被冻结")
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "自启动状态系统不提供检测接口，只能跳设置页人工确认；其余两项为真实检测。",
+                fontSize = 11.5.sp, lineHeight = 16.sp, color = scheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WakeRow(label: String, value: String, ok: Boolean?, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().clickable { onClick() }
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(7.dp).clip(CircleShape).background(
+                when (ok) { true -> SparkGreen; false -> scheme.error; null -> scheme.outlineVariant }
+            )
+        )
+        Spacer(Modifier.width(9.dp))
+        Text(label, fontSize = 14.sp, color = scheme.onSurface, modifier = Modifier.weight(1f))
+        Text(value, fontSize = 12.5.sp, color = scheme.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
+        Text("›", fontSize = 15.sp, color = scheme.onSurfaceVariant)
     }
 }
 
