@@ -310,6 +310,12 @@ final class VideoDownloader {
             /** 图集选中的下标；null 表示全下 */
             List<Integer> selectedIndices
     ) {
+        // 下载入口第一步就打点（保底送达）：此前诊断只在建任务后打，
+        // 入口提前返回时日志页什么都没有，无从判断下载到底触发没有。
+        com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                "下载入口触发 entry=" + entry + " kind=" + kind
+                        + " aid=" + (snapshot == null ? "null" : snapshot.aid)
+                        + " 模块开关=" + ImmersiveUi.isModuleEnabled());
         if (!ImmersiveUi.isModuleEnabled()) return;
         if (activity == null || snapshot == null) {
             showToast(activity, "当前内容没有可下载的地址");
@@ -330,6 +336,8 @@ final class VideoDownloader {
         // 两个线程还会同写一个续传 temp
         String key = snapshot.aid + ':' + kind;
         if (!ACTIVE.add(key)) {
+            com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                    "下载入口跳过：同作品正在下载 key=" + key);
             showProgress(context, "当前" + kind.label + "正在下载");
             return;
         }
@@ -2922,6 +2930,8 @@ final class VideoDownloader {
 
     static ExternalTask beginExternalTask(
             Context context, String label, String startMessage) {
+        com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                "下载入口触发 entry=comment_media label=" + label);
         Context app = context.getApplicationContext();
         DownloadTask task = new DownloadTask(
                 NEXT_TASK_ID.getAndIncrement(), label, null, label, app);

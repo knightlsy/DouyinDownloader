@@ -155,6 +155,12 @@
                 <action android:name="com.zz.douyin.MODULE_PROGRESS" />
             </intent-filter>
         </receiver>
+        <!-- hook 日志可靠送达：ContentProvider 同步 IPC 入库，广播只作兜底。
+             exported=true 供抖音进程调用，发送方校验在 DiagLogProvider 内做。 -->
+        <provider
+            android:name="com.zz.douyin.DiagLogProvider"
+            android:authorities="${applicationId}.diaglog"
+            android:exported="true" />
         <receiver
             android:name="com.zz.douyin.HookLogReceiver"
             android:exported="true">

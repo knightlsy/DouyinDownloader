@@ -1,6 +1,8 @@
 package com.zz.douyin;
 
+import android.content.ContentValues;
 import android.content.Context;
+import android.net.Uri;
 import android.content.SharedPreferences;
 import android.util.Log;
 
@@ -429,9 +431,28 @@ public final class HookLog {
             Log.w("hooklog", "hook 日志批次序列化失败", error);
             return;
         }
-        // 发送方式与已验证可用的会话快照通道完全一致（显式 setPackage 到模块自己的
-        // applicationId + API 34+ 共享发送方身份），不重新发明一套。
+        // 可靠送达优先：ContentProvider 同步 IPC，insert 返回非空才算送达；
+        // 广播无回执、后台限制下静默丢弃（真机已出现下载日志整批不到达），
+        // 只在 Provider 失败时兜底。
+        if (sendViaProvider(context, json)) {
+            return;
+        }
         SparkEvents.send(context, ACTION, intent -> intent.putExtra(EXTRA_BATCH, json));
+    }
+
+    /** 经 DiagLogProvider 入库；返回 true 表示 App 侧已确认接收。 */
+    private static boolean sendViaProvider(Context context, String json) {
+        try {
+            Uri uri = Uri.parse("content://"
+                    + com.knightlsy.douyin.BuildConfig.APPLICATION_ID
+                    + ".diaglog/batch");
+            ContentValues values = new ContentValues();
+            values.put(EXTRA_BATCH, json);
+            return context.getContentResolver().insert(uri, values) != null;
+        } catch (Throwable error) {
+            Log.w("hooklog", "日志 Provider 送达失败，退回广播: " + error);
+            return false;
+        }
     }
 
     private static String clip(String value, int max) {
