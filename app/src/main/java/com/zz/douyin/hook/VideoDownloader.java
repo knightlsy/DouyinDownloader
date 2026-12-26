@@ -2466,6 +2466,8 @@ final class VideoDownloader {
             return nm;
         } catch (Throwable error) {
             Log.w(DouyinModule.TAG, "notification manager unavailable", error);
+            com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                    "进度通知不可用：NotificationManager 获取失败 " + error);
             return null;
         }
     }
@@ -2547,6 +2549,8 @@ final class VideoDownloader {
         private volatile long lastNotifyAt;
         private volatile int lastPercent = -1;
         volatile long lastDoneBytes;
+        /** 进度通知诊断只打一次/任务，避免刷 HookLog 配额。 */
+        private volatile boolean notifyDiagLogged;
         volatile int lastFinishedCount;
         volatile int lastTotalCount;
 
@@ -2675,6 +2679,37 @@ final class VideoDownloader {
             try {
                 NotificationManager nm = notificationManager(appContext);
                 if (nm == null) {
+                    if (!notifyDiagLogged) {
+                        notifyDiagLogged = true;
+                        com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                                "进度通知未发出：NotificationManager 为空 pkg="
+                                        + appContext.getPackageName());
+                    }
+                    return;
+                }
+                // 通知挂在抖音名下：抖音通知总开关关/未授 POST_NOTIFICATIONS/
+                // 进度渠道被设不显示时，notify() 不抛错也不显示（静默丢弃），
+                // 此前无任何日志，用户只看到「没有进度条」。先诊断再兜底：
+                // 宿主不可见时改走自有 App 进程发（权限归属本应用）。
+                boolean hostEnabled = nm.areNotificationsEnabled();
+                int channelImportance = -1;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    NotificationChannel ch = nm.getNotificationChannel(PROGRESS_CHANNEL);
+                    channelImportance = ch == null ? -2 : ch.getImportance();
+                }
+                boolean hostVisible = hostEnabled
+                        && channelImportance != NotificationManager.IMPORTANCE_NONE;
+                if (!notifyDiagLogged) {
+                    notifyDiagLogged = true;
+                    com.zz.douyin.HookLog.i(DouyinModule.TAG,
+                            "进度通知诊断 task=" + id + " pkg=" + appContext.getPackageName()
+                                    + " 宿主通知开关=" + hostEnabled
+                                    + " 进度渠道重要性=" + channelImportance
+                                    + " 路径=" + (hostVisible ? "抖音通知栏" : "自有App兜底"));
+                }
+                if (!hostVisible) {
+                    sendProgressToApp(appContext, id, label, text, max, progress,
+                            indeterminate, titleSuffix);
                     return;
                 }
                 Intent cancelIntent = new Intent(ACTION_CANCEL_DOWNLOAD);
@@ -2715,6 +2750,8 @@ final class VideoDownloader {
                 nm.notify(ongoingNotifyId(), notification);
             } catch (Throwable error) {
                 Log.w(DouyinModule.TAG, "progress notification failed", error);
+                com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                        "进度通知发出失败 task=" + id + " " + error);
             }
         }
 
@@ -2797,6 +2834,53 @@ final class VideoDownloader {
      * areNotificationsEnabled API 24+、getNotificationChannel API 26+，
      * minSdk 26 可直接用，渠道查询仍按现有代码习惯守 O。
      */
+    /** 自有 App 兜底进度广播 action，接收方 ModuleProgressReceiver。 */
+    static final String ACTION_MODULE_PROGRESS = "com.zz.douyin.MODULE_PROGRESS";
+
+    /**
+     * 宿主通知不可见时把进度转给自有 App 发通知。广播显式 setPackage 到
+     * 本应用（与 HookLog/History 通道同方式），接收方做发送方校验。
+     * 兜底通知无暂停/取消按钮：hook 取消接收器 NOT_EXPORTED，跨 UID
+     * PendingIntent 送不回来，宁缺勿假。
+     */
+    private static void sendProgressToApp(Context app, int taskId, String label,
+                                          String text, int max, int progress,
+                                          boolean indeterminate, String titleSuffix) {
+        try {
+            Intent intent = new Intent(ACTION_MODULE_PROGRESS);
+            intent.setPackage(com.knightlsy.douyin.BuildConfig.APPLICATION_ID);
+            intent.putExtra("state", "progress");
+            intent.putExtra("taskId", taskId);
+            intent.putExtra("label", label);
+            intent.putExtra("text", text);
+            intent.putExtra("max", max);
+            intent.putExtra("progress", progress);
+            intent.putExtra("indeterminate", indeterminate);
+            intent.putExtra("titleSuffix", titleSuffix);
+            app.sendBroadcast(intent);
+        } catch (Throwable error) {
+            com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                    "进度通知兜底广播失败 task=" + taskId + " " + error);
+        }
+    }
+
+    /** 终态/清理转自有 App：撤兜底进度通知，state=done 时再发完成通知。 */
+    private static void sendFinishToApp(Context app, int taskId,
+                                        String title, String message) {
+        try {
+            Intent intent = new Intent(ACTION_MODULE_PROGRESS);
+            intent.setPackage(com.knightlsy.douyin.BuildConfig.APPLICATION_ID);
+            intent.putExtra("state", title == null ? "cancel" : "done");
+            intent.putExtra("taskId", taskId);
+            intent.putExtra("title", title);
+            intent.putExtra("text", message);
+            app.sendBroadcast(intent);
+        } catch (Throwable error) {
+            com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
+                    "终态通知兜底广播失败 task=" + taskId + " " + error);
+        }
+    }
+
     private static boolean notificationsVisible(NotificationManager nm) {
         try {
             if (!nm.areNotificationsEnabled()) {
@@ -2843,11 +2927,13 @@ final class VideoDownloader {
                 nm.cancel(task.ongoingNotifyId());
             }
             if (!notificationsVisible(nm)) {
-                // 通知被关：终态改走 Toast（标题+消息，消息已带标题不重复）
-                showToast(context, message.startsWith(title)
-                        ? message : title + "：" + message);
+                // 宿主通知被关：终态改走自有 App 通知（撤兜底进度+发完成），
+                // 不再只剩一闪而过的 Toast
+                sendFinishToApp(app, task == null ? -1 : task.id, title, message);
                 return;
             }
+            // 宿主可见也撤一次兜底进度（中途开关变化时防残留）
+            sendFinishToApp(app, task == null ? -1 : task.id, null, null);
             if (task != null && title != null && title.contains("完成")
                     && !message.contains("共 ")) {
                 if (task.lastTotalCount > 0) {

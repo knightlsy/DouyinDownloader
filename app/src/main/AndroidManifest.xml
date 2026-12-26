@@ -147,6 +147,14 @@
             内容可能含会话昵称/ID 片段，但接收方只有本应用、落盘在私有目录，
             伪造这条广播最多往本机日志里灌垃圾，拿不到任何数据出去。
         -->
+        <!-- 模块下载进度兜底：抖音通知关着时 hook 把进度转回本应用发通知 -->
+        <receiver
+            android:name="com.zz.douyin.ModuleProgressReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.zz.douyin.MODULE_PROGRESS" />
+            </intent-filter>
+        </receiver>
         <receiver
             android:name="com.zz.douyin.HookLogReceiver"
             android:exported="true">
