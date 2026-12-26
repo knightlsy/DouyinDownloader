@@ -31,7 +31,7 @@ public final class ModuleProgressReceiver extends BroadcastReceiver {
 
     private static final String TAG = "ModuleProgress";
     /** 与 DownloadNotificationHelper.CHANNEL_ID 一致，共用下载任务渠道。 */
-    private static final String CHANNEL_ID = "download_channel_v2";
+    private static final String CHANNEL_ID = "download_channel_v3";
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -113,9 +113,11 @@ public final class ModuleProgressReceiver extends BroadcastReceiver {
 
     private static void ensureChannel(NotificationManager nm) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                && nm.getNotificationChannel(CHANNEL_ID) == null) {
+) {
+            // v3 HIGH+无声：DEFAULT+无声被 HyperOS 折进静默区看不到
+            nm.deleteNotificationChannel("download_channel_v2");
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "下载任务", NotificationManager.IMPORTANCE_DEFAULT);
+                    CHANNEL_ID, "下载任务", NotificationManager.IMPORTANCE_HIGH);
             channel.setShowBadge(false);
             channel.setSound(null, null);
             channel.enableVibration(false);

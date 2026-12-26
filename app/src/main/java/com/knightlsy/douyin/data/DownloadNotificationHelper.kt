@@ -17,9 +17,10 @@ import java.util.concurrent.ConcurrentHashMap
 
 class DownloadNotificationHelper(private val context: Context) {
     companion object {
-        // v2：旧渠道 IMPORTANCE_LOW 在 HyperOS 折进静默区看不到进度，
-        // 同 ID 重要性建后不可升，换新 ID 升 DEFAULT 并静音
-        const val CHANNEL_ID = "download_channel_v2"
+        // v3：v2 DEFAULT+无声+setSilent 真机回读已挂上但被 HyperOS
+        // 折进静默区下拉看不到；升 HIGH 进正常区，渠道无声无震 +
+        // onlyAlertOnce 不吵。同 ID 重要性建后不可升故换新 ID。
+        const val CHANNEL_ID = "download_channel_v3"
         const val CHANNEL_NAME = "下载任务"
         private const val MIN_UPDATE_INTERVAL = 800L
     }
@@ -48,8 +49,9 @@ class DownloadNotificationHelper(private val context: Context) {
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             notificationManager.deleteNotificationChannel("download_channel")
+            notificationManager.deleteNotificationChannel("download_channel_v2")
             val channel = NotificationChannel(
-                CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT
+                CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "显示下载进度"
                 setShowBadge(false)
@@ -80,7 +82,6 @@ class DownloadNotificationHelper(private val context: Context) {
             )
             .setProgress(100, percent, false)
             .setOngoing(true)
-            .setSilent(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(contentIntent)

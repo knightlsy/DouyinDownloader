@@ -2449,8 +2449,13 @@ final class VideoDownloader {
      * 建后不可升。故换新 ID 升 DEFAULT（正常显示），靠渠道静音 +
      * onlyAlertOnce 保证不响不震。
      */
-    private static final String PROGRESS_CHANNEL = "douyin_dl_progress_v2";
+    // v3：v2 是 IMPORTANCE_DEFAULT + 无声，真机回读已挂上=true 但
+    // HyperOS 把无声 ongoing 通知折进静默/常驻区，下拉看不到进度条。
+    // 升 IMPORTANCE_HIGH 让它进正常通知区，渠道仍无声无震 +
+    // onlyAlertOnce，首次露头后更新不重复提醒，不吵。
+    private static final String PROGRESS_CHANNEL = "douyin_dl_progress_v3";
     private static final String OLD_PROGRESS_CHANNEL = "douyin_dl_progress";
+    private static final String OLD_PROGRESS_CHANNEL_V2 = "douyin_dl_progress_v2";
     /** 完成通知渠道。 */
     private static final String DONE_CHANNEL = "douyin_dl_done";
 
@@ -2466,9 +2471,10 @@ final class VideoDownloader {
                 // 渠道沿用现有兜底思路：每次 create 同 ID 是幂等的，
                 // 宿主进程里建的渠道挂在抖音名下，用户可在抖音通知设置里关
                 nm.deleteNotificationChannel(OLD_PROGRESS_CHANNEL);
+                nm.deleteNotificationChannel(OLD_PROGRESS_CHANNEL_V2);
                 NotificationChannel progress = new NotificationChannel(
                         PROGRESS_CHANNEL, "下载进度",
-                        NotificationManager.IMPORTANCE_DEFAULT);
+                        NotificationManager.IMPORTANCE_HIGH);
                 progress.setShowBadge(false);
                 progress.setSound(null, null);
                 progress.enableVibration(false);
@@ -2799,6 +2805,7 @@ final class VideoDownloader {
                 }
                 boolean active = false;
                 int activeCount = -1;
+                String extrasDiag = "";
                 try {
                     StatusBarNotification[] actives =
                             nm.getActiveNotifications();
@@ -2808,6 +2815,27 @@ final class VideoDownloader {
                             if (sbn != null
                                     && sbn.getId() == ongoingNotifyId()) {
                                 active = true;
+                                android.os.Bundle ex =
+                                        sbn.getNotification().extras;
+                                extrasDiag = " channel="
+                                        + sbn.getNotification().getChannelId()
+                                        + " flags=" + sbn.getNotification().flags
+                                        + " group=" + sbn.getGroupKey()
+                                        + " progress=" + (ex == null ? -1
+                                                : ex.getInt(
+                                                        Notification.EXTRA_PROGRESS))
+                                        + "/" + (ex == null ? -1
+                                                : ex.getInt(
+                                                        Notification.EXTRA_PROGRESS_MAX))
+                                        + " indeterminate=" + (ex != null
+                                                && ex.getBoolean(
+                                                        Notification.EXTRA_PROGRESS_INDETERMINATE))
+                                        + " title=" + (ex == null ? null
+                                                : ex.getCharSequence(
+                                                        Notification.EXTRA_TITLE))
+                                        + " text=" + (ex == null ? null
+                                                : ex.getCharSequence(
+                                                        Notification.EXTRA_TEXT));
                                 break;
                             }
                         }
@@ -2819,7 +2847,7 @@ final class VideoDownloader {
                 }
                 com.zz.douyin.HookLog.i(DouyinModule.TAG,
                         "进度通知回读 task=" + id + " 已挂上=" + active
-                                + " 宿主active数=" + activeCount);
+                                + " 宿主active数=" + activeCount + extrasDiag);
                 if (!active) {
                     hostNotifyDropped = true;
                     sendProgressToApp(appContext, id, label,
