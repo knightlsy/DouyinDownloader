@@ -81,6 +81,9 @@ public final class SparkStore {
             Log.i(TAG, "快照过大，拒绝写入（保留上一份好快照）");
             return false;
         }
+        // 昵称保护：某一轮昵称查询全失败时新快照单聊名会退回数字 ID，
+        // 不能把上一份好快照里的昵称覆盖掉。数字名 + 旧名非数字 → 保留旧名。
+        json = preserveKnownNames(json, readSnapshotFile(snapshotFile(context)));
         File tmp = new File(dir(context), SNAPSHOT_FILE + ".tmp");
         try (OutputStreamWriter w = new OutputStreamWriter(
                 new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
@@ -154,6 +157,64 @@ public final class SparkStore {
             Log.w(TAG, "快照读取失败: " + f.getName(), t);
             return null;
         }
+    }
+
+    /**
+     * 新快照里单聊名是纯数字/空白、旧快照同 id 有非数字名时，保留旧名。
+     * 群聊名可能是真数字，不动。任一解析失败原样返回新快照。
+     */
+    static String preserveKnownNames(String json, String oldJson) {
+        if (oldJson == null || oldJson.trim().isEmpty()) {
+            return json;
+        }
+        try {
+            org.json.JSONArray oldArr = new org.json.JSONArray(oldJson);
+            java.util.Map<String, String> known = new java.util.HashMap<>();
+            for (int i = 0; i < oldArr.length(); i++) {
+                org.json.JSONObject o = oldArr.optJSONObject(i);
+                if (o == null || o.optInt("g", 0) == 1) {
+                    continue;
+                }
+                String name = o.optString("n", "");
+                if (!name.isEmpty() && !isAllDigits(name)) {
+                    known.put(o.optString("id", ""), name);
+                }
+            }
+            if (known.isEmpty()) {
+                return json;
+            }
+            org.json.JSONArray arr = new org.json.JSONArray(json);
+            boolean changed = false;
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.optJSONObject(i);
+                if (o == null || o.optInt("g", 0) == 1) {
+                    continue;
+                }
+                String name = o.optString("n", "");
+                if (name.isEmpty() || isAllDigits(name)) {
+                    String old = known.get(o.optString("id", ""));
+                    if (old != null) {
+                        o.put("n", old);
+                        changed = true;
+                    }
+                }
+            }
+            return changed ? arr.toString() : json;
+        } catch (Throwable t) {
+            return json;
+        }
+    }
+
+    private static boolean isAllDigits(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            if (!Character.isDigit(value.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 快照内容是否可用：非空且能解析成 JSON 数组。 */

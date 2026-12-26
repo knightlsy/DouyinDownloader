@@ -629,34 +629,47 @@ final class SparkUserBridge {
         }
         Class<?> first = types[0];
         if (first == String.class || first == CharSequence.class) {
-            return new Plan(level, method, callbackType, null, Collections.<Field>emptyList(), null);
+            return new Plan(level, method, callbackType, null, Collections.<Field>emptyList(), null, null);
         }
         if (first.isPrimitive() || first.isArray() || first.isInterface()) {
             why.append(method.getName()).append(" 的第一参数 ").append(first.getName())
                     .append(" 不是可构造的请求对象；");
             return null;
         }
+        /* 新版宿主的请求对象是不可变的：没有无参构造、字段 final，
+         * 只能走内部 Builder（setUid/setScene/build）。只认旧版
+         * 「无参构造 + 字段塞 uid」时，计划在构建期就被全拒，
+         * 表现就是单聊昵称全查不到、列表退回数字 ID。
+         * 所以先探 Builder，探到就收下，旧版字段填充留作兜底。 */
+        Class<?> builderClass = builderClassOf(first);
+        boolean hasCtor = false;
         try {
             Constructor<?> ctor = first.getDeclaredConstructor();
             ctor.setAccessible(true);
+            hasCtor = true;
         } catch (Throwable t) {
-            why.append(method.getName()).append(" 的请求对象 ").append(first.getName())
-                    .append(" 没有无参构造；");
-            return null;
+            if (builderClass == null) {
+                why.append(method.getName()).append(" 的请求对象 ").append(first.getName())
+                        .append(" 没有无参构造也没有 Builder；");
+                return null;
+            }
         }
         List<Field> uidFields = new ArrayList<>();
         Field sceneField = null;
-        for (Field f : allFields(first)) {
-            if (f.getType() == String.class) {
-                uidFields.add(f);
-            } else if (sceneField == null && f.getType().isEnum()
-                    && hasEnum(f.getType(), SCENE_CACHE_DB_NET)) {
-                sceneField = f;
+        if (hasCtor) {
+            for (Field f : allFields(first)) {
+                if (f.getType() == String.class
+                        && !Modifier.isFinal(f.getModifiers())) {
+                    uidFields.add(f);
+                } else if (sceneField == null && f.getType().isEnum()
+                        && hasEnum(f.getType(), SCENE_CACHE_DB_NET)) {
+                    sceneField = f;
+                }
             }
         }
-        if (uidFields.isEmpty()) {
+        if (uidFields.isEmpty() && builderClass == null) {
             why.append(method.getName()).append(" 的请求对象 ").append(first.getName())
-                    .append(" 上没有 String 字段可装 uid；");
+                    .append(" 上没有 String 字段可装 uid 也没有 Builder；");
             return null;
         }
         // LIZ 排最前：它是原实现验证过的 uid 槽位，其他 String 字段是兜底尝试
@@ -665,7 +678,55 @@ final class SparkUserBridge {
             boolean pb = UID_FIELD_PREFERRED.equals(b.getName());
             return pa == pb ? 0 : (pa ? -1 : 1);
         });
-        return new Plan(level, method, callbackType, first, uidFields, sceneField);
+        return new Plan(level, method, callbackType, first, uidFields, sceneField, builderClass);
+    }
+
+    /** 请求对象的内部 Builder（setUid(String) + build()），没有返回 null。 */
+    private static Class<?> builderClassOf(Class<?> requestClass) {
+        try {
+            Class<?> builder = Class.forName(
+                    requestClass.getName() + "$Builder", false, requestClass.getClassLoader());
+            builder.getMethod("setUid", String.class);
+            Method build = builder.getMethod("build");
+            if (!requestClass.isAssignableFrom(build.getReturnType())) {
+                return null;
+            }
+            return builder;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 用 Builder 构造请求：setUid 必填，setSource/setScene 有则填。失败返回 null。 */
+    private static Object buildRequestWithBuilder(Plan plan, String uid) {
+        try {
+            Constructor<?> ctor = plan.builderClass.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            Object builder = ctor.newInstance();
+            plan.builderClass.getMethod("setUid", String.class).invoke(builder, uid);
+            try {
+                plan.builderClass.getMethod("setSource", String.class)
+                        .invoke(builder, "spark");
+            } catch (Throwable ignored) {
+            }
+            for (Method m : plan.builderClass.getMethods()) {
+                if (!"setScene".equals(m.getName()) || m.getParameterTypes().length != 1) {
+                    continue;
+                }
+                Class<?> sceneType = m.getParameterTypes()[0];
+                if (sceneType.isEnum()) {
+                    Object scene = enumOf(sceneType, SCENE_CACHE_DB_NET);
+                    if (scene != null) {
+                        m.invoke(builder, scene);
+                    }
+                }
+                break;
+            }
+            Object request = plan.builderClass.getMethod("build").invoke(builder);
+            return plan.requestClass.isInstance(request) ? request : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** 接口是不是「只有一个抽象方法，且那个方法的参数里带对象」—— 很像回调。 */
@@ -750,14 +811,17 @@ final class SparkUserBridge {
         if (plan.requestClass == null) {
             args[0] = uid;
         } else {
-            Object request;
+            // Builder 优先（新版宿主的正规构造路径），失败再退旧版字段填充
+            Object request = plan.builderClass != null
+                    ? buildRequestWithBuilder(plan, uid) : null;
+            if (request == null) {
             try {
                 Constructor<?> ctor = plan.requestClass.getDeclaredConstructor();
                 ctor.setAccessible(true);
                 request = ctor.newInstance();
             } catch (Throwable t) {
                 stat.unusable++;
-                HookLog.d(TAG, tag + " 请求对象构造失败 " + t);
+                HookLog.d(TAG, tag + " 请求对象构造失败（Builder 与无参构造都不行） " + t);
                 return null;
             }
             if (uidField != null) {
@@ -781,6 +845,7 @@ final class SparkUserBridge {
                 } catch (Throwable t) {
                     HookLog.d(TAG, tag + " scene 字段填充失败 " + t);
                 }
+            }
             }
             args[0] = request;
         }
@@ -1376,15 +1441,18 @@ final class SparkUserBridge {
         final Class<?> requestClass;
         final List<Field> uidFields;
         final Field sceneField;
+        /** 请求对象的内部 Builder 类，null 表示只能走旧版字段填充。 */
+        final Class<?> builderClass;
 
         Plan(int level, Method method, Class<?> callbackType, Class<?> requestClass,
-             List<Field> uidFields, Field sceneField) {
+             List<Field> uidFields, Field sceneField, Class<?> builderClass) {
             this.level = level;
             this.method = method;
             this.callbackType = callbackType;
             this.requestClass = requestClass;
             this.uidFields = uidFields;
             this.sceneField = sceneField;
+            this.builderClass = builderClass;
         }
     }
 
