@@ -28,6 +28,7 @@ class DownloadNotificationHelper(private val context: Context) {
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastUpdateTime = ConcurrentHashMap<String, Long>()
+    private val diagLogged = ConcurrentHashMap.newKeySet<String>()
 
     /**
      * 点通知回到 App。
@@ -72,6 +73,14 @@ class DownloadNotificationHelper(private val context: Context) {
         val last = lastUpdateTime[taskId] ?: 0
         if (now - last < MIN_UPDATE_INTERVAL && percent < 100) return
         lastUpdateTime[taskId] = now
+        if (diagLogged.add(taskId)) {
+            val importance = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                notificationManager.getNotificationChannel(CHANNEL_ID)?.importance ?: -2
+            } else -1
+            LogStore.w("notify", "进度通知诊断(App内下载) task=" + taskId +
+                " 渠道=" + CHANNEL_ID + " 重要性=" + importance +
+                " 通知开关=" + notificationManager.areNotificationsEnabled())
+        }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cloud_download)
@@ -83,7 +92,6 @@ class DownloadNotificationHelper(private val context: Context) {
             .setProgress(100, percent, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(contentIntent)
             // 进度通知带取消（审查 27）：hook 侧早有，App 侧一直只能看不能停。
             // 经 DownloadActionReceiver 回到 ViewModel 的 cancelDownload。

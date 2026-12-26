@@ -2727,9 +2727,10 @@ final class VideoDownloader {
                         && channelImportance != NotificationManager.IMPORTANCE_NONE;
                 if (!notifyDiagLogged) {
                     notifyDiagLogged = true;
-                    com.zz.douyin.HookLog.i(DouyinModule.TAG,
+                    com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
                             "进度通知诊断 task=" + id + " pkg=" + appContext.getPackageName()
                                     + " 宿主通知开关=" + hostEnabled
+                                    + " 渠道=" + PROGRESS_CHANNEL
                                     + " 进度渠道重要性=" + channelImportance
                                     + " 路径=" + (hostVisible ? "抖音通知栏" : "自有App兜底"));
                 }
@@ -2845,7 +2846,7 @@ final class VideoDownloader {
                             "进度通知回读失败 task=" + id + " " + error);
                     return;
                 }
-                com.zz.douyin.HookLog.i(DouyinModule.TAG,
+                com.zz.douyin.HookLog.wMust(DouyinModule.TAG,
                         "进度通知回读 task=" + id + " 已挂上=" + active
                                 + " 宿主active数=" + activeCount + extrasDiag);
                 if (!active) {
