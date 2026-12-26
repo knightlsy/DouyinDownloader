@@ -81,12 +81,12 @@ final class CommentMediaDownloader {
                 if (images) {
                     int total = media.imageCandidates.size();
                     task.progressCount(
-                            "正在保存评论图片… 已完成 0/" + total, 0, total);
+                            "正在保存评论图片第 1/" + total + " 张", 0, total);
                     int saved = saveImages(app, media, task, files);
                     success = saved > 0;
                     result = success ? "success" : "failed";
                     if (saved == total) {
-                        title = "下载完成";
+                        title = "下载已完成";
                         message = "评论图片已保存到相册（" + saved + " 张）";
                     } else if (saved > 0) {
                         // 部分失败如实报 X/Y，不再只报成功数（审查条目 36）
@@ -102,7 +102,7 @@ final class CommentMediaDownloader {
                     files.add(saveAudio(app, media, task));
                     success = true;
                     result = "success";
-                    title = "下载完成";
+                    title = "下载已完成";
                     message = "评论语音已转 MP3，保存在音乐目录";
                 }
             } catch (Throwable error) {
@@ -127,7 +127,7 @@ final class CommentMediaDownloader {
                 task.unbindCurrentThread();
                 PENDING.decrementAndGet();
             }
-            task.finish(title, message);
+            task.finish(title, message, files.isEmpty() ? null : files.get(0));
             try {
                 done.onFinish(message, success, result, files);
             } catch (RuntimeException ignored) {
@@ -210,7 +210,8 @@ final class CommentMediaDownloader {
                 failures.add(lastError);
             }
             task.progressCount(
-                    "正在保存评论图片… 已完成 " + saved + "/" + total
+                    "正在保存评论图片第 " + Math.min(index + 2, total) + "/" + total
+                            + " 张（已完成 " + saved + " 张）"
                             + (failures.isEmpty() ? "" : "（" + failures.size() + " 张失败）"),
                     index + 1, total);
         }

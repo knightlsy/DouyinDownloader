@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Environment
+import android.net.Uri
 import android.os.StatFs
+import android.provider.DocumentsContract
 
 /**
  * 下载类设置（审查条目 21 / 24 / 44）。
@@ -71,6 +73,36 @@ class DownloadSettings(context: Context) {
 
     fun setAlbumName(value: String) {
         prefs.edit().putString(KEY_ALBUM, sanitizeAlbum(value)).apply()
+    }
+
+    /**
+     * 自定义下载目录（SAF OpenDocumentTree 选的 tree Uri）。
+     * 默认空 = 存相册（Movies/Pictures/Music/<相册名>），没选过行为不变。
+     * 选了之后 App 内下载经 SAF 写所选目录；模块下载在抖音进程用不了
+     * App 的 SAF 授权，靠 [saveDirRelative] 同步相对路径走 MediaStore，
+     * 推导不出相对路径的目录（SD 卡等）模块侧回退默认相册。
+     */
+    fun saveDirUri(): Uri? = prefs.getString(KEY_SAVE_DIR_URI, null)
+        ?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+
+    fun saveDirLabel(): String = prefs.getString(KEY_SAVE_DIR_LABEL, null).orEmpty()
+
+    fun saveDirRelative(): String = prefs.getString(KEY_SAVE_DIR_RELATIVE, null).orEmpty()
+
+    fun setSaveDir(uri: Uri, label: String) {
+        prefs.edit()
+            .putString(KEY_SAVE_DIR_URI, uri.toString())
+            .putString(KEY_SAVE_DIR_LABEL, label)
+            .putString(KEY_SAVE_DIR_RELATIVE, deriveRelativePath(uri).orEmpty())
+            .apply()
+    }
+
+    fun clearSaveDir() {
+        prefs.edit()
+            .remove(KEY_SAVE_DIR_URI)
+            .remove(KEY_SAVE_DIR_LABEL)
+            .remove(KEY_SAVE_DIR_RELATIVE)
+            .apply()
     }
 
     /** 同时进行的下载任务数（三档 2 / 5 / 8，默认 5 = 原写死值）。 */
@@ -159,6 +191,26 @@ class DownloadSettings(context: Context) {
 
         private const val KEY_NAMING = "naming_template"
         private const val KEY_ALBUM = "album_name"
+        private const val KEY_SAVE_DIR_URI = "save_dir_uri"
+        private const val KEY_SAVE_DIR_LABEL = "save_dir_label"
+        private const val KEY_SAVE_DIR_RELATIVE = "save_dir_relative"
+
+        private val STANDARD_TOP_DIRS = setOf("Movies", "Pictures", "Music", "DCIM", "Download")
+
+        /**
+         * tree Uri → 标准媒体相对路径。仅主存储（primary）且顶层是标准
+         * 媒体目录时可推导，如 primary:Movies/Foo → Movies/Foo；
+         * 其余（SD 卡、Documents、根目录）返回 null，模块侧回退相册。
+         */
+        fun deriveRelativePath(treeUri: Uri): String? = runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parts = docId.split(":", limit = 2)
+            if (parts.size != 2 || parts[0] != "primary") return@runCatching null
+            val rel = parts[1].trim('/')
+            if (rel.isEmpty()) return@runCatching null
+            val top = rel.substringBefore('/')
+            if (top !in STANDARD_TOP_DIRS || rel.contains("..")) null else rel
+        }.getOrNull()
         private const val KEY_CONCURRENCY = "concurrency"
         private const val KEY_MOBILE_POLICY = "mobile_policy"
         private const val KEY_AUTO_PARSE = "auto_parse_clipboard"

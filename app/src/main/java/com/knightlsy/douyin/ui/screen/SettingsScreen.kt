@@ -215,6 +215,10 @@ fun SettingsScreen(
             prefs.edit()
                 .putString(FilterPreferences.KEY_DOWNLOAD_NAMING, downloadSettings.naming().name)
                 .putString(FilterPreferences.KEY_ALBUM_NAME, downloadSettings.albumName())
+                .putString(
+                    FilterPreferences.KEY_SAVE_DIR_RELATIVE,
+                    downloadSettings.saveDirRelative(),
+                )
                 .commit()
         } catch (_: Throwable) {
             false
@@ -348,6 +352,34 @@ fun SettingsScreen(
     var namingDialogOpen by remember { mutableStateOf(false) }
     var albumDialogOpen by remember { mutableStateOf(false) }
     var albumDraft by remember { mutableStateOf("") }
+    var saveDirLabel by remember { mutableStateOf(downloadSettings.saveDirLabel()) }
+    // 下载目录：系统文件管理器选目录（SAF），持久化授权；默认空=相册。
+    // 模块下载用不了 App 的 SAF 授权，靠相对路径同步（见 DownloadSettings）。
+    val saveDirLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        val label = uri.lastPathSegment?.substringAfterLast(':')
+            ?.takeIf { it.isNotBlank() } ?: uri.toString()
+        downloadSettings.setSaveDir(uri, label)
+        saveDirLabel = label
+        syncDownloadRemote(showToast = false)
+        AppToast.show(
+            if (downloadSettings.saveDirRelative().isNotEmpty()) {
+                "下载目录已设为 $label"
+            } else {
+                "已选 $label；抖音内下载仅支持标准媒体目录，该目录下模块下载仍存相册"
+            },
+            long = true,
+        )
+    }
 
     fun refreshDownloadStates() {
         namingTemplate = downloadSettings.naming()
@@ -357,6 +389,7 @@ fun SettingsScreen(
         autoParseClipboard = downloadSettings.autoParseClipboard()
         shareAutoDownload = downloadSettings.shareAutoDownload()
         saveQuality = downloadSettings.saveQuality()
+        saveDirLabel = downloadSettings.saveDirLabel()
     }
 
     // 文件选择器期间转屏/进程重建不能丢 kind，否则设置导出会写成历史内容
@@ -508,16 +541,40 @@ fun SettingsScreen(
                 },
             )
             RowDivider()
-            // 无后端开关：下载始终落相册目录，这里只如实显示状态，不做假开关
             NavRow(
                 title = "相册名",
                 value = albumName,
-                description = "始终保存到相册",
+                description = "默认保存到相册",
                 onClick = {
                     albumDraft = albumName
                     albumDialogOpen = true
                 },
             )
+            RowDivider()
+            NavRow(
+                title = "下载目录",
+                value = saveDirLabel.ifBlank { "默认（相册）" },
+                description = if (saveDirLabel.isBlank()) {
+                    "点选其他目录，不想进相册时用"
+                } else {
+                    "点选更换目录"
+                },
+                onClick = { saveDirLauncher.launch(null) },
+            )
+            if (saveDirLabel.isNotBlank()) {
+                RowDivider()
+                NavRow(
+                    title = "恢复默认相册",
+                    value = "",
+                    description = "清除自定义目录，回到相册保存",
+                    onClick = {
+                        downloadSettings.clearSaveDir()
+                        saveDirLabel = ""
+                        syncDownloadRemote(showToast = false)
+                        AppToast.show("已恢复默认相册")
+                    },
+                )
+            }
             RowDivider()
             SwitchRow(
                 title = "分享即下载",
