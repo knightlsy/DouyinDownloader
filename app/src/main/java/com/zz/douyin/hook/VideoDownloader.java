@@ -2427,8 +2427,14 @@ final class VideoDownloader {
         });
     }
 
-    /** 进度通知渠道（低重要性：不响不震，只占通知栏一行）。 */
-    private static final String PROGRESS_CHANNEL = "douyin_dl_progress";
+    /**
+     * 进度通知渠道。真机反馈进度条看不到：旧渠道 IMPORTANCE_LOW 在
+     * HyperOS 上被折进静默通知区，下拉也难找；且同 ID 渠道重要性
+     * 建后不可升。故换新 ID 升 DEFAULT（正常显示），靠渠道静音 +
+     * onlyAlertOnce 保证不响不震。
+     */
+    private static final String PROGRESS_CHANNEL = "douyin_dl_progress_v2";
+    private static final String OLD_PROGRESS_CHANNEL = "douyin_dl_progress";
     /** 完成通知渠道。 */
     private static final String DONE_CHANNEL = "douyin_dl_done";
 
@@ -2443,10 +2449,13 @@ final class VideoDownloader {
             if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 // 渠道沿用现有兜底思路：每次 create 同 ID 是幂等的，
                 // 宿主进程里建的渠道挂在抖音名下，用户可在抖音通知设置里关
+                nm.deleteNotificationChannel(OLD_PROGRESS_CHANNEL);
                 NotificationChannel progress = new NotificationChannel(
                         PROGRESS_CHANNEL, "下载进度",
-                        NotificationManager.IMPORTANCE_LOW);
+                        NotificationManager.IMPORTANCE_DEFAULT);
                 progress.setShowBadge(false);
+                progress.setSound(null, null);
+                progress.enableVibration(false);
                 nm.createNotificationChannel(progress);
                 NotificationChannel done = new NotificationChannel(
                         DONE_CHANNEL, "下载完成",
@@ -2691,6 +2700,8 @@ final class VideoDownloader {
                         .setSubText(titleSuffix)
                         .setOngoing(true)
                         .setOnlyAlertOnce(true)
+                        .setCategory(Notification.CATEGORY_PROGRESS)
+                        .setVisibility(Notification.VISIBILITY_PUBLIC)
                         .setProgress(max, progress, indeterminate)
                         .addAction(
                                 paused
