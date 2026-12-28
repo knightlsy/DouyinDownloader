@@ -28,6 +28,7 @@ import com.knightlsy.douyin.data.HistoryFiles
 import com.knightlsy.douyin.data.HistoryRepository
 import com.knightlsy.douyin.data.effectiveKind
 import com.knightlsy.douyin.data.ParseDiag
+import com.knightlsy.douyin.data.ParseFailureReporter
 import com.knightlsy.douyin.data.LogStore
 import com.knightlsy.douyin.data.ModuleReporter
 import com.knightlsy.douyin.data.PendingTaskEntity
@@ -686,6 +687,34 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     /**
+     * 解析失败弹窗「上报」：用户点了才发送，绝不自动上报。
+     * 内容：失败原因、失败链接、应用版本、抖音版本，不含账号信息。
+     * 成功后关弹窗并记住已上报，同一条失败不重复给入口。
+     */
+    fun reportParseFailure() {
+        val error = _uiState.value.error ?: return
+        if (error.kind != MainErrorKind.PARSE_FAILED) return
+        if (_uiState.value.isReportingParseFailure || _uiState.value.parseFailureReported) return
+        _uiState.update { it.copy(isReportingParseFailure = true) }
+        viewModelScope.launch {
+            val (douyinVersion, douyinCode) = cloudSyncRepository.getDouyinVersion()
+            val ok = ParseFailureReporter.report(
+                message = error.message,
+                link = error.retryUrl.orEmpty(),
+                douyinVersion = douyinVersion,
+                douyinVersionCode = douyinCode,
+            )
+            _uiState.update {
+                it.copy(
+                    isReportingParseFailure = false,
+                    parseFailureReported = ok,
+                    successMessage = if (ok) "已上报，感谢反馈" else "上报失败，请检查网络后重试",
+                )
+            }
+        }
+    }
+
+    /**
      * 有没有可用网络。
      *
      * 拿不到 ConnectivityManager 或能力信息时保守放行（返回 true）——
@@ -752,7 +781,7 @@ class MainViewModel @JvmOverloads constructor(
         parseJob?.cancel()
         val generation = ++parseGeneration
         parseJob = viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(isLoading = true, error = null, contentInfo = null, contentType = null, parsedUrl = null)
+            _uiState.value = _uiState.value.copy(isLoading = true, error = null, parseFailureReported = false, contentInfo = null, contentType = null, parsedUrl = null)
 
             try {
                 // 超时包住整条链（审查 12）：旧版 extractVideoId（含短链跳转 GET）
@@ -1967,6 +1996,10 @@ data class MainUiState(
     /** 已下载过且文件还在的首个文件（审查 26），非空时预览区提示。 */
     val alreadyDownloadedFile: String? = null,
     val error: MainError? = null,
+    /** 解析失败手动上报进行中（弹窗按钮置灰防连点）。 */
+    val isReportingParseFailure: Boolean = false,
+    /** 当前这条解析失败已手动上报成功（弹窗关闭、错误条不再给上报入口）。 */
+    val parseFailureReported: Boolean = false,
     val successMessage: String? = null,
     /** successMessage 是否用 long 时长 toast（移动网络警告等要看清的）。 */
     val successMessageLong: Boolean = false,

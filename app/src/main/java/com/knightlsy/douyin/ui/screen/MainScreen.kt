@@ -3,6 +3,7 @@ package com.knightlsy.douyin.ui.screen
 import com.knightlsy.douyin.data.HostVersionSupport
 import com.knightlsy.douyin.ui.components.AppToast
 import com.knightlsy.douyin.ui.components.BgConfirmSheet
+import com.knightlsy.douyin.ui.dialog.ParseFailureReportDialog
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -145,6 +146,24 @@ fun MainScreen(
     val interruptedTasks by viewModel.interruptedTasks.collectAsStateWithLifecycle()
 
     var playingUrl by remember { mutableStateOf<String?>(null) }
+    // 解析失败上报弹窗：每条新失败弹一次；取消后关弹窗，
+    // 错误条留「上报」入口可再打开。已上报成功不再弹。
+    var reportDialogDismissedFor by remember { mutableStateOf<MainError?>(null) }
+    val parseError = uiState.error?.takeIf { it.kind == MainErrorKind.PARSE_FAILED }
+    if (parseError != null && !uiState.parseFailureReported &&
+        reportDialogDismissedFor !== parseError
+    ) {
+        ParseFailureReportDialog(
+            message = parseError.message,
+            isReporting = uiState.isReportingParseFailure,
+            onCancel = { reportDialogDismissedFor = parseError },
+            onRetry = {
+                reportDialogDismissedFor = parseError
+                viewModel.retryError()
+            },
+            onReport = { viewModel.reportParseFailure() },
+        )
+    }
     var showClearCompletedDialog by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var viewer by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
@@ -364,6 +383,11 @@ fun MainScreen(
                                     onRetry = viewModel::retryError,
                                     onDismiss = viewModel::clearError,
                                     onPaste = viewModel::pasteFromClipboard,
+                                    onReport = if (error.kind == MainErrorKind.PARSE_FAILED &&
+                                        !uiState.parseFailureReported
+                                    ) {
+                                        { reportDialogDismissedFor = null }
+                                    } else null,
                                 )
                             }
                         }
@@ -1053,6 +1077,8 @@ private fun ErrorBanner(
     onDismiss: () -> Unit,
     /** 「重新粘贴」真读剪贴板（粘贴并解析），不是只清框聚焦。 */
     onPaste: () -> Unit = {},
+    /** 解析失败手动上报入口（打开上报弹窗），null = 不显示。 */
+    onReport: (() -> Unit)? = null,
 ) {
     val c = LocalBgColors.current
     val context = LocalContext.current
@@ -1137,6 +1163,11 @@ private fun ErrorBanner(
                     }
                 }) {
                     Text("浏览器打开", fontSize = 12.5.sp, color = c.ink3)
+                }
+            }
+            if (onReport != null) {
+                TextButton(onClick = onReport) {
+                    Text("上报", fontSize = 12.5.sp, color = c.ink3)
                 }
             }
             if (retryLabel != null) {
