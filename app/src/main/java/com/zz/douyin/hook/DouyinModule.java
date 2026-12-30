@@ -202,6 +202,18 @@ public final class DouyinModule extends XposedModule {
                     SparkRunner.install(this, param.getClassLoader());
                 }
         );
+        installSubsystem(
+                "短剧广告跳过", "playlet ad skip",
+                () -> AdSkipHooks.installPlaylet(
+                        this, param.getClassLoader(),
+                        safeRemotePrefs(com.zz.douyin.FilterPreferences.NAME))
+        );
+        installSubsystem(
+                "小游戏广告跳过", "minigame ad skip",
+                () -> AdSkipHooks.installMinigame(
+                        this, param.getClassLoader(),
+                        safeRemotePrefs(com.zz.douyin.FilterPreferences.NAME))
+        );
         // 评论/分享入口装在 comment media download 内部，单独记健康状态，
         // 否则它们内部 catch 后 return，外层永远报成功（审查条目 9）。
         com.zz.douyin.HookHealth.record("评论长按入口",
@@ -223,6 +235,12 @@ public final class DouyinModule extends XposedModule {
                         ? null : FeedLongPressPanelEntry.installFailure();
             case "comment media download":
                 return CommentHook.isAvailable() ? null : CommentHook.unavailableReason();
+            case "playlet ad skip":
+                return AdSkipHooks.isPlayletInstalled()
+                        ? null : AdSkipHooks.playletFailure();
+            case "minigame ad skip":
+                return AdSkipHooks.isMinigameInstalled()
+                        ? null : AdSkipHooks.minigameFailure();
             case "video quality guard":
                 return QualityHooks.isInstalled() ? null : QualityHooks.installFailure();
             default:

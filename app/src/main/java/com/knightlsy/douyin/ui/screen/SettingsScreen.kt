@@ -183,6 +183,12 @@ fun SettingsScreen(
     var commentDownload by remember {
         mutableStateOf(FilterPreferences.DEFAULT_COMMENT_DOWNLOAD)
     }
+    var adSkipPlaylet by remember {
+        mutableStateOf(FilterPreferences.DEFAULT_AD_SKIP_PLAYLET)
+    }
+    var adSkipMinigame by remember {
+        mutableStateOf(FilterPreferences.DEFAULT_AD_SKIP_MINIGAME)
+    }
     var videoQuality by remember { mutableStateOf(FilterPreferences.DEFAULT_VIDEO_QUALITY) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
     var cacheDialogOpen by remember { mutableStateOf(false) }
@@ -242,6 +248,8 @@ fun SettingsScreen(
             val dtc = prefs?.let { FilterPreferences.readDoubleTapComments(it) }
             val hfc = prefs?.let { FilterPreferences.readHideFluxComponents(it) }
             val cdl = prefs?.let { FilterPreferences.readCommentDownload(it) }
+            val asp = prefs?.let { FilterPreferences.readAdSkipPlaylet(it) }
+            val asm = prefs?.let { FilterPreferences.readAdSkipMinigame(it) }
             val vq = prefs?.let { FilterPreferences.readVideoQuality(it) }
             withContext(Dispatchers.Main) {
                 bridgeConnected = conn
@@ -262,6 +270,8 @@ fun SettingsScreen(
                     dtc?.let { doubleTapComments = it }
                     hfc?.let { hideFluxComponents = it }
                     cdl?.let { commentDownload = it }
+                    asp?.let { adSkipPlaylet = it }
+                    asm?.let { adSkipMinigame = it }
                     vq?.let { videoQuality = it }
                     syncDownloadRemote(showToast = false)
                 }
@@ -947,6 +957,38 @@ fun SettingsScreen(
                                     FilterPreferences.KEY_COMMENT_DOWNLOAD,
                                     enabled,
                                     onRollback = { commentDownload = previous },
+                                )
+                            },
+                        )
+                        RowDivider()
+                        SwitchRow(
+                            title = "短剧广告跳过",
+                            description = "跳过短剧插播广告，开启后重启抖音生效",
+                            checked = adSkipPlaylet,
+                            enabled = moduleEditable,
+                            onChange = { enabled ->
+                                val previous = adSkipPlaylet
+                                adSkipPlaylet = enabled
+                                writeModulePref(
+                                    FilterPreferences.KEY_AD_SKIP_PLAYLET,
+                                    enabled,
+                                    onRollback = { adSkipPlaylet = previous },
+                                )
+                            },
+                        )
+                        RowDivider()
+                        SwitchRow(
+                            title = "小游戏广告跳过",
+                            description = "跳过小游戏激励广告，开启后重启抖音生效，可能影响奖励判定",
+                            checked = adSkipMinigame,
+                            enabled = moduleEditable,
+                            onChange = { enabled ->
+                                val previous = adSkipMinigame
+                                adSkipMinigame = enabled
+                                writeModulePref(
+                                    FilterPreferences.KEY_AD_SKIP_MINIGAME,
+                                    enabled,
+                                    onRollback = { adSkipMinigame = previous },
                                 )
                             },
                         )

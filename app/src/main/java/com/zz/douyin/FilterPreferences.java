@@ -73,6 +73,11 @@ public final class FilterPreferences {
      */
     public static final String KEY_COMMENT_DOWNLOAD = "comment_download";
 
+    /** 短剧插播广告跳过。默认关，改开关要重启抖音。 */
+    public static final String KEY_AD_SKIP_PLAYLET = "ad_skip_playlet";
+    /** 小游戏激励广告跳过。默认关，改开关要重启抖音。 */
+    public static final String KEY_AD_SKIP_MINIGAME = "ad_skip_minigame";
+
     /** 清晰度选项：跟随抖音自动调整。 */
     public static final String QUALITY_AUTO = "auto";
     /** 清晰度选项：始终选择可用档位中最高的。 */
@@ -98,6 +103,8 @@ public final class FilterPreferences {
 
     /** 评论区媒体下载：新功能默认关，愿意用的人自己开。 */
     public static final boolean DEFAULT_COMMENT_DOWNLOAD = false;
+    public static final boolean DEFAULT_AD_SKIP_PLAYLET = false;
+    public static final boolean DEFAULT_AD_SKIP_MINIGAME = false;
 
     /*
      * 「从未设置」与「读不到」必须分开（审查条目 10）：
@@ -393,6 +400,16 @@ public final class FilterPreferences {
                 KEY_COMMENT_DOWNLOAD,
                 DEFAULT_COMMENT_DOWNLOAD
         );
+    }
+
+    public static boolean readAdSkipPlaylet(SharedPreferences preferences) {
+        return preferences != null
+                && preferences.getBoolean(KEY_AD_SKIP_PLAYLET, DEFAULT_AD_SKIP_PLAYLET);
+    }
+
+    public static boolean readAdSkipMinigame(SharedPreferences preferences) {
+        return preferences != null
+                && preferences.getBoolean(KEY_AD_SKIP_MINIGAME, DEFAULT_AD_SKIP_MINIGAME);
     }
 
     public static String readVideoQuality(SharedPreferences preferences) {

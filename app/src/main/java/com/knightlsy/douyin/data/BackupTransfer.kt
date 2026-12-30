@@ -167,6 +167,8 @@ object BackupTransfer {
         FilterPreferences.KEY_DOUBLE_TAP_COMMENTS,
         FilterPreferences.KEY_HIDE_FLUX_COMPONENTS,
         FilterPreferences.KEY_COMMENT_DOWNLOAD,
+        FilterPreferences.KEY_AD_SKIP_PLAYLET,
+        FilterPreferences.KEY_AD_SKIP_MINIGAME,
         // 播完自动下一条 / 出错自动跳过（审查 S5：设置页有开关、
         // 备份白名单漏了，导出再导入这两项会悄悄回默认）
         FilterPreferences.KEY_AUTO_NEXT_ON_COMPLETE,

@@ -249,6 +249,8 @@ object EntryFailureReporter {
             entry.contains("评论") -> "comment_longpress"
             entry.contains("分享") -> "share_panel"
             entry.contains("长按") -> "feed_longpress"
+            entry.contains("短剧") -> "playlet_ad_skip"
+            entry.contains("小游戏") -> "minigame_ad_skip"
             else -> "unknown"
         }
         val serverStage = when (stage) {
