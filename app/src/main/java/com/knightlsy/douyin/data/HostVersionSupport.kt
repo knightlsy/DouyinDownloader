@@ -14,11 +14,14 @@ data class HostVersionSupport(
     val known: Boolean,
     val supported: Boolean,
 ) {
-    /** 如「抖音 41.7.0 · 受支持」/「抖音 41.8.0 · 不支持」/「抖音版本未知」。 */
+    /** 如「抖音 41.7.0 · 实测档」/「抖音 41.8.0 · 兼容档（未实测）」。 */
     val displayLine: String
         get() = when {
-            !known -> "抖音版本未知"
-            else -> "抖音 ${versionName ?: versionCode} · ${if (supported) "受支持" else "不支持"}"
+            !known -> "抖音版本未知 · 未知档"
+            else -> "抖音 ${versionName ?: versionCode} · " +
+                com.zz.douyin.DiagLogic.tierExplain(
+                    HostVersionProfile.tierFor(versionCode),
+                )
         }
 
     companion object {

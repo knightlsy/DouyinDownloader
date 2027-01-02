@@ -42,6 +42,10 @@ final class AdSkipHooks {
     private static volatile String playletFailure;
     private static volatile boolean minigameInstalled;
     private static volatile String minigameFailure;
+    private static volatile com.zz.douyin.DiagLogic.Anchor playletAnchor =
+            com.zz.douyin.DiagLogic.Anchor.NOT_PROBED;
+    private static volatile com.zz.douyin.DiagLogic.Anchor minigameAnchor =
+            com.zz.douyin.DiagLogic.Anchor.NOT_PROBED;
     /** 回调伪造失败过的方法：本进程拉黑，后续放行原流程。 */
     private static final Set<String> BLACKLIST =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -66,6 +70,14 @@ final class AdSkipHooks {
         return minigameFailure;
     }
 
+    static com.zz.douyin.DiagLogic.Anchor playletAnchor() {
+        return playletAnchor;
+    }
+
+    static com.zz.douyin.DiagLogic.Anchor minigameAnchor() {
+        return minigameAnchor;
+    }
+
     static void installPlaylet(DouyinModule module, ClassLoader loader,
                                SharedPreferences prefs) {
         if (!FilterPreferences.readAdSkipPlaylet(prefs)) {
@@ -85,10 +97,16 @@ final class AdSkipHooks {
                 // 名字轮换时走形态兜底
             }
             if (getter == null) {
+                int candidates = AdSkipLogic.countPlayletGetters(
+                        cache.getDeclaredMethods());
+                playletAnchor = com.zz.douyin.DiagLogic.classifyAnchor(candidates);
                 getter = AdSkipLogic.selectPlayletGetter(cache.getDeclaredMethods());
+            } else {
+                playletAnchor = com.zz.douyin.DiagLogic.Anchor.UNIQUE;
             }
             if (getter == null) {
-                playletFailure = "短剧广告锚点未探测到: " + PLAYLET_CACHE;
+                playletFailure = "短剧广告" + playletAnchor.label
+                        + "，未注入（fail-closed）: " + PLAYLET_CACHE;
                 HookFailure.record(HookFailure.METHOD_ABSENT,
                         "短剧广告跳过.AdInsertCacheCenter.LJ");
                 return;
@@ -107,6 +125,7 @@ final class AdSkipHooks {
             playletInstalled = true;
             HookLog.i(DouyinModule.TAG, "短剧广告跳过已装载 锚点=" + target.getName());
         } catch (Throwable error) {
+            playletAnchor = com.zz.douyin.DiagLogic.Anchor.NOT_FOUND;
             playletFailure = "短剧广告跳过装载失败: " + error;
             HookFailure.record(HookFailure.TARGET_ABSENT,
                     "短剧广告跳过.AdInsertCacheCenter", error);
@@ -123,28 +142,41 @@ final class AdSkipHooks {
         List<String> failures = new ArrayList<>();
         int hooked = 0;
         for (String implName : MINIGAME_IMPLS) {
+            // 每个实现类是一组多点 hook：任一方法挂载失败，逆序回滚
+            // 本组已装的，防半装；两个实现类是不同宿主变体，互为备选，
+            // 一组失败不连累另一组已装成功的。
+            HookTransaction tx = new HookTransaction("小游戏广告跳过");
+            int groupHooked = 0;
             try {
                 Class<?> impl = Class.forName(implName, false, loader);
                 List<Method> methods =
                         AdSkipLogic.selectAdMethods(impl.getDeclaredMethods());
                 if (methods.isEmpty()) {
-                    failures.add(implName + " 无形态匹配方法");
+                    failures.add(implName + " 无形态匹配方法（锚点未找到）");
                     HookFailure.record(HookFailure.EMPTY_RESULT,
                             "小游戏广告跳过." + implName);
                     continue;
                 }
                 for (Method method : methods) {
-                    hookMinigameMethod(module, method, prefs);
-                    hooked++;
+                    hookMinigameMethod(module, method, prefs, tx);
+                    groupHooked++;
                 }
+                hooked += groupHooked;
             } catch (Throwable error) {
-                failures.add(implName + ": " + error);
+                for (String line : tx.rollback()) {
+                    HookLog.w(DouyinModule.TAG, line);
+                }
+                failures.add(implName + ": " + error
+                        + "（本组 " + groupHooked + " 个已回滚）");
                 HookFailure.record(HookFailure.TARGET_ABSENT,
                         "小游戏广告跳过." + implName, error);
             }
         }
+        minigameAnchor = hooked > 0
+                ? com.zz.douyin.DiagLogic.Anchor.UNIQUE
+                : com.zz.douyin.DiagLogic.Anchor.NOT_FOUND;
         if (hooked == 0) {
-            minigameFailure = "小游戏广告锚点未探测到: " + failures;
+            minigameFailure = "小游戏广告锚点未找到，未注入: " + failures;
             return;
         }
         minigameInstalled = true;
@@ -153,9 +185,10 @@ final class AdSkipHooks {
     }
 
     private static void hookMinigameMethod(DouyinModule module, Method method,
-                                           SharedPreferences prefs) {
+                                           SharedPreferences prefs,
+                                           HookTransaction tx) {
         String key = method.getDeclaringClass().getName() + "." + method.getName();
-        module.hook(method)
+        io.github.libxposed.api.XposedInterface.HookHandle handle = module.hook(method)
                 .setId("douyin-ad-skip-minigame-" + method.getName())
                 .setExceptionMode(
                         DouyinModule.ExceptionMode.PROTECTIVE)
@@ -177,6 +210,7 @@ final class AdSkipHooks {
                         return chain.proceed();
                     }
                 });
+        tx.add(method.getName(), handle::unhook);
     }
 
     /** 回 loaded，延迟回 close（完成标记全置 true）。 */

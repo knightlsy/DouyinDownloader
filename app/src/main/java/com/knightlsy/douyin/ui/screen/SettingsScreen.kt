@@ -6,6 +6,9 @@ import com.knightlsy.douyin.ui.components.BgConfirmSheet
 import com.knightlsy.douyin.ui.components.BgBottomSheet
 
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
@@ -197,6 +200,7 @@ fun SettingsScreen(
     var downloadMoreOpen by remember { mutableStateOf(false) }
     var auroraOpen by remember { mutableStateOf(false) }
     var playbackOpen by remember { mutableStateOf(false) }
+    var diagOpen by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
 
     fun refreshCacheSize() {
@@ -1223,45 +1227,52 @@ fun SettingsScreen(
                         val healthLines = remember(bridgeConnected, resumeTick) {
                             com.zz.douyin.HookHealth.summaryLines(context)
                         }
-                        Column(
-                            Modifier
-                                .padding(vertical = 12.dp)
-                                .animateContentSize()
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RowTitle("入口状态")
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (healthLines.isNotEmpty() &&
-                                                healthLines.none { it.startsWith("✗") }
-                                            ) {
-                                                StatusGreen
-                                            } else {
-                                                MaterialTheme.colorScheme.outlineVariant
-                                            }
-                                        )
-                                )
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            if (healthLines.isEmpty()) {
-                                RowSub("打开一次抖音后显示")
-                            } else {
-                                healthLines.forEach { rawLine ->
-                                    val line = humanHealthLine(rawLine)
-                                    Text(
-                                        line,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 17.sp,
-                                        color = if (line.startsWith("✗")) {
-                                            MaterialTheme.colorScheme.error
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
+                        Column(Modifier.animateContentSize()) {
+                            ExpandHeaderRow(
+                                title = "适配诊断",
+                                description = when {
+                                    healthLines.isEmpty() -> "打开一次抖音后显示"
+                                    healthLines.any { it.startsWith("✗") } ->
+                                        "有功能未装载，点开看锚点状态"
+                                    else -> "全部功能已装载"
+                                },
+                                expanded = diagOpen,
+                                onToggle = { diagOpen = !diagOpen },
+                            )
+                            ExpandGroup(visible = diagOpen) {
+                                Column(Modifier.padding(bottom = 12.dp)) {
+                                    if (healthLines.isEmpty()) {
+                                        RowSub("暂无诊断数据：打开一次抖音后，这里显示版本档、每功能锚点与装载回执")
+                                    } else {
+                                        healthLines.forEach { rawLine ->
+                                            val line = humanHealthLine(rawLine)
+                                            Text(
+                                                line,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 17.sp,
+                                                color = if (line.startsWith("✗")) {
+                                                    MaterialTheme.colorScheme.error
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    NavRow(
+                                        title = "复制脱敏诊断",
+                                        value = "脱敏",
+                                        description = "版本档与装载回执，不含账号与链接",
+                                        onClick = {
+                                            val text = com.zz.douyin.HookHealth
+                                                .diagnosticExport(context)
+                                            val cm = context.getSystemService(
+                                                Context.CLIPBOARD_SERVICE,
+                                            ) as ClipboardManager
+                                            cm.setPrimaryClip(
+                                                ClipData.newPlainText("diag", text),
+                                            )
+                                            AppToast.show("脱敏诊断已复制")
                                         },
                                     )
                                 }
@@ -1349,8 +1360,8 @@ fun SettingsScreen(
             BgConfirmSheet(
                 title = "当前支持的抖音版本",
                 message = "当前抖音 ${hostVersionSupport.versionName ?: hostVersionSupport.versionCode} " +
-                    "不在支持档案内，入口注入走兜底方式，可能不稳定。\n" +
-                    "当前支持：${HostVersionSupport.supportedVersionNames}",
+                    "是兼容档（未实测），入口注入走兜底方式，可能不稳定。\n" +
+                    "实测档版本：${HostVersionSupport.supportedVersionNames}",
                 confirmText = "知道了",
                 cancelText = "关闭",
                 onConfirm = { showSupportedVersions = false },
@@ -1980,12 +1991,14 @@ private fun ThemeSegmented(
  */
 private fun humanHealthLine(line: String): String {
     if (!line.startsWith("✗")) return line
-    val name = line.removePrefix("✗").trim()
-        .substringBefore("：").substringBefore(":").trim()
+    val body = line.removePrefix("✗").trim()
+    val name = body.substringBefore("·").substringBefore("：").trim()
+    val anchor = listOf("锚点唯一", "锚点未找到", "锚点不唯一", "锚点未探测")
+        .firstOrNull { body.contains(it) }
     return if (name.isEmpty()) {
-        "✗ 入口未生效 · 详情见日志"
+        "✗ 功能未装载 · 详情见日志"
     } else {
-        "✗ $name 未生效 · 详情见日志"
+        "✗ $name 未装载" + (anchor?.let { " · $it" } ?: "") + " · 详情见日志"
     }
 }
 

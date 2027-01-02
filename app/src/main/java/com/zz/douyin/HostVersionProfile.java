@@ -225,6 +225,16 @@ public final class HostVersionProfile {
         return isSupported(activeHostCode);
     }
 
+    /** 当前宿主版本档：档案命中=实测档，已知未命中=兼容档，读不到=未知档。 */
+    public static DiagLogic.Tier activeTier() {
+        return DiagLogic.tierFor(activeHostCode, activeSupported());
+    }
+
+    /** 任意 versionCode 的版本档（App 侧展示用，与注入档案同源）。 */
+    public static DiagLogic.Tier tierFor(long code) {
+        return DiagLogic.tierFor(code, isSupported(code));
+    }
+
     /** 读抖音版本（App 与 hook 进程通用）；读不到 versionCode=-1、versionName=null，不抛。 */
     private static volatile String lastReadError = "";
 
@@ -283,13 +293,17 @@ public final class HostVersionProfile {
             return isSupported(versionCode);
         }
 
-        /** 如「抖音 41.7.0 · 受支持」/「抖音 41.8.0 · 不支持」/「抖音版本未知」。 */
+        /** 如「抖音 41.7.0 · 实测档」/「抖音 41.8.0 · 兼容档（未实测）」。 */
         public String displayLine() {
             if (!known()) {
-                return "抖音版本未知";
+                return "抖音版本未知 · 未知档";
             }
             String name = versionName != null ? versionName : String.valueOf(versionCode);
-            return "抖音 " + name + " · " + (supported() ? "受支持" : "不支持");
+            return "抖音 " + name + " · " + DiagLogic.tierExplain(tierFor(versionCode));
+        }
+
+        public DiagLogic.Tier tier() {
+            return tierFor(versionCode);
         }
     }
 }

@@ -102,7 +102,9 @@ public final class DouyinModule extends XposedModule {
         com.zz.douyin.HostVersionProfile profile =
                 com.zz.douyin.HostVersionProfile.init(currentContext());
         if (com.zz.douyin.HostVersionProfile.activeSupported()) {
-            HookLog.i(TAG, "抖音版本受支持: " + profile.versionName
+            HookLog.i(TAG, "抖音版本" + com.zz.douyin.DiagLogic.tierExplain(
+                    com.zz.douyin.HostVersionProfile.activeTier()) + ": "
+                    + profile.versionName
                     + " (" + profile.versionCode + ")，已加载对应注入档案");
         } else if (com.zz.douyin.HostVersionProfile.activeHostCode() <= 0) {
             // 首读拿不到 Context 是预期内（Application 未创建），首个
@@ -111,12 +113,14 @@ public final class DouyinModule extends XposedModule {
                     + com.zz.douyin.HostVersionProfile.lastReadError()
                     + "，暂走最近一版档案+签名兜底");
         } else {
-            HookLog.wMust(TAG, "抖音版本未在支持档案内: "
+            HookLog.wMust(TAG, "抖音版本"
+                    + com.zz.douyin.DiagLogic.tierExplain(
+                            com.zz.douyin.HostVersionProfile.activeTier()) + ": "
                     + com.zz.douyin.HostVersionProfile.activeHostName()
                     + " (versionCode="
                     + com.zz.douyin.HostVersionProfile.activeHostCode()
                     + ")，原因=" + com.zz.douyin.HostVersionProfile.lastReadError()
-                    + "，注入走最近一版档案+签名兜底，当前支持 "
+                    + "，注入走最近一版档案+签名兜底，实测档版本 "
                     + com.zz.douyin.HostVersionProfile.supportedVersionNames());
         }
 
@@ -217,9 +221,15 @@ public final class DouyinModule extends XposedModule {
         // 评论/分享入口装在 comment media download 内部，单独记健康状态，
         // 否则它们内部 catch 后 return，外层永远报成功（审查条目 9）。
         com.zz.douyin.HookHealth.record("评论长按入口",
-                CommentItemEntry.isInstalled(), CommentItemEntry.installFailure());
+                CommentItemEntry.isInstalled(), CommentItemEntry.installFailure(),
+                CommentItemEntry.isInstalled()
+                        ? com.zz.douyin.DiagLogic.Anchor.UNIQUE
+                        : com.zz.douyin.DiagLogic.Anchor.NOT_FOUND);
         com.zz.douyin.HookHealth.record("分享面板下载入口",
-                ShareFunctionEntry.isInstalled(), ShareFunctionEntry.installFailure());
+                ShareFunctionEntry.isInstalled(), ShareFunctionEntry.installFailure(),
+                ShareFunctionEntry.isInstalled()
+                        ? com.zz.douyin.DiagLogic.Anchor.UNIQUE
+                        : com.zz.douyin.DiagLogic.Anchor.NOT_FOUND);
         log(Log.INFO, TAG, "hook installation finished for " + param.getPackageName());
         // 安装成功汇总走 I 级（详细日志才转发）：失败子系统已逐条 wMust，
         // 健康汇总也另有一条，成功路径默认不刷屏。
@@ -273,23 +283,57 @@ public final class DouyinModule extends XposedModule {
 
     private final java.util.List<String> installedSubsystems = new java.util.ArrayList<>();
 
+    /** 当前子系统的 hook 事务（本类自有 hook 登记回滚动作）。 */
+    private HookTransaction currentTx;
+
+    /** 子系统锚点分级：有探测结果的如实报，其余未探测不编造。 */
+    private static com.zz.douyin.DiagLogic.Anchor anchorFor(String name, boolean ok) {
+        switch (name) {
+            case "playlet ad skip":
+                return AdSkipHooks.playletAnchor();
+            case "minigame ad skip":
+                return AdSkipHooks.minigameAnchor();
+            case "feed long press panel":
+            case "comment media download":
+            case "video quality guard":
+                return ok ? com.zz.douyin.DiagLogic.Anchor.UNIQUE
+                        : com.zz.douyin.DiagLogic.Anchor.NOT_FOUND;
+            default:
+                return com.zz.douyin.DiagLogic.Anchor.NOT_PROBED;
+        }
+    }
+
     private void installSubsystem(String display, String name, HookInstaller installer) {
+        HookTransaction tx = new HookTransaction(display);
+        currentTx = tx;
         try {
             installer.install();
             // 内部 catch 后 return 的子系统在这里复核真实状态，不再假报成功
             String failure = subsystemFailure(name);
             if (failure != null) {
+                // 多点 hook 任一子项失败：逆序回滚本类已登记的子项，防半装
+                for (String line : tx.rollback()) {
+                    HookLog.wMust(TAG, line);
+                }
                 log(Log.WARN, TAG, "hook subsystem degraded: " + name + " - " + failure);
-                HookLog.wMust(TAG, "子系统装载失败: " + display + " ← " + failure);
-                com.zz.douyin.HookHealth.record(display, false, failure);
+                HookLog.wMust(TAG, "装载回执: " + display + " 未装载（"
+                        + anchorFor(name, false).label + "）← " + failure);
+                com.zz.douyin.HookHealth.record(display, false, failure,
+                        anchorFor(name, false));
                 return;
             }
             log(Log.INFO, TAG, "hook subsystem installed: " + name);
             installedSubsystems.add(display);
-            com.zz.douyin.HookHealth.record(display, true, null);
+            com.zz.douyin.HookHealth.record(display, true, null, anchorFor(name, true));
+            HookLog.i(TAG, "装载回执: " + display + " 已装载（"
+                    + anchorFor(name, true).label + "）");
         } catch (Throwable error) {
+            for (String line : tx.rollback()) {
+                HookLog.wMust(TAG, line);
+            }
             com.zz.douyin.HookHealth.record(display, false, String.valueOf(error),
-                    "install", "", name, "", error.getClass().getName());
+                    "install", "", name, "", error.getClass().getName(),
+                    anchorFor(name, false));
             log(Log.ERROR, TAG, "hook subsystem failed: " + name, error);
             /* 失败原因必须进统一日志，不能只进 logcat。
              *
@@ -298,7 +342,19 @@ public final class DouyinModule extends XposedModule {
              * 连「哪个子系统失败、失败在哪一行」都拿不到。
              */
             // wMust 保底送达（一次性关键行）；异常详情拼进消息，logcat 里有完整栈。
-            HookLog.wMust(TAG, "子系统装载失败: " + name + " ← " + error);
+            HookLog.wMust(TAG, "装载回执: " + display + " 未装载（"
+                    + anchorFor(name, false).label + "，已回滚半装子项）← " + error);
+        } finally {
+            currentTx = null;
+        }
+    }
+
+    /** 登记本类 hook 的回滚动作到当前事务（多点失败逆序卸载）。 */
+    private void track(String label,
+                       io.github.libxposed.api.XposedInterface.HookHandle handle) {
+        HookTransaction tx = currentTx;
+        if (tx != null && handle != null) {
+            tx.add(label, handle::unhook);
         }
     }
 
@@ -379,7 +435,7 @@ public final class DouyinModule extends XposedModule {
         Method dispatchTouchEvent = Activity.class.getDeclaredMethod(
                 "dispatchTouchEvent", MotionEvent.class
         );
-        hook(dispatchTouchEvent)
+        track("douyin-immersive-activity-touch", hook(dispatchTouchEvent)
                 .setId("douyin-immersive-activity-touch")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -393,12 +449,12 @@ public final class DouyinModule extends XposedModule {
                     Object result = chain.proceed();
                     isolate("activity touch after", () -> ImmersiveUi.onActivityTouch(activity, event));
                     return result;
-                });
+                }));
     }
 
     private void hookActivityLifecycle() throws NoSuchMethodException {
         Method onResume = Activity.class.getDeclaredMethod("onResume");
-        hook(onResume)
+        track("douyin-immersive-activity-resume", hook(onResume)
                 .setId("douyin-immersive-activity-resume")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -434,8 +490,8 @@ public final class DouyinModule extends XposedModule {
                                         + com.zz.douyin.HostVersionProfile.activeHostName()
                                         + " (versionCode="
                                         + com.zz.douyin.HostVersionProfile.activeHostCode()
-                                        + ") 受支持="
-                                        + com.zz.douyin.HostVersionProfile.activeSupported()
+                                        + ") " + com.zz.douyin.DiagLogic.tierExplain(
+                                                com.zz.douyin.HostVersionProfile.activeTier())
                                         + " 档案=" + p.versionName
                                         + " 原因=" + com.zz.douyin.HostVersionProfile.lastReadError();
                                 // 受支持是预期内状态，I 级即可；不支持（含仍读不到
@@ -457,10 +513,10 @@ public final class DouyinModule extends XposedModule {
                      */
                     isolate("spark resumed", () -> SparkRunner.onActivityResumed(activity));
                     return result;
-                });
+                }));
 
         Method onPause = Activity.class.getDeclaredMethod("onPause");
-        hook(onPause)
+        track("douyin-immersive-activity-pause", hook(onPause)
                 .setId("douyin-immersive-activity-pause")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -469,14 +525,14 @@ public final class DouyinModule extends XposedModule {
                         isolate("activity paused", () -> ImmersiveUi.onActivityPaused(activity));
                     }
                     return chain.proceed();
-                });
+                }));
     }
 
     private void hookInstrumentationLifecycle() throws NoSuchMethodException {
         Method callResume = Instrumentation.class.getDeclaredMethod(
                 "callActivityOnResume", Activity.class
         );
-        hook(callResume)
+        track("douyin-immersive-instrumentation-resume", hook(callResume)
                 .setId("douyin-immersive-instrumentation-resume")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -487,12 +543,12 @@ public final class DouyinModule extends XposedModule {
                                 () -> ImmersiveUi.onActivityResumed(activity));
                     }
                     return result;
-                });
+                }));
 
         Method callPause = Instrumentation.class.getDeclaredMethod(
                 "callActivityOnPause", Activity.class
         );
-        hook(callPause)
+        track("douyin-immersive-instrumentation-pause", hook(callPause)
                 .setId("douyin-immersive-instrumentation-pause")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -502,7 +558,7 @@ public final class DouyinModule extends XposedModule {
                                 () -> ImmersiveUi.onActivityPaused(activity));
                     }
                     return chain.proceed();
-                });
+                }));
     }
 
     private void hookDouyinActivityLifecycle(ClassLoader loader) throws ReflectiveOperationException {
@@ -513,7 +569,7 @@ public final class DouyinModule extends XposedModule {
         Method onCreate = splashActivity.getDeclaredMethod(
                 "onCreate", android.os.Bundle.class
         );
-        hook(onCreate)
+        track("douyin-immersive-splash-create", hook(onCreate)
                 .setId("douyin-immersive-splash-create")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -523,10 +579,10 @@ public final class DouyinModule extends XposedModule {
                         isolate("splash created", () -> ImmersiveUi.onActivityResumed(activity));
                     }
                     return result;
-                });
+                }));
 
         Method onResume = splashActivity.getDeclaredMethod("onResume");
-        hook(onResume)
+        track("douyin-immersive-splash-resume", hook(onResume)
                 .setId("douyin-immersive-splash-resume")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -536,10 +592,10 @@ public final class DouyinModule extends XposedModule {
                         isolate("splash resumed", () -> ImmersiveUi.onActivityResumed(activity));
                     }
                     return result;
-                });
+                }));
 
         Method onStop = splashActivity.getDeclaredMethod("onStop");
-        hook(onStop)
+        track("douyin-immersive-splash-stop", hook(onStop)
                 .setId("douyin-immersive-splash-stop")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
@@ -548,6 +604,6 @@ public final class DouyinModule extends XposedModule {
                         isolate("splash stopped", () -> ImmersiveUi.onActivityPaused(activity));
                     }
                     return chain.proceed();
-                });
+                }));
     }
 }

@@ -39,8 +39,9 @@ public final class HookHealth {
     private static final int MAX_REASON_CHARS = 200;
 
     /**
-     * name(展示名) -> [ok, reason, stage, category, expected, actual, exception]。
-     * 后五项是入口失效上报的结构化字段（可为空串），LinkedHashMap 保持装载顺序。
+     * name(展示名) -> [ok, reason, stage, category, expected, actual, exception, anchor]。
+     * 中五项是入口失效上报的结构化字段（可为空串），anchor 是锚点分级
+     * （DiagLogic.Anchor 名），LinkedHashMap 保持装载顺序。
      */
     private static final Map<String, String[]> ENTRIES = new LinkedHashMap<>();
 
@@ -52,7 +53,14 @@ public final class HookHealth {
 
     /** 记一个子系统的装载结果。同名覆盖（重装时以最新为准）。 */
     public static synchronized void record(String displayName, boolean ok, String reason) {
-        record(displayName, ok, reason, "install", "", "", "", "");
+        record(displayName, ok, reason, DiagLogic.Anchor.NOT_PROBED);
+    }
+
+    /** 带锚点分级的装载回执：唯一/未找到/不唯一/未探测。 */
+    public static synchronized void record(String displayName, boolean ok, String reason,
+                                           DiagLogic.Anchor anchor) {
+        record(displayName, ok, reason, "install", "", "", "", "",
+                anchor == null ? DiagLogic.Anchor.NOT_PROBED : anchor);
     }
 
     /**
@@ -63,16 +71,27 @@ public final class HookHealth {
             String displayName, boolean ok, String reason,
             String stage, String category,
             String expectedMethod, String actualMethod, String exceptionType) {
+        record(displayName, ok, reason, stage, category, expectedMethod,
+                actualMethod, exceptionType, DiagLogic.Anchor.NOT_PROBED);
+    }
+
+    public static synchronized void record(
+            String displayName, boolean ok, String reason,
+            String stage, String category,
+            String expectedMethod, String actualMethod, String exceptionType,
+            DiagLogic.Anchor anchor) {
         ENTRIES.put(displayName, new String[]{
                 ok ? "1" : "0", reason == null ? "" : clip(reason),
                 stage == null ? "" : clip(stage),
                 category == null ? "" : clip(category),
                 expectedMethod == null ? "" : clip(expectedMethod),
                 actualMethod == null ? "" : clip(actualMethod),
-                exceptionType == null ? "" : clip(exceptionType)});
+                exceptionType == null ? "" : clip(exceptionType),
+                (anchor == null ? DiagLogic.Anchor.NOT_PROBED : anchor).name()});
         if (!ok) {
             // W 级默认转发到 App 日志页：入口失效必须用户可见，不能等他开详细日志
-            HookLog.w(TAG, "入口失效: " + displayName
+            HookLog.w(TAG, "装载回执: " + displayName + " 未装载"
+                    + "（" + DiagLogic.anchorOf(ENTRIES.get(displayName)[7]).label + "）"
                     + (reason == null || reason.isEmpty() ? "" : " ← " + clip(reason)));
         }
     }
@@ -96,6 +115,7 @@ public final class HookHealth {
                 String hostName = HostVersionProfile.activeHostName();
                 root.put("hostName", hostName == null ? "" : hostName);
                 root.put("hostCode", HostVersionProfile.activeHostCode());
+                root.put("tier", HostVersionProfile.activeTier().name());
                 JSONArray array = new JSONArray();
                 for (Map.Entry<String, String[]> e : ENTRIES.entrySet()) {
                     boolean ok = "1".equals(e.getValue()[0]);
@@ -114,6 +134,8 @@ public final class HookHealth {
                         item.put("actualMethod", v[5]);
                         item.put("exceptionType", v[6]);
                     }
+                    item.put("anchor", v.length > 7 ? v[7]
+                            : DiagLogic.Anchor.NOT_PROBED.name());
                     array.put(item);
                 }
                 root.put("entries", array);
@@ -126,9 +148,11 @@ public final class HookHealth {
             signature = sig.append('|').append(hostVersion)
                     .append('|').append(moduleVersion).toString();
         }
-        String summary = "子系统健康: " + (total - failed) + "/" + total + " 正常"
-                + (failed > 0 ? "，" + failed + " 个失效（见设置页入口状态）" : "")
-                + " 宿主=" + hostVersion + " 模块=" + moduleVersion;
+        String summary = "适配诊断: " + (total - failed) + "/" + total + " 个功能已装载"
+                + (failed > 0 ? "，" + failed + " 个未装载（见设置页适配诊断）" : "")
+                + " 抖音=" + hostVersion
+                + " " + DiagLogic.tierExplain(HostVersionProfile.activeTier())
+                + " 模块=" + moduleVersion;
         /* 汇总只打一遍：publish 在装载结束和首个 Activity 后各调一次，
          * 前一次多半拿不到 Context、宿主版本是 "?"，后一次才是带宿主
          * 版本的那条。宿主版本未知时先不打（失效条目 record 时已逐条
@@ -206,6 +230,8 @@ public final class HookHealth {
                     ? new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(at))
                     : "未知时间";
             lines.add("抖音 " + root.optString("host", "?")
+                    + " · " + DiagLogic.tierExplain(
+                            DiagLogic.tierOf(root.optString("tier", "")))
                     + " · 模块 " + root.optString("module", "?")
                     + " · " + when + " 检测");
             JSONArray array = root.optJSONArray("entries");
@@ -215,7 +241,11 @@ public final class HookHealth {
                     if (item == null) continue;
                     boolean ok = item.optBoolean("ok", false);
                     String reason = item.optString("reason", "");
+                    String anchorLabel = DiagLogic.anchorOf(
+                            item.optString("anchor", "")).label;
                     lines.add((ok ? "✓ " : "✗ ") + item.optString("name", "?")
+                            + " · " + anchorLabel
+                            + (ok ? " · 已装载" : " · 未装载")
                             + (ok || reason.isEmpty() ? "" : "：" + reason));
                 }
             }
@@ -223,6 +253,62 @@ public final class HookHealth {
             Log.w(TAG, "健康状态读取失败", error);
         }
         return lines;
+    }
+
+    /**
+     * 脱敏诊断导出文本：版本、档位、每功能锚点与装载回执。
+     * 不含账号/昵称/会话/链接，原因串再过一遍 DiagLogic.redact。
+     * 从未收到健康数据时也返回可读文本（说明暂无数据）。
+     */
+    public static String diagnosticExport(Context context) {
+        String host = "";
+        String module = "";
+        String when = "";
+        DiagLogic.Tier tier = DiagLogic.Tier.UNKNOWN;
+        List<String> entryLines = new ArrayList<>();
+        if (context != null) {
+            try {
+                String json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .getString(KEY_JSON, null);
+                if (json != null) {
+                    JSONObject root = new JSONObject(json);
+                    host = root.optString("host", "");
+                    module = root.optString("module", "");
+                    tier = DiagLogic.tierOf(root.optString("tier", ""));
+                    long at = root.optLong("at", 0L);
+                    when = at > 0L ? new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+                            .format(new Date(at)) : "";
+                    JSONArray array = root.optJSONArray("entries");
+                    if (array != null) {
+                        for (int i = 0; i < array.length(); i++) {
+                            JSONObject item = array.optJSONObject(i);
+                            if (item == null) continue;
+                            boolean ok = item.optBoolean("ok", false);
+                            String reason = item.optString("reason", "");
+                            entryLines.add((ok ? "✓ " : "✗ ")
+                                    + item.optString("name", "?")
+                                    + " · " + DiagLogic.anchorOf(
+                                            item.optString("anchor", "")).label
+                                    + (ok ? " · 已装载" : " · 未装载")
+                                    + (ok || reason.isEmpty() ? "" : "：" + reason));
+                        }
+                    }
+                }
+            } catch (Throwable error) {
+                Log.w(TAG, "诊断导出读取失败", error);
+            }
+        }
+        // 健康数据还没回来时，用 App 侧现读的抖音版本兜底档位
+        if (host.isEmpty() && context != null) {
+            HostVersionProfile.HostVersionInfo info =
+                    HostVersionProfile.readHostVersion(context);
+            if (info.known()) {
+                host = (info.versionName == null ? "" : info.versionName)
+                        + " (" + info.versionCode + ")";
+                tier = info.tier();
+            }
+        }
+        return DiagLogic.buildExport(host, module, tier, when, entryLines);
     }
 
     private static String clip(String value) {

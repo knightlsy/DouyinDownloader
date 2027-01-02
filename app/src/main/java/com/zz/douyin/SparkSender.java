@@ -67,21 +67,30 @@ public final class SparkSender {
     /**
      * 发送结果。
      */
+    /** 发送终态：明确失败可重试；已派出但无回调为 UNKNOWN，绝不自动重发。 */
+    public enum Outcome {SENT, FAILED, UNKNOWN}
+
     public static final class Result {
         public final boolean ok;
         public final String error;
+        public final Outcome outcome;
 
-        private Result(boolean ok, String error) {
+        private Result(boolean ok, String error, Outcome outcome) {
             this.ok = ok;
             this.error = error;
+            this.outcome = outcome;
         }
 
         public static Result success() {
-            return new Result(true, "");
+            return new Result(true, "", Outcome.SENT);
         }
 
         public static Result failure(String reason) {
-            return new Result(false, reason);
+            return new Result(false, reason, Outcome.FAILED);
+        }
+
+        public static Result unknown(String reason) {
+            return new Result(false, reason, Outcome.UNKNOWN);
         }
     }
 
@@ -113,6 +122,7 @@ public final class SparkSender {
         }
         HookLog.i(TAG, "发送开始 会话=" + conversationId + " 超时=" + timeoutSec + "秒");
 
+        boolean dispatched = false;
         try {
             // ── 1. TextContent ──
             Class<?> contentClass = SparkReflect.findClass(CLS_TEXT_CONTENT, loader);
@@ -241,12 +251,15 @@ public final class SparkSender {
                     callback);
 
             HookLog.i(TAG, "已调 sendMessage，等待回调");
+            dispatched = true;
             sendMethod.invoke(utils, message, new HashMap<String, String>(), proxy);
 
             boolean finished = callback.latch.await(
                     Math.max(3L, Math.min(timeoutSec, 120L)), TimeUnit.SECONDS);
             if (!finished) {
-                return fail("发送超时（" + timeoutSec + " 秒无回调）");
+                // 已派出但无回调：消息可能已发出，记 UNKNOWN 不自动重发
+                HookLog.w(TAG, "发送无回调（UNKNOWN，不自动重发）: 超时 " + timeoutSec + " 秒");
+                return Result.unknown("发送超时（" + timeoutSec + " 秒无回调，结果未知）");
             }
             if (callback.error != null) {
                 return fail(callback.error);
@@ -255,8 +268,16 @@ public final class SparkSender {
             return Result.success();
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
+            if (dispatched) {
+                HookLog.w(TAG, "发送等待被中断（UNKNOWN，不自动重发）");
+                return Result.unknown("发送被中断（结果未知）");
+            }
             return fail("发送被中断");
         } catch (Throwable t) {
+            if (dispatched) {
+                HookLog.w(TAG, "发送派出后异常（UNKNOWN，不自动重发）: " + t);
+                return Result.unknown("发送派出后异常（结果未知）: " + t);
+            }
             return fail("发送异常: " + t);
         }
     }

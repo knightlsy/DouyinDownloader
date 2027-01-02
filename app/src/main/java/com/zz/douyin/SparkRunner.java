@@ -99,6 +99,13 @@ public final class SparkRunner {
     private static final String LEDGER_FILE = "douxianren-spark-ledger.properties";
 
     /**
+     * 逐会话发送账本（与请求账本同一文件、send. 前缀）：发送前 SENDING
+     * 同步落盘，回调 SENT/FAILED，无回调/崩溃恢复 UNKNOWN 不自动重发，
+     * 手动触发可放行 UNKNOWN 一次。见 {@link SparkSendLedger}。
+     */
+    private static SparkSendLedger sendLedger = new SparkSendLedger();
+
+    /**
      * 队列 + 账本 + RUNNING 状态转移共用一把锁。
      *
      * 三者必须原子地一起变：入队与「标记已处理」要同一次落盘，
@@ -276,11 +283,20 @@ public final class SparkRunner {
                         restored++;
                     }
                 }
+                sendLedger = SparkSendLedger.readFrom(props, "send.");
+                int recoveredUnknown = sendLedger.recoverSendingToUnknown(
+                        System.currentTimeMillis());
+                if (recoveredUnknown > 0) {
+                    HookLog.w(TAG, "续火花发送账本恢复：" + recoveredUnknown
+                            + " 条上次发送无回调，已记 UNKNOWN 不自动重发"
+                            + "（手动触发可放行一次）");
+                }
                 HookLog.i(TAG, "续火花账本已恢复：forceAt=" + handledForceRunAt
                         + " autoDay=" + lastAutoRunDay
                         + " 恢复排队请求=" + restored
+                        + " 发送账本=" + sendLedger.size() + " 条"
                         + (droppedStale > 0 ? " 丢弃过期排队请求=" + droppedStale : ""));
-                if (droppedStale > 0) {
+                if (droppedStale > 0 || recoveredUnknown > 0) {
                     persistLedger();
                 }
             } catch (Throwable t) {
@@ -308,10 +324,11 @@ public final class SparkRunner {
      * 必须在请求被接受/排队/出队的当下调用 —— 晚一秒进程被杀，
      * 重启就会重发（账本没记）或丢请求（队列没记）。
      */
-    private static void persistLedger() {
+    /** @return 是否落盘成功；发送前 SENDING 落盘失败必须放弃发送。 */
+    private static boolean persistLedger() {
         Context ctx = appContext;
         if (ctx == null) {
-            return;
+            return false;
         }
         synchronized (QUEUE_LOCK) {
             try {
@@ -338,22 +355,29 @@ public final class SparkRunner {
                         props.setProperty(prefix + "selected", sb.toString());
                     }
                 }
+                sendLedger.writeTo(props, "send.");
                 File dir = ctx.getFilesDir();
                 File tmp = new File(dir, LEDGER_FILE + ".tmp");
                 try (FileOutputStream out = new FileOutputStream(tmp)) {
                     props.store(out, "spark ledger");
+                    out.flush();
+                    out.getFD().sync();
                 }
                 File target = new File(dir, LEDGER_FILE);
                 if (!tmp.renameTo(target)) {
                     // 改名失败就直接覆盖写，账本丢了比写一半更糟
                     try (FileOutputStream out = new FileOutputStream(target)) {
                         props.store(out, "spark ledger");
+                        out.flush();
+                        out.getFD().sync();
                     }
                     //noinspection ResultOfMethodCallIgnored
                     tmp.delete();
                 }
+                return true;
             } catch (Throwable t) {
                 HookLog.w(TAG, "续火花账本落盘失败（重启后可能重复执行）: " + t);
+                return false;
             }
         }
     }
@@ -864,6 +888,49 @@ public final class SparkRunner {
         }
     }
 
+    /**
+     * 带发送账本发一条：SENDING 同步落盘后才真正发送，终态再落盘。
+     *
+     * @return null 表示账本拦截（同日已发/UNKNOWN 未放行/SENDING 中），
+     *         调用方记跳过不计失败；落盘失败返回 FAILED 且不发送
+     */
+    private static SparkSender.Result sendWithLedger(
+            ClassLoader loader, Session session, String text,
+            int timeoutSec, boolean manual, String day) {
+        SparkSendLedger.Decision decision;
+        synchronized (QUEUE_LOCK) {
+            decision = sendLedger.beginSending(
+                    day, session.id, manual, System.currentTimeMillis());
+            if (decision == SparkSendLedger.Decision.ALLOW && !persistLedger()) {
+                sendLedger.mark(day, session.id, SparkSendLedger.State.FAILED,
+                        System.currentTimeMillis());
+                HookLog.w(TAG, "发送账本 SENDING 落盘失败，放弃发送防重复 → " + session.name);
+                return SparkSender.Result.failure("发送账本落盘失败，已放弃发送");
+            }
+        }
+        if (decision != SparkSendLedger.Decision.ALLOW) {
+            HookLog.i(TAG, "发送账本拦截 → " + session.name + "：" + decision
+                    + (decision == SparkSendLedger.Decision.BLOCK_UNKNOWN
+                            ? "（结果未知不自动重发，手动触发可放行一次）"
+                            : decision == SparkSendLedger.Decision.BLOCK_SENT
+                                    ? "（今天已发过）" : "（正在发送）"));
+            return null;
+        }
+        SparkSender.Result result = SparkSender.sendText(
+                loader, session.id, text, timeoutSec);
+        SparkSendLedger.State state = result.outcome == SparkSender.Outcome.SENT
+                ? SparkSendLedger.State.SENT
+                : result.outcome == SparkSender.Outcome.UNKNOWN
+                        ? SparkSendLedger.State.UNKNOWN
+                        : SparkSendLedger.State.FAILED;
+        synchronized (QUEUE_LOCK) {
+            sendLedger.mark(day, session.id, state, System.currentTimeMillis());
+            persistLedger();
+        }
+        HookLog.i(TAG, "发送账本 → " + session.name + "：" + state);
+        return result;
+    }
+
     /** 真正的一轮执行。 */
     private static void execute(
             Context ctx,
@@ -1028,14 +1095,29 @@ public final class SparkRunner {
             HookLog.i(TAG, "发送 " + (i + 1) + "/" + candidates.size() + " → " + session.name
                     + "（会话 " + session.id + "，文案 " + text.length() + " 字）");
 
-            SparkSender.Result result = SparkSender.sendText(
-                    loader, session.id, text, config.sendTimeoutSec);
+            // 手动轮（手选/立即续一次）可放行 UNKNOWN 一次；自动轮绝不重发
+            boolean manual = handPicked || consumedForceAt > 0;
+            SparkSender.Result result = sendWithLedger(
+                    loader, session, text, config.sendTimeoutSec, manual, runStartDay);
+            if (result == null) {
+                JSONObject skipRow = new JSONObject();
+                try {
+                    skipRow.put("id", session.id);
+                    skipRow.put("n", session.name);
+                    skipRow.put("ok", false);
+                    skipRow.put("skip", "发送账本拦截（已发/结果未知）");
+                } catch (Throwable ignored) {
+                }
+                detail.put(skipRow);
+                continue;
+            }
 
             JSONObject row = new JSONObject();
             try {
                 row.put("id", session.id);
                 row.put("n", session.name);
                 row.put("ok", result.ok);
+                row.put("state", result.outcome.name());
                 if (!result.ok) {
                     row.put("e", result.error);
                 }
@@ -1049,7 +1131,13 @@ public final class SparkRunner {
                 HookLog.i(TAG, "发送成功 → " + session.name);
             } else {
                 failed++;
-                failedSessions.add(session);
+                // UNKNOWN 不进补发名单：可能已发出，重发就是重复发送
+                if (result.outcome == SparkSender.Outcome.FAILED) {
+                    failedSessions.add(session);
+                } else {
+                    HookLog.w(TAG, "结果未知不补发 → " + session.name
+                            + "（手动触发可放行一次）");
+                }
                 consecutiveFailures++;
                 HookLog.w(TAG, "发送失败 " + session.name + ": " + result.error);
                 if (consecutiveFailures >= config.maxFailures) {
@@ -1085,13 +1173,18 @@ public final class SparkRunner {
                         String own = config.sessionTemplates.get(session.id);
                         if (own != null && !own.trim().isEmpty()) tpl = own;
                     }
-                    SparkSender.Result r = SparkSender.sendText(
-                            loader, session.id, render(tpl, session), config.sendTimeoutSec);
+                    SparkSender.Result r = sendWithLedger(
+                            loader, session, render(tpl, session),
+                            config.sendTimeoutSec, false, runStartDay);
+                    if (r == null) {
+                        continue;
+                    }
                     JSONObject row = new JSONObject();
                     try {
                         row.put("id", session.id);
                         row.put("n", session.name);
                         row.put("ok", r.ok);
+                        row.put("state", r.outcome.name());
                         row.put("retry", round);
                         if (!r.ok) row.put("e", r.error);
                     } catch (Throwable ignored) {
@@ -1101,9 +1194,11 @@ public final class SparkRunner {
                         sent++;
                         failed--;
                         HookLog.i(TAG, "补发成功 → " + session.name);
-                    } else {
+                    } else if (r.outcome == SparkSender.Outcome.FAILED) {
                         still.add(session);
                         HookLog.w(TAG, "补发仍失败 " + session.name + ": " + r.error);
+                    } else {
+                        HookLog.w(TAG, "补发结果未知不继续重试 → " + session.name);
                     }
                     sleepRandom(config.rulesEnabled ? config.gapMinSec : 20,
                             config.rulesEnabled ? config.gapMaxSec : 60);

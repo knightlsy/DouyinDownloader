@@ -162,7 +162,13 @@ fun LogScreen(
         // dump 读盘 + 脱敏正则在 IO 线程做，不卡主线程
         scope.launch {
             val raw = withContext(Dispatchers.IO) {
-                if (redacted) LogStore.dumpRedacted() else LogStore.dump()
+                if (redacted) {
+                    // 脱敏导出附适配诊断头：版本档 + 每功能锚点/装载回执
+                    com.zz.douyin.HookHealth.diagnosticExport(context) +
+                        "\n\n" + LogStore.dumpRedacted()
+                } else {
+                    LogStore.dump()
+                }
             }
             if (raw.isBlank()) {
                 AppToast.show("暂无日志")

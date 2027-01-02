@@ -84,6 +84,21 @@ final class AdSkipLogic {
         return found;
     }
 
+    /** 短剧锚点形态候选个数：0 未找到、1 唯一、>1 不唯一（诊断分级用）。 */
+    static int countPlayletGetters(Method[] declared) {
+        int count = 0;
+        if (declared == null) {
+            return 0;
+        }
+        for (Method method : declared) {
+            if (method.getParameterTypes().length == 0
+                    && method.getReturnType().getName().endsWith(".Aweme")) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /**
      * close 延迟秒数：请求对象 int 字段里 5~120 的最大值（疑似广告时长），
      * 封顶 30 秒；没有可用值时 1 秒。按真实时长判定的游戏可能不发奖，
