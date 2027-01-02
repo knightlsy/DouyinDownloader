@@ -27,11 +27,12 @@ class DiagLogicTest {
     @Test
     fun `脱敏去掉链接长数字与凭据`() {
         val out = DiagLogic.redact(
-            "失败 https://example.com/a?x=1 会话123456789 token=abcdef 键0123456789abcdef0123456789abcdef",
+            "失败 https://example.com/a?x=1 会话123456789 token=secretvalue 键 0123456789abcdef0123456789abcdef",
         )
         assertFalse(out.contains("example.com"))
         assertFalse(out.contains("123456789"))
-        assertFalse(out.contains("abcdef"))
+        assertFalse(out.contains("secretvalue"))
+        assertFalse(out.contains("0123456789abcdef"))
         assertTrue(out.contains("已脱敏"))
     }
 

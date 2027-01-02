@@ -105,7 +105,7 @@ public final class DiagLogic {
         out = out.replaceAll("https?://\\S+", "[链接已脱敏]");
         out = out.replaceAll("(?i)(token|key|secret|password|cookie|authorization)\\s*[:=]\\s*\\S+",
                 "$1=[已脱敏]");
-        out = out.replaceAll("\\b[0-9a-fA-F]{24,}\\b", "[长串已脱敏]");
+        out = out.replaceAll("[0-9a-fA-F]{24,}", "[长串已脱敏]");
         out = out.replaceAll("\\d{8,}", "[数字已脱敏]");
         return out;
     }
