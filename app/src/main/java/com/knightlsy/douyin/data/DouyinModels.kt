@@ -22,7 +22,7 @@ data class ItemObj(
 )
 data class AuthorObj(val nickname: String = "", val sec_uid: String = "")
 data class VideoObj(val play_addr: UrlObj? = null, val download_addr: UrlObj? = null, val cover: UrlObj? = null, val duration: Long = 0, val width: Int = 0, val height: Int = 0, val bit_rate: List<BitRateObj>? = null)
-data class UrlObj(val url_list: List<String> = emptyList(), val data_size: Long = 0)
+data class UrlObj(val url_list: List<String> = emptyList(), val data_size: Long = 0, val width: Int = 0, val height: Int = 0)
 
 /**
  * 实况图(Live Photo)的视频部分。
@@ -51,9 +51,16 @@ data class ImageVideoObj(
 data class ImageObj(
     val url_list: List<String> = emptyList(),
     val download_url_list: List<String> = emptyList(),
+    /** 无水印原图链（slidesinfo 等接口可能给出）；有它时优先于 url_list。 */
+    val watermark_free_download_url_list: List<String> = emptyList(),
     val video: ImageVideoObj? = null,
     val live_photo_type: Int = 0,
     val width: Int = 0, val height: Int = 0
 )
-data class BitRateObj(val gear_name: String = "", val bit_rate: Int = 0, val play_addr: UrlObj? = null)
+data class BitRateObj(
+    val gear_name: String = "", val bit_rate: Int = 0, val play_addr: UrlObj? = null,
+    // 编码标记与分编码地址：接口不一定给，缺失时按未知编码处理（不误杀）。
+    val is_h265: Int = 0, val is_bytevc1: Int = 0,
+    val play_addr_265: UrlObj? = null, val play_addr_bytevc1: UrlObj? = null
+)
 data class StatisticsObj(val digg_count: Long = 0, val comment_count: Long = 0, val share_count: Long = 0)

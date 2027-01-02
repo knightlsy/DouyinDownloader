@@ -23,7 +23,13 @@ sealed class ContentInfo {
          * （避免某个档位不可用导致下载直接失败）。
          */
         val candidateUrls: List<String> = emptyList(),
-        override val authorSecUid: String = ""
+        override val authorSecUid: String = "",
+        /**
+         * 候选阶梯之外的兜底地址（play_addr 镜像、bit_rate 档位、去水印的
+         * download_addr），已按编码兼容序排好。阶梯全部失败/校验不合格时
+         * 才依次尝试，不进画质档位 UI（档位只认 candidateUrls）。
+         */
+        val fallbackUrls: List<String> = emptyList()
     ) : ContentInfo()
 
     data class ImageCollection(
@@ -32,7 +38,12 @@ sealed class ContentInfo {
         override val createTime: Long = 0,
         /** 与 imageUrls 一一对应: 实况图(Live Photo)的视频地址, null=纯静图 */
         val animatedUrls: List<String?> = List(imageUrls.size) { null },
-        override val authorSecUid: String = ""
+        override val authorSecUid: String = "",
+        /**
+         * 与 imageUrls 一一对应的镜像候选（含 jpeg 变体），首选即 imageUrls[i]。
+         * 单地址失败/解不开时逐个换镜像；老路径为空，下载时退回单地址。
+         */
+        val imageCandidateUrls: List<List<String>> = emptyList()
     ) : ContentInfo()
 }
 

@@ -150,7 +150,7 @@ final class CommentMediaDownloader {
             VideoDownloader.ensureEnabled();
             boolean savedThis = false;
             String lastError = null;
-            for (String url : media.imageCandidates.get(index)) {
+            for (String url : DownloadCandidatePolicy.withJpegVariants(media.imageCandidates.get(index))) {
                 File temp = null;
                 File prepared = null;
                 try {

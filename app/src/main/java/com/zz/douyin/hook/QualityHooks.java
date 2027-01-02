@@ -1234,6 +1234,13 @@ final class QualityHooks {
         Object best = null;
         int bestBitrate = Integer.MIN_VALUE;
         for (Object candidate : pinned) {
+            // 钉死集合里保留着 DASH 音轨（防无声），替换视频查询时
+            // 绝不能把音轨当替代品返回（批次1 第14项查缺：旧循环只比
+            // 码率，音轨码率更高时会被选中，音频管线拿到视频查询结果
+            // 反而错位）。同编码直返也要先确认是视频条目。
+            if (isNonVideoStream(candidate)) {
+                continue;
+            }
             if (codec != null && codec.equals(stringField(candidate, "mCodecType"))) {
                 return candidate;
             }

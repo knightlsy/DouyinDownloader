@@ -21,7 +21,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -980,12 +979,15 @@ final class FeedContentTracker {
                 CODEC_HEVC, 0);
         appendPlayUrls(primary, seen, video, "play_addr_bytevc1", "play_addr_bytevc1",
                 CODEC_BYTEVC1, 0);
-        // 清晰度为“自动”时保持原有顺序；钉死档位时把目标码率地址排到最前。
+        // 清晰度为“自动”时按编码兼容序排（批次1：play_addr 本身可能是
+        // ByteVC1，先试它只会整份下完再降级换候选）；钉死档位时把目标
+        // 码率地址排到最前。嫌疑转码流（c000-ce，未验证）在两条路径
+        // 都降到队尾，见 sortByCompatibility。
         String quality = FilterPreferences.readVideoQuality(filterPreferences);
         if (FilterPreferences.QUALITY_AUTO.equals(quality)) {
             return primary.isEmpty()
                     ? Collections.emptyList()
-                    : Collections.unmodifiableList(primary);
+                    : Collections.unmodifiableList(sortByCompatibility(primary));
         }
         List<PlayUrl> ordered = orderPlayUrlsByQuality(
                 primary,
@@ -1092,10 +1094,17 @@ final class FeedContentTracker {
      */
     private static List<PlayUrl> sortByCompatibility(List<PlayUrl> urls) {
         List<PlayUrl> sorted = new ArrayList<>(urls);
-        sorted.sort((left, right) -> Integer.compare(
-                codecRank(left.codec),
-                codecRank(right.codec)
-        ));
+        sorted.sort((left, right) -> {
+            // 嫌疑转码水印流（c000-ce 说法未样本验证）只降尾不排除：
+            // 说法不成立时正常流仍能下，成立时也只在无其它候选时轮到。
+            int suspect = Boolean.compare(
+                    DownloadCandidatePolicy.isSuspectTranscodeUrl(left.url),
+                    DownloadCandidatePolicy.isSuspectTranscodeUrl(right.url));
+            if (suspect != 0) {
+                return suspect;
+            }
+            return Integer.compare(codecRank(left.codec), codecRank(right.codec));
+        });
         return sorted;
     }
 
@@ -1336,6 +1345,12 @@ final class FeedContentTracker {
             if (looksLikeAudioUrl(url)) {
                 continue;
             }
+            // 明确水印流（playwm 路径/watermark=1）直接排除（批次1
+            // fail-closed）：play_addr 里混进水印流时宁可换候选/失败，
+            // 不把水印版当无水印存进相册。
+            if (DownloadCandidatePolicy.isExplicitWatermarkUrl(url)) {
+                continue;
+            }
             if (url.regionMatches(true, 0, scheme, 0, scheme.length())
                     && seen.add(url)) {
                 output.add(new PlayUrl(url, source, codec, height));
@@ -1573,14 +1588,7 @@ final class FeedContentTracker {
      * 直接排除，避免把纯音轨保存成 mp4（相册里就是“只有声音没有图像”）。
      */
     private static boolean looksLikeAudioUrl(String url) {
-        String lower = url.toLowerCase(Locale.ROOT);
-        return lower.contains("/audio/")
-                || lower.contains("media-audio")
-                || lower.contains("mime_type=audio")
-                || lower.contains("mime_type=audio%2f")
-                || lower.endsWith(".mp3")
-                || lower.endsWith(".m4a")
-                || lower.endsWith(".aac");
+        return DownloadCandidatePolicy.isAudioTrackUrl(url);
     }
 
     private static List<String> scanForHttpUrls(Object value, int depth) {

@@ -56,6 +56,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 
 final class VideoDownloader {
@@ -123,6 +124,12 @@ final class VideoDownloader {
     });
     private static final Set<String> ACTIVE =
             Collections.synchronizedSet(new HashSet<>());
+    /*
+     * 媒体内存预算（批次1 第15项）：HEIC/AVIF/WebP 转 JPEG 是全内存
+     * 解码（上限约 24MB/张），图集 3 路并发同时转码会在宿主进程堆上
+     * 叠出约 72MB 峰值。转码串行化，下载并发不受影响。
+     */
+    private static final Semaphore TRANSCODE_BUDGET = new Semaphore(1);
 
     /* ── 下载任务注册表（审查条目 20：进度通知 + 取消）──
      * 此前注入侧下载只有一闪而过的 Toast：大视频下到哪了不知道、误触停不掉、
@@ -828,7 +835,7 @@ final class VideoDownloader {
             String aid
     ) {
         String lastError = null;
-        for (String url : image.urls) {
+        for (String url : DownloadCandidatePolicy.withJpegVariants(image.urls)) {
             // URL 决定路径：本次换 UA/镜像重试及用户再次点击，都能复用未下完的字节。
             File temp = resumableTempFile(context, "image", aid, "pos" + position, ".tmp");
             File prepared = null;
@@ -1183,6 +1190,26 @@ final class VideoDownloader {
         if (!needsJpeg(mime)) {
             return new PreparedImage(source, mime);
         }
+        // 转码内存预算：同一时刻只允许一路全内存解码（见 TRANSCODE_BUDGET）。
+        // 等待可被取消打断：任务已取消时不排队等转码。
+        try {
+            while (!TRANSCODE_BUDGET.tryAcquire(200, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                throwIfCancelled();
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("图片转码已取消", error);
+        }
+        try {
+            return transcodeToJpeg(context, source, bounds);
+        } finally {
+            TRANSCODE_BUDGET.release();
+        }
+    }
+
+    private static PreparedImage transcodeToJpeg(
+            Context context, File source, BitmapFactory.Options bounds
+    ) throws IOException {
         Bitmap bitmap = decodeBitmap(source, bounds);
         File jpeg = File.createTempFile(
                 "douxianren-image-jpg-",

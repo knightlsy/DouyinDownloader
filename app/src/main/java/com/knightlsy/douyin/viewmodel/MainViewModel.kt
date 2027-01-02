@@ -1280,6 +1280,10 @@ class MainViewModel @JvmOverloads constructor(
         val selected = contentInfo.copy(
             imageUrls = valid.map { contentInfo.imageUrls[it] },
             animatedUrls = valid.map { contentInfo.animatedUrls.getOrNull(it) },
+            // 镜像候选与 imageUrls 同下标取，子集下载同样能换镜像
+            imageCandidateUrls = valid.map {
+                contentInfo.imageCandidateUrls.getOrNull(it) ?: listOf(contentInfo.imageUrls[it])
+            },
         )
         val taskId = UUID.randomUUID().toString()
         // 子集重下：写历史时合并旧文件清单，不覆盖整条（见 HistoryRepository.add）

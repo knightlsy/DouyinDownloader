@@ -57,6 +57,12 @@ class VideoRepository {
         private const val BUFFER_SIZE = 262_144
         /** Motion Photo 合成内存上限：超过只存静图，防低端机 OOM（审查 32）。 */
         private const val MAX_MUX_BYTES = 32L * 1024 * 1024
+        // 下载大小/总时长上限（批次1 第15项，与模块侧同口径）：readTimeout
+        // 只管单次读，慢速滴流能无限占任务并写满缓存；超限中止换候选/报错。
+        private const val MAX_VIDEO_BYTES = 1536L * 1024 * 1024
+        private const val MAX_IMAGE_BYTES = 64L * 1024 * 1024
+        private const val VIDEO_DEADLINE_MS = 30 * 60_000L
+        private const val IMAGE_DEADLINE_MS = 5 * 60_000L
     }
 
     /**
@@ -87,7 +93,25 @@ class VideoRepository {
         java.util.concurrent.ConcurrentHashMap<String, Mutex>()
 
     private fun contentLock(key: String): Mutex =
-        synchronized(contentLocks) { contentLocks.getOrPut(key) { Mutex() } }
+        synchronized(contentLocks) {
+            val lock = contentLocks.getOrPut(key) { Mutex() }
+            // 锁表有界（批次1 第15项）：超限时清掉未被持有的旧锁，
+            // 正在下载/排队的锁 isLocked 为 true 不会被清，不影响串行语义。
+            if (contentLocks.size > 128) {
+                val it = contentLocks.entries.iterator()
+                while (it.hasNext() && contentLocks.size > 128) {
+                    val entry = it.next()
+                    if (entry.key != key && !entry.value.isLocked) it.remove()
+                }
+            }
+            lock
+        }
+
+    /**
+     * 候选本身不合格（无视频轨/编码不可解码）：重试同一地址无意义，
+     * 必须立刻换下一个候选，不进退避重试（批次1 第1项）。
+     */
+    private class CandidateInvalidException(message: String) : IOException(message)
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -485,7 +509,10 @@ class VideoRepository {
                     val videoBase = DownloadSettings.baseName(
                         settings.naming(), contentInfo.author, contentInfo.title, contentInfo.id,
                     ) ?: "Douyin_Video_${contentInfo.id}"
-                    val candidates = contentInfo.candidateUrls.ifEmpty { listOf(contentInfo.videoUrl) }
+                    // ratio 阶梯在前，治理兜底（镜像/bit_rate/download_addr）
+                    // 在后：阶梯失败或轨校验不合格时自动换候选（批次1 第1项）。
+                    val candidates = (contentInfo.candidateUrls.ifEmpty { listOf(contentInfo.videoUrl) }
+                        + contentInfo.fallbackUrls).distinct()
                     var saved: String? = null
                     var lastErr: String? = null
                     for ((i, u) in candidates.withIndex()) {
@@ -493,7 +520,10 @@ class VideoRepository {
                         // 每档重置：上一档的错误不能残留成最终报错（审查 D3）
                         lastErr = null
                         try {
-                            saved = downloadVideoWithRetry(context, u, videoBase, contentInfo.id, onProgress)
+                            saved = downloadVideoWithRetry(
+                                context, u, videoBase, contentInfo.id, onProgress,
+                                hasMoreCandidates = i < candidates.size - 1,
+                            )
                             break
                         } catch (e: CancellationException) {
                             // 取消不是「这一档失败」：不能降级重试，更不能吞掉
@@ -512,7 +542,7 @@ class VideoRepository {
                     val imageBase = DownloadSettings.baseName(
                         settings.naming(), contentInfo.author, contentInfo.title, contentInfo.id,
                     ) ?: "Douyin_${contentInfo.id}"
-                    val (r, failed) = downloadImages(context, contentInfo.id, contentInfo.imageUrls, imageBase, contentInfo.animatedUrls, onProgress, onFileSaved)
+                    val (r, failed) = downloadImages(context, contentInfo.id, contentInfo.imageUrls, imageBase, contentInfo.animatedUrls, onProgress, onFileSaved, contentInfo.imageCandidateUrls)
                     // 部分失败不能报全成功：20 张只下到 1 张时旧代码 success=true，
                     // 界面显示完成、计成功数，用户根本不知道丢了图。
                     // 全失败=失败；部分成功=success 但 error 带明丢了几张，
@@ -576,7 +606,8 @@ class VideoRepository {
         onProgress: (DownloadProgress) -> Unit, onFileSaved: (String) -> Unit,
     ): DownloadResult {
         // 音频不需要画质：从最低档起步省流量，失败再向上换档
-        val candidates = video.candidateUrls.ifEmpty { listOf(video.videoUrl) }.reversed()
+        val candidates = (video.candidateUrls.ifEmpty { listOf(video.videoUrl) }.reversed()
+            + video.fallbackUrls).distinct()
         val dir = File(context.cacheDir, "dd-audio").also { it.mkdirs() }
         cleanupStaleParts(dir)
         val safeId = video.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
@@ -594,7 +625,7 @@ class VideoRepository {
                 val part = File(dir, "src_${safeId}_${u.hashCode()}.part")
                 val meta = File(dir, "src_${safeId}_${u.hashCode()}.meta")
                 try {
-                    downloadToPart(u, part, meta) { p ->
+                    downloadToPart(u, part, meta, requireVideoTrack = false) { p ->
                         onProgress(
                             DownloadProgress(
                                 (p.fraction * 0.8f).coerceIn(0f, 1f),
@@ -646,7 +677,7 @@ class VideoRepository {
     ): DownloadResult {
         if (info.coverUrl.isBlank()) return DownloadResult(false, error = "这个作品没有封面地址")
         val ttwid = fetchTtwid()
-        val saved = downloadSingleImage(context, info.coverUrl, "Douyin_Cover_${info.id}", ttwid, null)
+        val saved = downloadSingleImage(context, listOf(info.coverUrl), "Douyin_Cover_${info.id}", ttwid, null)
             ?: return DownloadResult(false, error = "封面下载失败")
         onProgress(DownloadProgress(1f))
         onFileSaved(saved)
@@ -716,6 +747,7 @@ class VideoRepository {
      */
     private suspend fun downloadToPart(
         url: String, part: File, meta: File,
+        requireVideoTrack: Boolean = true,
         onProgress: (DownloadProgress) -> Unit,
     ): Long {
         var failures = 0
@@ -740,7 +772,16 @@ class VideoRepository {
                 }
                 if (knownTotal > 0 && resumeFrom == knownTotal) {
                     // 完整 .part：上轮下载完但发布/转码失败。校验已在上面
-                    // 过了文件头，直接复用，不发 Range 撞 416（审查 D3）。
+                    // 过了文件头，再过轨道校验才复用（批次1：纯音轨文件
+                    // 不许靠复用路径绕过校验发布），不发 Range 撞 416。
+                    if (requireVideoTrack) {
+                        try {
+                            validateVideoTracks(part)
+                        } catch (e: CandidateInvalidException) {
+                            part.delete(); meta.delete()
+                            throw e
+                        }
+                    }
                     LogStore.log("dl", "复用完整下载文件 ${resumeFrom}B，跳过重新下载")
                     onProgress(DownloadProgress(1f, resumeFrom, knownTotal))
                     return knownTotal
@@ -758,7 +799,16 @@ class VideoRepository {
                     if (response.code == 416) {
                         val total416 = parse416Total(response.header("Content-Range"))
                         if (total416 > 0 && resumeFrom == total416 && hasMp4Header(part)) {
-                            // 本地恰好是完整文件：记总长复用，绝不删整份
+                            // 本地恰好是完整文件：过轨道校验后记总长复用；
+                            // 纯音轨文件不许靠 416 路径绕过校验（批次1）。
+                            if (requireVideoTrack) {
+                                try {
+                                    validateVideoTracks(part)
+                                } catch (e: CandidateInvalidException) {
+                                    part.delete(); meta.delete()
+                                    throw e
+                                }
+                            }
                             writePartMeta(meta, validator, total416)
                             onProgress(DownloadProgress(1f, resumeFrom, total416))
                             return@executeCancellable total416
@@ -819,6 +869,8 @@ class VideoRepository {
                             onProgress = onProgress, job = job,
                             initialBytes = if (append) resumeFrom else 0L,
                             expectMp4 = !append,
+                            maxBytes = MAX_VIDEO_BYTES,
+                            deadlineMs = VIDEO_DEADLINE_MS,
                         )
                     }
                     if (!part.exists() || part.length() == 0L) {
@@ -837,6 +889,16 @@ class VideoRepository {
                         part.delete(); meta.delete()
                         throw IOException("下载内容不是有效的 MP4（可能被风控拦截）")
                     }
+                    // 轨道校验后才算下载完成（批次1 第1项）：无视频轨
+                    // （DASH 音轨地址）删半成品并换候选，不发布坏文件。
+                    if (requireVideoTrack) {
+                        try {
+                            validateVideoTracks(part)
+                        } catch (e: CandidateInvalidException) {
+                            part.delete(); meta.delete()
+                            throw e
+                        }
+                    }
                     // 流正常结束即完整：chunked 总长未知也记实际长度，
                     // 发布/转码失败时下一轮靠它走完整复用，不发 Range 撞 416
                     writePartMeta(meta, newValidator, part.length())
@@ -849,6 +911,8 @@ class VideoRepository {
                 // Call.cancel() 让阻塞读抛的是 IOException，不是 CancellationException；
                 // 已取消时 ensureActive 在这里把它还原成取消，阻止无谓重试
                 currentCoroutineContext().ensureActive()
+                // 候选不合格重试同址无意义：立刻上抛换候选（批次1）
+                if (e is CandidateInvalidException) throw e
                 // 内容本身无效（空/非 MP4）时半成品不能留着续传
                 if (e.message?.contains("不是有效的 MP4") == true ||
                     e.message?.contains("内容为空") == true
@@ -878,6 +942,7 @@ class VideoRepository {
     private suspend fun downloadVideoWithRetry(
         context: Context, url: String, fileName: String, contentId: String,
         onProgress: (DownloadProgress) -> Unit,
+        hasMoreCandidates: Boolean = false,
     ): String {
         val dir = File(context.cacheDir, "dd-downloads").also { it.mkdirs() }
         cleanupStaleParts(dir)
@@ -885,7 +950,7 @@ class VideoRepository {
         val part = File(dir, "${safeId}_${url.hashCode()}.part")
         val meta = File(dir, "${safeId}_${url.hashCode()}.meta")
         // 下载段内部已做退避重试/403 刷 ttwid/续传校验，失败直接上抛换档
-        downloadToPart(url, part, meta, onProgress)
+        downloadToPart(url, part, meta, onProgress = onProgress)
         var lastError: Exception? = null
         repeat(MAX_RETRY) { attempt ->
             // 每轮重置：上一轮的落盘错误不能残留成最终报错（审查 D3）
@@ -902,7 +967,18 @@ class VideoRepository {
                     ) {
                         part.delete(); meta.delete()
                     }
-                    downloadToPart(url, part, meta, onProgress)
+                    downloadToPart(url, part, meta, onProgress = onProgress)
+                }
+                // 编码不可解码（ByteVC1 等私有编码）：还有候选就换候选，
+                // 最后一个候选才降级发布并留日志（与模块侧同语义）。
+                val undecodable = undecodableVideoMime(part)
+                if (undecodable != null && hasMoreCandidates) {
+                    throw CandidateInvalidException(
+                        "候选编码不可解码（$undecodable），尝试下一个地址"
+                    )
+                }
+                if (undecodable != null) {
+                    LogStore.w("dl", "视频编码不可解码（$undecodable），无其它候选，降级保存")
                 }
                 // 发布进相册；发布期间不再报进度（本地拷贝很快，
                 // 报了会让进度条从 100% 倒退重走一遍）
@@ -916,6 +992,9 @@ class VideoRepository {
                 return saved
             } catch (e: CancellationException) {
                 // 取消/暂停：完整 .part 保留，下次直接发布不重下
+                throw e
+            } catch (e: CandidateInvalidException) {
+                // 换候选：完整 .part 保留，下次同候选靠复用校验快速跳过
                 throw e
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -944,6 +1023,83 @@ class VideoRepository {
                 head[6] == 'y'.code.toByte() && head[7] == 'p'.code.toByte()
         }
     }.getOrDefault(false)
+
+    /**
+     * 轨道校验（批次1 第1项）：必须有视频轨才发布。无视频轨 = 拿到了
+     * DASH 音轨地址，抛 CandidateInvalidException 换候选；无音轨只记
+     * 日志不判死（本身无声的视频合法存在，与模块侧 inspectVideo 同语义）。
+     * 提取器打不开同样判候选不合格——文件头是 ftyp 不等于能播。
+     */
+    private fun validateVideoTracks(file: File) {
+        val extractor = android.media.MediaExtractor()
+        var videoMime: String? = null
+        var audioMime: String? = null
+        try {
+            try {
+                extractor.setDataSource(file.absolutePath)
+            } catch (e: Exception) {
+                throw CandidateInvalidException("下载的文件不是有效的 MP4（轨道解析失败）")
+            }
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i)
+                    .getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/") && videoMime == null) videoMime = mime
+                if (mime.startsWith("audio/") && audioMime == null) audioMime = mime
+            }
+        } finally {
+            extractor.release()
+        }
+        if (videoMime == null) {
+            throw CandidateInvalidException("下载的文件没有画面（拿到的是音轨地址）")
+        }
+        if (audioMime == null) {
+            LogStore.w("dl", "视频没有音轨（可能是无声视频或 DASH 单轨），照常保存")
+        }
+    }
+
+    /**
+     * 视频轨编码系统不可解码时返回其 MIME，可解码/查不出返回 null。
+     * 查询失败按可解码处理，不误杀正常视频（与模块侧 canDecode 同语义）。
+     */
+    private fun undecodableVideoMime(file: File): String? {
+        val extractor = android.media.MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(android.media.MediaFormat.KEY_MIME)
+                    ?: continue
+                if (!mime.startsWith("video/")) continue
+                if (mime.startsWith("video/avc") || mime.startsWith("video/mp4v")) {
+                    return null
+                }
+                if (mime.lowercase().contains("bytevc1")) return mime
+                val width = if (format.containsKey(android.media.MediaFormat.KEY_WIDTH)) {
+                    format.getInteger(android.media.MediaFormat.KEY_WIDTH)
+                } else 0
+                val height = if (format.containsKey(android.media.MediaFormat.KEY_HEIGHT)) {
+                    format.getInteger(android.media.MediaFormat.KEY_HEIGHT)
+                } else 0
+                return try {
+                    val list = android.media.MediaCodecList(
+                        android.media.MediaCodecList.REGULAR_CODECS
+                    )
+                    val probe = android.media.MediaFormat.createVideoFormat(
+                        mime, maxOf(width, 2), maxOf(height, 2)
+                    )
+                    if (list.findDecoderForFormat(probe) == null) mime else null
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            return null
+        } catch (e: Exception) {
+            // 轨道解析失败已由 validateVideoTracks 判死，这里不重复判
+            return null
+        } finally {
+            extractor.release()
+        }
+    }
 
     /**
      * 自定义下载目录（SAF）：选了目录时 App 内下载写到所选目录，
@@ -1086,7 +1242,9 @@ class VideoRepository {
         inputStream: InputStream, outputStream: OutputStream, totalSize: Long,
         onProgress: (DownloadProgress) -> Unit, job: Job? = null,
         initialBytes: Long = 0L, expectMp4: Boolean = false,
+        maxBytes: Long = 0L, deadlineMs: Long = 0L,
     ) {
+        val startedAt = System.currentTimeMillis()
         val buffer = ByteArray(BUFFER_SIZE)
         var totalRead = 0L
         var lastPct = -1
@@ -1099,6 +1257,15 @@ class VideoRepository {
             // 每块查一次取消：阻塞读靠 Call.cancel() 打断，但读已返回的
             // 这一块仍会落盘；没有这行，取消后还会把剩余缓冲写完才停。
             job?.ensureActive()
+            // 大小/总时长 watchdog（批次1 第15项）：慢速滴流与超大文件
+            // 不许无限占任务；超限抛错由上层换候选/报错，半成品按既有
+            // 续传语义保留（超限文件本身续传也救不了的由轨校验清理）。
+            if (maxBytes > 0 && initialBytes + totalRead + bytesRead > maxBytes) {
+                throw IOException("下载内容超过大小上限（${maxBytes / 1048576}MB）")
+            }
+            if (deadlineMs > 0 && System.currentTimeMillis() - startedAt > deadlineMs) {
+                throw IOException("下载超时（超过 ${deadlineMs / 60000} 分钟），已中止")
+            }
             if (headFilled < head.size) {
                 val n = minOf(head.size - headFilled, bytesRead)
                 buffer.copyInto(head, headFilled, 0, n)
@@ -1159,7 +1326,8 @@ class VideoRepository {
     private suspend fun downloadImages(
         context: Context, contentId: String, imageUrls: List<String>, baseName: String,
         animatedUrls: List<String?> = List(imageUrls.size) { null },
-        onProgress: (DownloadProgress) -> Unit, onFileSaved: (String) -> Unit
+        onProgress: (DownloadProgress) -> Unit, onFileSaved: (String) -> Unit,
+        imageCandidateUrls: List<List<String>> = emptyList()
     ): Pair<List<String>, Int> = coroutineScope {
         // 结果按 index 回填（审查 31）：旧版按并发完成顺序收集，
         // 图集下完顺序是乱的，历史/相册里对不上原顺序。
@@ -1195,7 +1363,9 @@ class VideoRepository {
                                 }
                             }
                             val liveUrl = animatedUrls.getOrNull(index)
-                            val r = downloadSingleImage(context, url, "${baseName}_${index + 1}", ttwid, liveUrl)
+                            val mirrors = imageCandidateUrls.getOrNull(index)
+                                ?.takeIf { it.isNotEmpty() } ?: listOf(url)
+                            val r = downloadSingleImage(context, mirrors, "${baseName}_${index + 1}", ttwid, liveUrl)
                             if (r != null) {
                                 results[index] = r
                                 // 先持久化再上报：进程被杀/取消后重试也能跳过这张
@@ -1306,8 +1476,14 @@ class VideoRepository {
      * 跨轮保留，不重复下载；实况段单独重试，耗尽才降级静图。
      */
     private suspend fun downloadSingleImage(
-        context: Context, url: String, fileName: String, ttwid: String?, liveUrl: String? = null
+        context: Context, candidates: List<String>, fileName: String, ttwid: String?, liveUrl: String? = null
     ): String? {
+        // 镜像候选（批次1 第2项）：首选失败/解不开逐个换镜像（含 jpeg
+        // 变体在前），403 先刷 ttwid 重试同一镜像；落盘失败只重试落盘。
+        val mirrors = candidates.filter { it.isNotBlank() }.distinct()
+            .ifEmpty { return null }
+        var candidateIndex = 0
+        var url = mirrors[0]
         var lastError: Exception? = null
         val dir = File(context.cacheDir, "dd-images").also { it.mkdirs() }
         // 临时文件跨重试轮保留：落盘失败时已下好的图不重下
@@ -1340,7 +1516,7 @@ class VideoRepository {
                             val body = response.body
                                 ?: throw IOException("empty body: ${url.take(80)}")
                             val written = FileOutputStream(imgTemp).use { out ->
-                                body.byteStream().copyTo(out, BUFFER_SIZE)
+                                copyBounded(body.byteStream(), out, MAX_IMAGE_BYTES, IMAGE_DEADLINE_MS)
                             }
                             if (written == 0L) throw IOException("图片内容为空: ${url.take(80)}")
                             // 魔数/内容校验说了算（审查 D4）：声明是图片
@@ -1382,6 +1558,15 @@ class VideoRepository {
                         currentTtwid = refreshTtwidAfter403(currentTtwid)
                         continue
                     }
+                    // 下载/校验阶段失败：换下一个镜像（镜像本身就是重试，
+                    // 不再对同一地址退避重打）；已下好只剩落盘失败时
+                    // ext 非空，留在当前镜像走下面的落盘重试。
+                    if (ext == null && candidateIndex < mirrors.size - 1) {
+                        candidateIndex++
+                        url = mirrors[candidateIndex]
+                        LogStore.w("dl", "图片镜像切换: 第${candidateIndex + 1}/${mirrors.size} 个地址（${e.message?.take(40)}）")
+                        continue
+                    }
                     failures++
                     if (failures >= MAX_RETRY) throw lastError ?: e
                     delay(RETRY_DELAY * failures)
@@ -1391,6 +1576,27 @@ class VideoRepository {
             imgTemp.delete()
             liveTemp.delete()
         }
+    }
+
+    /** 有界拷贝（批次1 第15项）：大小上限 + 总时长 watchdog，超限抛错。 */
+    private fun copyBounded(input: InputStream, output: OutputStream, maxBytes: Long, deadlineMs: Long): Long {
+        val buffer = ByteArray(BUFFER_SIZE)
+        var total = 0L
+        val startedAt = System.currentTimeMillis()
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("下载内容超过大小上限（${maxBytes / 1048576}MB）")
+            }
+            if (System.currentTimeMillis() - startedAt > deadlineMs) {
+                throw IOException("下载超时（超过 ${deadlineMs / 60000} 分钟），已中止")
+            }
+            output.write(buffer, 0, read)
+        }
+        output.flush()
+        return total
     }
 
     /**
@@ -1417,10 +1623,13 @@ class VideoRepository {
                     if (!resp.isSuccessful) throw HttpStatusException(resp.code)
                     val body = resp.body ?: throw IOException("实况段响应为空")
                     val written = FileOutputStream(liveTemp).use { out ->
-                        body.byteStream().copyTo(out, BUFFER_SIZE)
+                        copyBounded(body.byteStream(), out, MAX_IMAGE_BYTES, IMAGE_DEADLINE_MS)
                     }
                     if (written <= 1024) throw IOException("实况段内容过小（${written}B）")
                     if (!hasMp4Header(liveTemp)) throw IOException("实况段不是有效的 MP4")
+                    // 轨道校验（批次1）：纯音轨实况段合成不出动态效果，
+                    // 判失败走重试/降级静图，不拼坏的 Motion Photo。
+                    validateVideoTracks(liveTemp)
                     written
                 }
                 val combined = imgTemp.length() + liveBytes
@@ -1494,7 +1703,19 @@ class VideoRepository {
      * 声明的 Content-Type/后缀是图片也不放行。
      */
     private fun imageExtFromContent(file: File): String? {
-        imageExtFromMagic(file)?.let { return it }
+        val magic = imageExtFromMagic(file)
+        if (magic != null && magic != "heic" && magic != "avif") return magic
+        // heic/avif 魔数不等于能打开（批次1 第2项）：抖音 .heic 可能是
+        // VVC/H.266 容器，魔数像 heic 但相册/系统解码都打不开。必须再过
+        // bounds 解码验证，解不开判失败换镜像/jpeg 变体，不落盘坏图。
+        // jpeg 变体已排在候选前面，走到这里说明变体也拿不到。
+        if (magic != null) {
+            val bounds = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+            return if (bounds.outWidth > 0 && bounds.outHeight > 0) magic else null
+        }
         return runCatching {
             val bounds = android.graphics.BitmapFactory.Options().apply {
                 inJustDecodeBounds = true

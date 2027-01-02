@@ -52,10 +52,22 @@ internal fun ItemObj.toContentInfo(
         // 某张图被风控剥空时两个列表长度不一致，实况视频会错位挂到别的静图上。
         val imageUrls = mutableListOf<String>()
         val animatedUrls = mutableListOf<String?>()
+        val imageCandidateUrls = mutableListOf<List<String>>()
         for (img in this.images.filterNotNull()) {
-            val best = pickBestImageUrl(img.url_list) ?: pickBestImageUrl(img.download_url_list)
+            // 镜像候选（批次1 图集治理）：watermark_free 原图链优先，其次
+            // url_list；download_url_list 带水印，只在前两者都空时才兜底，
+            // 不混进镜像列表（否则首选失败会静默存下水印图）。
+            // heic/avif 的 jpeg 变体由 orderImageCandidates 插到原地址前。
+            val primary = DownloadGovernance.orderImageCandidates(
+                ((img.watermark_free_download_url_list ?: emptyList()) + (img.url_list ?: emptyList()))
+            )
+            val candidates = primary.ifEmpty {
+                DownloadGovernance.orderImageCandidates(img.download_url_list)
+            }
+            val best = candidates.firstOrNull()
             if (best.isNullOrEmpty()) continue // 这张图没有可用地址：静态图和实况视频两边都跳过
             imageUrls.add(best)
+            imageCandidateUrls.add(candidates)
             animatedUrls.add(img.video?.let { pickLiveVideoUrl(it) })
         }
         if (imageUrls.isNotEmpty()) {
@@ -74,17 +86,33 @@ internal fun ItemObj.toContentInfo(
             val liveCount = animatedUrls.count { it != null }
             if (liveCount > 0) Log.d(TAG, "ImageCollection: ${imageUrls.size} images, live=$liveCount (play_addr/无水印优先)")
             return ContentInfo.ImageCollection(awemeId, title, authorName, imageUrls.first(), imageUrls, this.create_time, animatedUrls,
-                authorSecUid = authorSecUid)
+                authorSecUid = authorSecUid, imageCandidateUrls = imageCandidateUrls)
         }
     }
 
-    if (!videoUrl.isNullOrEmpty()) {
-        Log.d(TAG, "Video: ${videoUrl.take(80)}")
+    // 视频候选治理（批次1）：play_addr 全部镜像先过治理（排除明确水印/音轨、
+    // 嫌疑转码流降尾），首选生成 ratio 阶梯，其余镜像 + bit_rate 档位 +
+    // 可去水印的 download_addr 作兜底（阶梯失败/轨校验不合格时换候选）。
+    val governedPlay = DownloadGovernance.governVideoUrls(this.video?.play_addr?.url_list)
+    val bitRateFallbacks = bitRateCandidateUrls(this.video)
+    val downloadFallbacks = downloadAddrCandidateUrls(this.video)
+    val primaryVideoUrl = governedPlay.firstOrNull()
+        ?: bitRateFallbacks.firstOrNull()
+        ?: downloadFallbacks.firstOrNull()
+        // sole-source 兜底：只有 download_addr 直链时保留旧行为（未验证其
+        // 是否烧录水印，不误杀）；明确音轨地址不兜底，存下来必是坏文件。
+        ?: videoUrl?.takeUnless { DownloadGovernance.isAudioTrackUrl(it) }
+    if (!primaryVideoUrl.isNullOrEmpty()) {
+        Log.d(TAG, "Video: ${primaryVideoUrl.take(80)}")
         // 清晰度由 URL 的 ratio 参数决定，web 接口最高 1080p（实测 1440p/2160p
         // 返回的是同一个 1080p 文件）。候选按用户选的保存画质生成并逐档降级
         // （跟随抖音 = 不改 ratio 只去水印，见 VideoQuality.ladderFor）。
-        val candidates = VideoQuality.candidates(videoUrl, quality)
-            .ifEmpty { listOf(VideoQuality.dewatermark(videoUrl)) }
+        val candidates = VideoQuality.candidates(primaryVideoUrl, quality)
+            .ifEmpty { listOf(VideoQuality.dewatermark(primaryVideoUrl)) }
+        val fallbacks = DownloadGovernance.governVideoUrls(
+            (governedPlay.drop(1) + bitRateFallbacks + downloadFallbacks)
+                .map { VideoQuality.dewatermark(it) }
+        ).filterNot { it in candidates }
         val best = candidates.first()
         Log.d(TAG, "保存画质 ${quality.label}(${quality.key}): 候选 ${candidates.size} 档")
         return ContentInfo.Video(awemeId, title, authorName, cover, best, duration, this.create_time,
@@ -94,7 +122,8 @@ internal fun ItemObj.toContentInfo(
             width = this.video?.width ?: 0,
             height = this.video?.height ?: 0,
             candidateUrls = candidates,
-            authorSecUid = authorSecUid
+            authorSecUid = authorSecUid,
+            fallbackUrls = fallbacks
         )
     }
 
@@ -165,39 +194,58 @@ internal fun stripWatermarkParam(url: String): String {
  * 代价是低清 jpeg 会压过高清 webp —— 这是刻意的：实况合成需要 jpeg，
  * 且同图候选的尺寸档通常一致，像素差多半只是编码模板标记不同。
  */
-internal fun pickBestImageUrl(urls: List<String>?): String? {
-    // urls 本身和元素都可能被 Gson 塞成 null（显式 null 绕过非空声明）
-    val usable = urls?.filterNotNull()?.filter { it.isNotEmpty() }.orEmpty()
-    if (usable.isEmpty()) return null
-    fun pathOf(u: String) = u.substringBefore('?').lowercase()
-    fun formatRank(u: String): Int {
-        val path = pathOf(u)
-        return when {
-            path.endsWith(".jpeg") || path.endsWith(".jpg") -> 4
-            path.endsWith(".png") -> 3
-            path.endsWith(".webp") -> 1
-            path.endsWith(".heic") || path.endsWith(".heif") || path.endsWith(".avif") -> 0
-            else -> 2 // 无扩展名（接口直链）不劣于 webp，保持旧回退语义
-        }
-    }
-    // 像素数：优先显式宽高；只有质量分 qNN 时用它做同量级参考（乘小系数，
-    // 保证真实像素永远压过质量分，避免 q90 的小图赢过无标记的大图）。
-    fun pixelScore(u: String): Long {
-        val lower = u.lowercase()
-        Regex("""(\d{3,5})x(\d{3,5})""").find(lower)?.let {
-            val w = it.groupValues[1].toLongOrNull() ?: 0L
-            val h = it.groupValues[2].toLongOrNull() ?: 0L
-            if (w > 0 && h > 0) return w * h
-        }
-        val w = Regex("""[?&](?:w|width)=(\d{3,5})""").find(lower)?.groupValues?.get(1)?.toLongOrNull()
-        val h = Regex("""[?&](?:h|height)=(\d{3,5})""").find(lower)?.groupValues?.get(1)?.toLongOrNull()
-        if (w != null && h != null && w > 0 && h > 0) return w * h
-        val q = Regex(""":q(\d{1,3})(?:\b|[^0-9])""").find(lower)?.groupValues?.get(1)?.toLongOrNull()
-        return if (q != null) q * 1_000L else 0L
-    }
-    // 格式先行、同格式比像素（审查 D5）：jpeg 哪怕像素标记更低也压过 webp，
-    // 否则实况图主图选成 webp，Motion Photo 合成被跳过、退化成静图。
-    return usable.maxWithOrNull(
-        compareBy<String> { formatRank(it) }.thenBy { pixelScore(it) }
+internal fun pickBestImageUrl(urls: List<String>?): String? =
+    DownloadGovernance.orderImageCandidates(urls).firstOrNull()
+
+/**
+ * bit_rate 档位兜底候选（批次1）：分享页 bit_rate 多为 null，slidesinfo/
+ * 其它接口给得出时才有值。排序：可兼容编码（H.264>HEVC）按高度从高到低，
+ * ByteVC1 整体排最后——最高档只有 ByteVC1 时先退一档用兼容编码，
+ * 避免相册黑屏；全是 ByteVC1 时仍保留（抖音内可播，好过直接失败）。
+ * 高度解析不出来且宽高都为 0 的条目疑似 DASH 音轨，只在有明确视频
+ * 档位时排除；全部都解析不出高度时不误杀，交给下载后轨道校验。
+ */
+internal fun bitRateCandidateUrls(video: VideoObj?): List<String> {
+    val gears = video?.bit_rate?.filterNotNull().orEmpty()
+    if (gears.isEmpty()) return emptyList()
+    data class Gear(val height: Int, val codecRank: Int, val urls: List<String>)
+    val parsed = gears.map { gear ->
+        val height = maxOf(
+            gear.play_addr?.height ?: 0,
+            DownloadGovernance.heightFromGearName(gear.gear_name)
+        )
+        // 分编码地址各自带编码标记：play_addr_265 是 HEVC、bytevc1 是私有编码，
+        // 与主 play_addr 分开计 rank，同档内 H.264 先行。
+        val entries = listOf(
+            DownloadGovernance.codecRank(gear.is_h265 != 0, gear.is_bytevc1 != 0) to
+                DownloadGovernance.governVideoUrls(gear.play_addr?.url_list),
+            2 to DownloadGovernance.governVideoUrls(gear.play_addr_265?.url_list),
+            3 to DownloadGovernance.governVideoUrls(gear.play_addr_bytevc1?.url_list),
+        ).filter { it.second.isNotEmpty() }
+        entries.map { (rank, urls) -> Gear(height, rank, urls) }
+    }.flatten().filter { it.urls.isNotEmpty() }
+    if (parsed.isEmpty()) return emptyList()
+    val hasKnownVideo = parsed.any { it.height > 0 }
+    val usable = if (hasKnownVideo) parsed.filter { it.height > 0 } else parsed
+    val sorted = usable.sortedWith(
+        compareBy<Gear> { if (it.codecRank >= 3) 1 else 0 }
+            .thenByDescending { it.height }
+            .thenBy { it.codecRank }
     )
+    return DownloadGovernance.governVideoUrls(sorted.flatMap { it.urls })
+}
+
+/**
+ * download_addr 兜底候选：只认能去水印的形态（play 接口地址删 watermark
+ * 参数、playwm 改 play），其余形态（如 douyinvod 直链，实况图实测烧录
+ * 水印且删参数无效）只在没有任何其它来源时由调用方 sole-source 兜底，
+ * 这里不收，避免有无水印候选时还混进水印流。
+ */
+internal fun downloadAddrCandidateUrls(video: VideoObj?): List<String> {
+    val dl = video?.download_addr?.url_list?.filterNotNull()
+        ?.filter { it.isNotEmpty() }.orEmpty()
+    val transformable = dl.filter {
+        it.contains("/aweme/v1/play/") || it.contains("/playwm/") || it.contains("/playwm?")
+    }.map { VideoQuality.dewatermark(it) }
+    return DownloadGovernance.governVideoUrls(transformable)
 }
